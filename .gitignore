@@ -1,0 +1,44 @@
+/build
+/docx
+/.vscode
+/.cache
+
+# 编译生成的文件
+*.o
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
+
+# IDE 相关文件
+*.project
+*.cproject
+*.settings
+*.launch
+.mxproject
+
+# 临时文件
+*.tmp
+*.temp
+*.log
+
+# 操作系统相关文件
+Thumbs.db
+.DS_Store
+
+# 备份文件
+*.bak
+*.backup
+
+# 工具生成的文件
+*.swp
+*~
+
+# 配置文件
+*.config
+*.ini
+
+# 测试生成的文件
+*.test
+*.out
