@@ -1,0 +1,312 @@
+#include "net_internal.h"
+
+will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
+    if (!c || !c->local_id || c->local_id > WILL_WCP_MAX_NODES || !c->epoch ||
+        c->peer_count > WILL_WCP_MAX_NODES - 1 ||
+        (unsigned)c->role > WILL_WCP_ROLE_COORDINATOR || !c->transport.open ||
+        !c->transport.close || !c->transport.send ||
+        (c->secure && !c->transport.hmac) ||
+        c->time_reference > WILL_WCP_MAX_NODES ||
+        c->slot_count > WILL_WCP_MAX_NODES ||
+        (c->timeslots && (!c->time_reference ||
+                          (c->slot_count && c->slot_count < c->local_id))))
+        return NULL;
+    will_wcp_t *w = calloc(1, sizeof(*w));
+    if (!w)
+        return NULL;
+    w->config = *c;
+    if (!w->config.heartbeat_ms)
+        w->config.heartbeat_ms = 1000;
+    if (!w->config.retry_ms)
+        w->config.retry_ms = 60;
+    w->adaptive = !c->retry_ms;
+    if (!w->config.slot_ms)
+        w->config.slot_ms = 20;
+    if (!w->config.slot_count)
+        w->config.slot_count = WILL_WCP_MAX_NODES;
+    for (size_t i = 0; i < c->peer_count; ++i) {
+        const will_wcp_peer_t *p = &c->peers[i];
+        const uint8_t zero[16] = {0};
+        if (!p->id || p->id > WILL_WCP_MAX_NODES || p->id == c->local_id ||
+            w->peers[p->id].config.id || (p->mac[0] & 1) ||
+            !memcmp(p->mac, zero, 6) || p->encrypted != c->secure ||
+            (unsigned)p->role > WILL_WCP_ROLE_COORDINATOR ||
+            (c->secure && !memcmp(p->lmk, zero, 16)))
+            goto invalid;
+        for (size_t j = 0; j < i; ++j)
+            if (!memcmp(p->mac, c->peers[j].mac, 6) ||
+                (c->secure && !memcmp(p->lmk, c->peers[j].lmk, 16)))
+                goto invalid;
+        w->peers[p->id].config = *p;
+        w->peers[p->id].status.role = p->role;
+        static const uint8_t label[] = "WillOS WCP v1 auth";
+        if (c->secure &&
+            !c->transport.hmac(c->transport.ctx, p->lmk, sizeof(p->lmk), label,
+                               sizeof(label) - 1, w->peers[p->id].key))
+            goto invalid;
+    }
+    if (c->time_reference && c->time_reference != c->local_id &&
+        !w->peers[c->time_reference].config.id)
+        goto invalid;
+    return w;
+invalid:
+    free(w);
+    return NULL;
+}
+
+will_wcp_status_t will_wcp_start(will_wcp_t *w) {
+    if (!w || w->running || w->started_before)
+        return WILL_WCP_INVALID;
+    size_t limit = 0;
+    will_wcp_status_t status =
+        w->config.transport.open(w->config.transport.ctx, &limit);
+    if (status != WILL_WCP_OK)
+        return status;
+    size_t requested = w->config.frame_limit ? w->config.frame_limit : WILL_WCP_MAX_FRAME;
+    w->frame_limit = limit < requested ? limit : requested;
+    if (w->frame_limit > WILL_WCP_MAX_FRAME)
+        w->frame_limit = WILL_WCP_MAX_FRAME;
+    if (w->frame_limit < WILL_WCP_HEADER + WILL_WCP_TAG + 128) {
+        w->config.transport.close(w->config.transport.ctx);
+        return WILL_WCP_INVALID;
+    }
+    w->running = w->started_before = true;
+    return WILL_WCP_OK;
+}
+
+void will_wcp_stop(will_wcp_t *w) {
+    if (!w || !w->running || w->stopping)
+        return;
+    w->stopping = true;
+    for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
+        peer_t *p = &w->peers[id];
+        if (p->status.online)
+            net_control(w, id, WILL_WCP_LEAVE, p->status.epoch, 0, NULL, 0);
+    }
+    while (net_send_control(w))
+        ;
+    w->running = false;
+    w->config.transport.close(w->config.transport.ctx);
+    for (unsigned i = 0; i < TX_SLOTS; ++i)
+        if (w->tx[i].dst)
+            net_finish(w, &w->tx[i], WILL_WCP_CANCELLED);
+    for (unsigned i = 0; i < RX_SLOTS; ++i)
+        if (w->rx[i].header.src)
+            net_release(w, &w->rx[i]);
+    for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id)
+        w->peers[id].status.online = w->peers[id].status.clock_valid = false;
+}
+
+void will_wcp_destroy(will_wcp_t *w) {
+    will_wcp_stop(w);
+    free(w);
+}
+
+bool will_wcp_register(will_wcp_t *w, will_wcp_type_t type,
+                       will_wcp_handler_t fn, void *ctx) {
+    if (!w || type < WILL_WCP_STATUS || type >= WILL_WCP_TYPE_COUNT ||
+        (fn && w->handlers[type].fn))
+        return false;
+    w->handlers[type].fn = fn;
+    w->handlers[type].ctx = ctx;
+    return true;
+}
+
+will_wcp_status_t will_wcp_send(will_wcp_t *w, uint8_t dst,
+                                will_wcp_type_t type, const void *data,
+                                size_t length,
+                                const will_wcp_options_t *options,
+                                will_wcp_complete_t done, void *ctx,
+                                uint32_t *ticket) {
+    return will_wcp_send_prefixed(w, dst, type, NULL, 0, data, length, options,
+                                  done, ctx, ticket);
+}
+
+will_wcp_status_t
+will_wcp_send_prefixed(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
+                       const void *prefix, size_t prefix_size, const void *data,
+                       size_t data_size, const will_wcp_options_t *options,
+                       will_wcp_complete_t done, void *ctx, uint32_t *ticket) {
+    if ((!prefix && prefix_size) || prefix_size > WILL_WCP_MAX_MESSAGE ||
+        data_size > WILL_WCP_MAX_MESSAGE - prefix_size)
+        return WILL_WCP_INVALID;
+    size_t length = prefix_size + data_size;
+    if (!w || !w->running || w->stopping || !dst || dst > WILL_WCP_MAX_NODES ||
+        type < WILL_WCP_STATUS || type >= WILL_WCP_TYPE_COUNT ||
+        (!data && data_size))
+        return WILL_WCP_INVALID;
+    if (!w->config.secure && type >= WILL_WCP_PAGE_REQ &&
+        (type <= WILL_WCP_TASK_RESULT || type >= WILL_WCP_VIEW))
+        return WILL_WCP_REJECTED;
+    if (!w->peers[dst].status.online)
+        return WILL_WCP_OFFLINE;
+    will_wcp_options_t o = {.priority = WILL_WCP_P1, .reliable = true};
+    if (type == WILL_WCP_PAGE_DATA)
+        o.priority = WILL_WCP_P2;
+    else if (type == WILL_WCP_STATUS || type == WILL_WCP_PAGE_COMMIT)
+        o.priority = WILL_WCP_P0;
+    if (options)
+        o = *options;
+    if ((unsigned)o.priority > WILL_WCP_P2)
+        return WILL_WCP_INVALID;
+    size_t stride = w->peers[dst].status.frame_limit - WILL_WCP_HEADER -
+                    (w->config.secure ? WILL_WCP_TAG : 0);
+    size_t count = length > stride ? (length + stride - 1) / stride : 1;
+    if (count > 64 || (count > 1 && !o.reliable))
+        return WILL_WCP_INVALID;
+    if (w->next_ticket == UINT32_MAX || w->stats.queue_depth[o.priority] >= 8 ||
+        (length > 256 && w->large >= (o.priority == WILL_WCP_P0 ? 4u : 3u))) {
+        ++w->stats.queue_dropped[o.priority];
+        return WILL_WCP_BUSY;
+    }
+    tx_t *tx = w->tx;
+    while (tx->dst)
+        ++tx;
+    uint8_t *copy = tx->local;
+    if (length > sizeof(tx->local)) {
+        unsigned slot = 0;
+        while (slot < 4 && w->occupied[slot])
+            ++slot;
+        if (slot == 4)
+            return WILL_WCP_BUSY;
+        w->occupied[slot] = true;
+        copy = w->payload[slot];
+    }
+    *tx = (tx_t){.dst = dst,
+                 .type = type,
+                 .priority = o.priority,
+                 .reliable = o.reliable,
+                 .ticket = ++w->next_ticket,
+                 .transaction = o.transaction,
+                 .count = count,
+                 .stride = count > 1 ? stride : 0,
+                 .length = length,
+                 .data = copy,
+                 .done = done,
+                 .ctx = ctx,
+                 .enqueued = w->now};
+    if (prefix_size)
+        memcpy(copy, prefix, prefix_size);
+    if (data_size)
+        memcpy(copy + prefix_size, data, data_size);
+    if (length > 256)
+        ++w->large;
+    uint32_t depth = ++w->stats.queue_depth[o.priority];
+    if (depth > w->stats.queue_peak[o.priority])
+        w->stats.queue_peak[o.priority] = depth;
+    if (ticket)
+        *ticket = tx->ticket;
+    return WILL_WCP_OK;
+}
+
+void will_wcp_response_queued(will_wcp_t *w) {
+    w->implicit_ack = true;
+}
+
+bool will_wcp_confirm(will_wcp_t *w, uint32_t ticket) {
+    if (!w || !ticket)
+        return false;
+    for (unsigned i = 0; i < TX_SLOTS; ++i) {
+        tx_t *tx = &w->tx[i];
+        if (tx->ticket == ticket && tx->dst && tx->sent == full(tx->count)) {
+            net_finish(w, tx, WILL_WCP_OK);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool will_wcp_cancel(will_wcp_t *w, uint32_t ticket) {
+    if (!w || !ticket)
+        return false;
+    for (unsigned i = 0; i < TX_SLOTS; ++i) {
+        tx_t *tx = &w->tx[i];
+        if (tx->dst && tx->ticket == ticket) {
+            net_finish(w, tx, WILL_WCP_CANCELLED);
+            return true;
+        }
+    }
+    return false;
+}
+
+void net_advance(will_wcp_t *w, uint64_t now) {
+    if (!w || !w->running || now < w->now)
+        return;
+    w->now = now;
+    uint64_t interval = w->config.heartbeat_ms;
+    uint64_t assembly_ttl =
+        (uint64_t)w->config.retry_ms * 32 +
+        (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
+    uint64_t tx_ttl = assembly_ttl * 16;
+    for (unsigned i = 0; i < TX_SLOTS; ++i)
+        if (w->tx[i].dst && now - w->tx[i].enqueued >= tx_ttl)
+            net_finish(w, &w->tx[i], WILL_WCP_TIMEOUT);
+    for (unsigned i = 0; i < RX_SLOTS; ++i) {
+        assembly_t *a = &w->rx[i];
+        if (a->header.src && a->report_due && now >= a->report_due) {
+            net_respond(w, &a->header, WILL_WCP_WINDOW, a->received);
+            a->report_due = 0;
+        }
+        if (a->header.src && now - a->updated >= assembly_ttl) {
+            net_record(&w->peers[a->header.src].replay[a->header.flags & 3],
+                       a->header.sequence, false);
+            net_release(w, a);
+            ++w->stats.reassembly_expired;
+        }
+    }
+    net_probe(w, now, interval);
+}
+
+void will_wcp_poll(will_wcp_t *w, uint64_t now) {
+    if (!w || !w->running || now < w->now)
+        return;
+    net_advance(w, now);
+    net_flush(w);
+}
+
+uint64_t will_wcp_now_ms(const will_wcp_t *w) { return w ? w->now : 0; }
+
+void will_wcp_link_stats(will_wcp_t *w, uint32_t ok, uint32_t failed,
+                         uint32_t dropped) {
+    w->stats.mac_ok += ok;
+    w->stats.mac_failed += failed;
+    w->stats.rx_dropped += dropped;
+}
+
+bool will_wcp_node_status(const will_wcp_t *w, uint8_t id,
+                          will_wcp_node_status_t *out) {
+    if (!w || !out || !id || id > WILL_WCP_MAX_NODES || !w->peers[id].config.id)
+        return false;
+    *out = w->peers[id].status;
+    return true;
+}
+
+size_t will_wcp_frame_limit(const will_wcp_t *w) {
+    return w && w->running ? w->frame_limit : 0;
+}
+
+static int compare_sample(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+void will_wcp_stats(const will_wcp_t *w, will_wcp_stats_t *out) {
+    if (!w || !out)
+        return;
+    *out = w->stats;
+    uint32_t samples[128];
+    size_t count = w->stats.rtt_count < 128 ? (size_t)w->stats.rtt_count : 128;
+    if (count) {
+        memcpy(samples, w->rtt, count * sizeof(*samples));
+        qsort(samples, count, sizeof(*samples), compare_sample);
+        out->rtt_p50_ms = samples[(count * 50 + 99) / 100 - 1];
+        out->rtt_p95_ms = samples[(count * 95 + 99) / 100 - 1];
+        out->rtt_p99_ms = samples[(count * 99 + 99) / 100 - 1];
+    }
+}
+
+uint8_t will_wcp_local_id(const will_wcp_t *w) {
+    return w ? w->config.local_id : 0;
+}
+uint64_t will_wcp_epoch(const will_wcp_t *w) { return w ? w->config.epoch : 0; }
+bool will_wcp_secure(const will_wcp_t *w) { return w && w->config.secure; }

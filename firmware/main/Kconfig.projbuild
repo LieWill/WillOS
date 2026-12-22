@@ -1,0 +1,43 @@
+menu "WillOS WCP"
+    config WILL_WCP_ENABLE
+        bool "Start WCP from app_main"
+        default n
+    config WILL_CLUSTER_ENABLE
+        bool "Enable secure single-master transaction service"
+        depends on WILL_WCP_ENABLE
+        default n
+    config WILL_MASTER_ID
+        int "Master node ID"
+        depends on WILL_CLUSTER_ENABLE
+        range 1 8
+        default 1
+    config WILL_ROSTER
+        hex "Member mask (bit zero = node 1)"
+        depends on WILL_CLUSTER_ENABLE
+        range 0x3 0xff
+        default 0x3
+    config WILL_PAGE_SIZE
+        int "Logical page size in bytes"
+        depends on WILL_CLUSTER_ENABLE
+        default 4096
+        range 256 262144
+        help
+            Power of two. All nodes must use the same logical page size.
+
+    config WILL_PSRAM_WINDOW
+        bool "Require a fixed PSRAM window for managed objects"
+        depends on WILL_CLUSTER_ENABLE && SPIRAM_USE_CAPS_ALLOC
+        default n
+    config WILL_PMA_WINDOW
+        bool "Experimental C61 PMA region protection and task fault retry"
+        depends on WILL_PSRAM_WINDOW && IDF_TARGET_ESP32C61 && !SECURE_ENABLE_TEE
+        default n
+    config WILL_PSRAM_BASE
+        hex "Expected PSRAM window address on every member"
+        depends on WILL_PSRAM_WINDOW
+        default 0x42000000
+        help
+            Use the aligned address reported by will_mmu on all devices.
+            Startup rejects any mismatch. The logical page size must equal
+            the configured MMU page size, or 1, 2 or 4 MMU pages with PMA.
+endmenu

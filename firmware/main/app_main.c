@@ -1,0 +1,149 @@
+#include "esp_log.h"
+#include "esp_memory_utils.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+#include "willos/mm/local.h"
+#include "willos/port/port.h"
+#include "willos/runtime/transport.h"
+
+static const char *TAG = "will_runtime";
+
+/* Deployment code can override these hooks from another main source file. */
+__attribute__((weak)) void
+will_app_runtime_configure(will_runtime_config_t *config) {
+    (void)config;
+}
+
+__attribute__((weak)) void will_app_runtime_tick(will_runtime_t *runtime) {
+    (void)runtime;
+}
+
+#if CONFIG_WILL_WCP_ENABLE
+#include "willos/net/wcp_espnow.h"
+bool will_wcp_load_profile(will_wcp_config_t *, will_wcp_espnow_config_t *);
+
+#if CONFIG_WILL_CLUSTER_ENABLE
+#include "willos/txn/nvs.h"
+
+typedef struct {
+    will_runtime_t *runtime;
+    will_runtime_state_t previous;
+} cluster_loop_t;
+
+static void cluster_tick(will_wcp_t *net, uint64_t now, void *ctx) {
+    (void)net;
+    cluster_loop_t *loop = ctx;
+    will_runtime_update(loop->runtime, now);
+    will_runtime_state_t state = will_runtime_state(loop->runtime);
+    if (state != loop->previous) {
+        ESP_LOGI(TAG, "%s",
+                 state == WILL_RUNTIME_ACTIVE ? "ACTIVE" : "SYNCHRONIZING");
+        loop->previous = state;
+    }
+    will_app_runtime_tick(loop->runtime);
+}
+#endif
+
+static void run_wcp(void) {
+    will_wcp_config_t config;
+    will_wcp_espnow_config_t radio;
+    if (!will_wcp_load_profile(&config, &radio)) {
+        ESP_LOGW(TAG, "Configure firmware/main/wcp_local_profile.h");
+        return;
+    }
+#if CONFIG_WILL_CLUSTER_ENABLE
+    if (!will_member_configure_mesh(&config, CONFIG_WILL_MASTER_ID,
+                                    CONFIG_WILL_ROSTER)) {
+        ESP_LOGE(TAG, "Expected secure peers for all other members");
+        return;
+    }
+#endif
+    radio.secure = config.secure;
+    radio.peer_count = config.peer_count;
+    for (size_t i = 0; i < config.peer_count && i < WILL_WCP_MAX_NODES - 1; ++i)
+        radio.peers[i] = config.peers[i];
+    config.transport = will_wcp_espnow_transport(&radio);
+    if (will_wcp_espnow_next_epoch(config.local_id, &config.epoch) != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot reserve WCP boot epoch");
+        return;
+    }
+#if CONFIG_WILL_CLUSTER_ENABLE
+    will_runtime_config_t runtime_config = {
+        .network = config,
+        .master = CONFIG_WILL_MASTER_ID,
+        .roster = CONFIG_WILL_ROSTER,
+        .page_size = CONFIG_WILL_PAGE_SIZE,
+        .job_priority = 3,
+        .open_transactions = will_txn_open_nvs,
+    };
+    will_app_runtime_configure(&runtime_config);
+#if CONFIG_WILL_PSRAM_WINDOW
+    runtime_config.base = CONFIG_WILL_PSRAM_BASE;
+    runtime_config.fixed_window = true;
+#endif
+    will_runtime_t *runtime = will_runtime_open(&runtime_config);
+    if (!runtime) {
+        ESP_LOGE(TAG, "Cluster service initialization failed");
+        return;
+    }
+    cluster_loop_t loop = {runtime, WILL_RUNTIME_SYNCHRONIZING};
+    ESP_LOGI(TAG, "SYNCHRONIZING");
+    while (will_wcp_espnow_step(will_runtime_transport(runtime), cluster_tick,
+                                &loop))
+        ;
+    while (will_runtime_close(runtime) == WILL_ERR_BUSY)
+        vTaskDelay(1);
+#else
+    will_wcp_t *wcp = will_wcp_create(&config);
+    if (wcp && will_wcp_start(wcp) == WILL_WCP_OK)
+        while (will_wcp_espnow_step(wcp, NULL, NULL))
+            ;
+    will_wcp_destroy(wcp);
+#endif
+    ESP_LOGE(TAG, "WCP transport stopped");
+}
+
+static void wcp_task(void *ctx) {
+    (void)ctx;
+    if (!esp_ptr_internal(&ctx))
+        abort();
+    run_wcp();
+    vTaskDelete(NULL);
+}
+#endif
+
+void app_main(void) {
+    /* Check both the main stack and the dedicated pool before startup. */
+    void *slot = will_local_alloc(1);
+    if (!slot || !esp_ptr_internal(slot) || !esp_ptr_internal(&slot) ||
+        !will_local_free(slot)) {
+        ESP_LOGE(TAG, "Private heap unavailable");
+        return;
+    }
+    will_port_info_t info;
+    if (will_port_info(&info) != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot read platform information");
+        return;
+    }
+    ESP_LOGI(TAG,
+             "cores=%u revision=%u flash=%lu internal_heap=%zu psram_heap=%zu",
+             (unsigned)info.cores, (unsigned)info.revision,
+             (unsigned long)info.flash_bytes, info.internal_heap_bytes,
+             info.psram_heap_bytes);
+#if CONFIG_WILL_WCP_ENABLE
+    if (xTaskCreate(wcp_task, "wcp", 8192, NULL, 5, NULL) != pdPASS)
+        ESP_LOGE(TAG, "Cannot create WCP task");
+#else
+    will_runtime_t *runtime = will_runtime_open(NULL);
+    if (!runtime) {
+        ESP_LOGE(TAG, "Local service initialization failed");
+        return;
+    }
+    ESP_LOGI(TAG, "LOCAL");
+    for (;;) {
+        will_app_runtime_tick(runtime);
+        vTaskDelay(pdMS_TO_TICKS(20) + 1);
+    }
+#endif
+}

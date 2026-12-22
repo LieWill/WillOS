@@ -1,0 +1,201 @@
+#include "bench.h"
+#include "cluster.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "runtime_probe.h"
+#include "selftest.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <string.h>
+
+static const unsigned compute_iterations = 100000;
+static volatile uint32_t compute_result;
+uint64_t bench_compute_us(void) {
+    uint32_t value = 7;
+    int64_t start = esp_timer_get_time();
+    for (unsigned i = 0; i < compute_iterations; ++i)
+        value = value * 1664525u + 1013904223u + i;
+    compute_result = value;
+    return esp_timer_get_time() - start;
+}
+
+typedef struct {
+    const bench_profile_t *profile;
+    uint64_t start, next, sent_at, replies, retries, next_stats;
+    uint32_t sequence;
+    size_t peer;
+    bool pending;
+    uint8_t data[WILL_WCP_MAX_MESSAGE];
+} bench_t;
+static bench_t bench;
+
+static bool echo(will_wcp_t *wcp, const will_wcp_message_t *msg, void *ctx) {
+    bench_t *b = ctx;
+    if (msg->type == WILL_WCP_ECHO_REPLY) {
+        if (!b->pending || msg->transaction != b->sequence ||
+            msg->length != b->profile->payload ||
+            memcmp(msg->data, b->data, msg->length))
+            return false;
+        uint64_t now = esp_timer_get_time() / 1000;
+        b->pending = false;
+        ++b->replies;
+        printf("sample,wcp,%u,%u,%" PRIu32 ",%zu,%" PRIu64 ",ok\n",
+               b->profile->wcp.local_id, msg->peer, b->sequence, msg->length,
+               now - b->sent_at);
+        return true;
+    }
+    will_wcp_options_t opt = {
+        .priority = b->profile->same_priority
+                        ? WILL_WCP_P1
+                        : (msg->length > 250 ? WILL_WCP_P2 : WILL_WCP_P0),
+        .reliable = !b->profile->link_only,
+        .transaction = msg->transaction,
+    };
+    return will_wcp_send(wcp, msg->peer, WILL_WCP_ECHO_REPLY, msg->data,
+                         msg->length, &opt, NULL, NULL, NULL) == WILL_WCP_OK;
+}
+
+static void cpu_dump(void) {
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+    static TaskStatus_t tasks[40];
+    configRUN_TIME_COUNTER_TYPE total = 0;
+    UBaseType_t count =
+        uxTaskGetSystemState(tasks, sizeof(tasks) / sizeof(tasks[0]), &total);
+    for (UBaseType_t i = 0; i < count; ++i)
+        printf("cpu,%s,%" PRIu64 ",%" PRIu64 "\n", tasks[i].pcTaskName,
+               (uint64_t)tasks[i].ulRunTimeCounter, (uint64_t)total);
+#endif
+}
+
+static void tick(will_wcp_t *wcp, uint64_t now, void *ctx) {
+    bench_t *b = ctx;
+    const bench_profile_t *p = b->profile;
+    if (!b->start)
+        b->start = now;
+    if (b->pending && now - b->sent_at > 3000) {
+        b->pending = false;
+        printf("sample,wcp,%u,%u,%" PRIu32 ",%zu,0,timeout\n", p->wcp.local_id,
+               p->wcp.peers[b->peer].id, b->sequence, p->payload);
+    }
+    if (!b->pending && now >= b->next &&
+        now - b->start < 1000ull * p->seconds && p->wcp.peer_count &&
+        (p->all_send || p->wcp.local_id == 1)) {
+        b->peer = (b->peer + 1) % p->wcp.peer_count;
+        uint8_t dst = p->wcp.peers[b->peer].id;
+        will_wcp_options_t opt = {
+            .priority = p->same_priority
+                            ? WILL_WCP_P1
+                            : (p->payload > 250 ? WILL_WCP_P2 : WILL_WCP_P0),
+            .reliable = !p->link_only,
+            .transaction = ++b->sequence};
+        if (will_wcp_send(wcp, dst, WILL_WCP_ECHO, b->data, p->payload, &opt,
+                          NULL, NULL, NULL) == WILL_WCP_OK) {
+            b->pending = true;
+            b->sent_at = now;
+        }
+        b->next = now + p->interval_ms;
+    }
+    if (now >= b->next_stats) {
+        b->next_stats = now + 5000;
+        will_wcp_stats_t s;
+        will_wcp_stats(wcp, &s);
+        uint64_t average = s.rtt_count ? s.rtt_total_ms / s.rtt_count : 0;
+        printf("stats,wcp,%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64
+               ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu32 ",%" PRIu32
+               ",%" PRIu32 ",%" PRIu64 ",%" PRIu32 ",%" PRIu64 "\n",
+               p->wcp.local_id, b->replies, s.tx_bytes, s.rx_bytes, s.retries,
+               s.timeouts, s.mac_failed, average, s.rtt_p50_ms, s.rtt_p95_ms,
+               s.rtt_p99_ms, s.rtt_max_ms, s.reassembly_peak,
+               s.queue_max_wait_ms[0]);
+        printf("compute,network_on,%" PRIu64 "\n", bench_compute_us());
+        cpu_dump();
+    }
+}
+
+void app_main(void) {
+    static bench_profile_t profile;
+    uint8_t mac[6];
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK)
+        printf("sta_mac," MACSTR "\n", MAC2STR(mac));
+    if (!bench_profile(&profile)) {
+        puts(
+            "Copy and edit wcp_local_profile.h.example; no radio was started.");
+        return;
+    }
+    if (profile.mode != BENCH_SELFTEST && profile.mode != BENCH_CLUSTER &&
+        profile.mode != BENCH_RUNTIME &&
+        (!profile.payload || profile.payload > WILL_WCP_MAX_MESSAGE ||
+         !profile.interval_ms || !profile.seconds ||
+         (profile.link_only && profile.payload > 150))) {
+        puts("Invalid benchmark payload, interval, or duration");
+        return;
+    }
+    printf("compute,network_off,%" PRIu64 "\n", bench_compute_us());
+    if (profile.mode == BENCH_TCP || profile.mode == BENCH_UDP) {
+        bench_ip(&profile);
+        return;
+    }
+    will_wcp_config_t *cfg = &profile.wcp;
+    if ((profile.mode == BENCH_CLUSTER || profile.mode == BENCH_RUNTIME) &&
+        !will_member_configure_mesh(cfg, profile.master, profile.roster)) {
+        printf("cluster,result,%u,FAIL,invalid_mesh_profile\n", cfg->local_id);
+        return;
+    }
+    will_wcp_espnow_config_t *radio = &profile.radio;
+    if (cfg->peer_count > WILL_WCP_MAX_NODES - 1)
+        return;
+    radio->secure = cfg->secure;
+    radio->peer_count = cfg->peer_count;
+    memcpy(radio->peers, cfg->peers, sizeof(radio->peers));
+    cfg->transport = will_wcp_espnow_transport(radio);
+    if (will_wcp_espnow_next_epoch(cfg->local_id, &cfg->epoch) != ESP_OK) {
+        puts("Cannot reserve boot epoch");
+        return;
+    }
+    if (profile.mode == BENCH_RUNTIME) {
+        bench_runtime(&profile);
+        return;
+    }
+    if (profile.mode == BENCH_SELFTEST) {
+        static will_wcp_selftest_t test;
+        if (!will_wcp_selftest_configure(&test, cfg))
+            return;
+        will_wcp_t *wcp = will_wcp_create(cfg);
+        if (will_wcp_selftest_attach(&test, wcp) &&
+            will_wcp_start(wcp) == WILL_WCP_OK) {
+            while (will_wcp_espnow_step(wcp, will_wcp_selftest_tick, &test))
+                ;
+            puts("selftest,transport_stopped");
+        }
+        will_wcp_selftest_fault(&test, "transport_start_or_runtime");
+        will_wcp_destroy(wcp);
+        return;
+    }
+    will_wcp_t *wcp = will_wcp_create(cfg);
+    if (profile.mode == BENCH_CLUSTER) {
+        cluster_test_t test;
+        if (cluster_init(&test, wcp, profile.master, profile.roster) &&
+            will_wcp_start(wcp) == WILL_WCP_OK) {
+            while (will_wcp_espnow_step(wcp, cluster_tick, &test))
+                ;
+        }
+        if (!test.finished)
+            printf("cluster,result,%u,FAIL,transport\n", cfg->local_id);
+        cluster_destroy(&test);
+        will_wcp_destroy(wcp);
+        return;
+    }
+    bench.profile = &profile;
+    for (size_t i = 0; i < sizeof(bench.data); ++i)
+        bench.data[i] = (uint8_t)(i * 17);
+    if (wcp && will_wcp_register(wcp, WILL_WCP_ECHO, echo, &bench) &&
+        will_wcp_register(wcp, WILL_WCP_ECHO_REPLY, echo, &bench) &&
+        will_wcp_start(wcp) == WILL_WCP_OK) {
+        while (will_wcp_espnow_step(wcp, tick, &bench))
+            ;
+    }
+    puts("WCP benchmark stopped");
+    will_wcp_destroy(wcp);
+}

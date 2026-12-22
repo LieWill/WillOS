@@ -1,0 +1,2 @@
+idf_component_register(SRCS "app_main.c" "wcp_profile.c"
+    PRIV_REQUIRES esp_hw_support will_mm will_runtime will_net will_txn will_port)

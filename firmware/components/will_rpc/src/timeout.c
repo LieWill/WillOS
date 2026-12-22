@@ -1,0 +1,17 @@
+#include "rpc_internal.h"
+
+void will_wcp_rpc_poll(will_wcp_rpc_t *rpc, uint64_t now) {
+    if (!rpc || now < rpc->now)
+        return;
+    rpc->now = now;
+    now = will_wcp_service_now_ms(rpc->wcp, now);
+    for (unsigned i = 0; i < PENDING_COUNT; ++i) {
+        pending_t *p = &rpc->pending[i];
+        will_wcp_node_status_t node;
+        if (p->id && now >= p->deadline)
+            rpc_complete(p, WILL_WCP_RPC_TIMEOUT, NULL, 0);
+        else if (p->id && (!will_wcp_node_status(rpc->wcp, p->peer, &node) ||
+                           !node.online || node.epoch != p->epoch))
+            rpc_complete(p, WILL_WCP_RPC_LINK, NULL, 0);
+    }
+}

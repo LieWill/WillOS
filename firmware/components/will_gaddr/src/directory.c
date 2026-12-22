@@ -1,0 +1,48 @@
+#include "gaddr_internal.h"
+
+will_status_t will_gaddr_query(const will_gaddr_space_t *space,
+                               will_page_id_t page, will_page_entry_t *out) {
+    if (!space || !out || page >= WILL_TXN_RESOURCES)
+        return WILL_ERR_INVALID;
+    const will_member_view_t *view = will_txn_view(space->txn);
+    if (!will_txn_view_ready(space->txn))
+        return WILL_ERR_OFFLINE;
+    will_resource_t entry;
+    will_page_state_t state;
+    will_node_id_t next_owner;
+    if (will_txn_pending(space->txn, page, &entry, &next_owner))
+        state = !next_owner   ? WILL_PAGE_RELEASING
+                : entry.owner ? WILL_PAGE_MIGRATING
+                              : WILL_PAGE_RESERVED;
+    else if (!will_txn_get(space->txn, page, &entry))
+        return WILL_ERR_BUSY;
+    else
+        state = entry.owner ? WILL_PAGE_ALLOCATED : WILL_PAGE_FREE;
+    *out = (will_page_entry_t){
+        .owner = entry.owner,
+        .master_epoch = view->epoch[space->master],
+        .view = view->version,
+        .generation = entry.generation,
+        .ownership = entry.ownership,
+        .bytes = entry.bytes,
+        .state = state,
+    };
+    return WILL_OK;
+}
+
+will_status_t will_gaddr_free_bitmap(const will_gaddr_space_t *space,
+                                     uint16_t *out) {
+    if (!space || !out)
+        return WILL_ERR_INVALID;
+    uint16_t mask = 0;
+    for (will_page_id_t page = 0; page < WILL_TXN_RESOURCES; ++page) {
+        will_page_entry_t entry;
+        will_status_t status = will_gaddr_query(space, page, &entry);
+        if (status != WILL_OK)
+            return status;
+        if (entry.state == WILL_PAGE_FREE && entry.generation != UINT32_MAX)
+            mask |= (uint16_t)(1u << page);
+    }
+    *out = mask;
+    return WILL_OK;
+}

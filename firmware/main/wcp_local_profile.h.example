@@ -1,0 +1,6 @@
+/* Copy to wcp_local_profile.h and install the local board's values. */
+static const will_wcp_config_t local_wcp = {
+    .local_id = 1, .frame_limit = 0, .peer_count = 1,
+    .peers = {{ .id = 2, .mac = {0x02, 0, 0, 0, 0, 2} }},
+};
+static const will_wcp_espnow_config_t local_radio = { .channel = 6 };

@@ -1,0 +1,103 @@
+#include "rpc_internal.h"
+
+static const will_wcp_type_t types[] = {
+    WILL_WCP_PAGE_REQ,    WILL_WCP_PAGE_COMMIT, WILL_WCP_CODE_REQ,
+    WILL_WCP_TASK_CREATE, WILL_WCP_PAGE_DATA,   WILL_WCP_PAGE_RESULT,
+    WILL_WCP_CODE_DATA,   WILL_WCP_TASK_RESULT,
+};
+
+will_wcp_type_t rpc_response_type(will_wcp_type_t request) {
+    for (unsigned i = 0; i < 4; ++i)
+        if (types[i] == request)
+            return types[i + 4];
+    return 0;
+}
+
+static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
+                     void *ctx) {
+    will_wcp_rpc_t *rpc = ctx;
+    if (!msg->transaction)
+        return false;
+    will_wcp_type_t response = rpc_response_type(msg->type);
+    if (!response)
+        return rpc_response(rpc, msg);
+    if (msg->length < REQUEST_HEADER)
+        return false;
+    will_wcp_provider_t provider = rpc->providers.page;
+    if (msg->type == WILL_WCP_CODE_REQ)
+        provider = rpc->providers.code;
+    if (msg->type == WILL_WCP_TASK_CREATE)
+        provider = rpc->providers.task;
+    will_wcp_node_status_t node;
+    if (!will_wcp_node_status(wcp, msg->peer, &node))
+        return false;
+    size_t header = node.compact ? 1 : RESPONSE_HEADER;
+    size_t length = 0;
+    will_wcp_rpc_result_t result = WILL_WCP_RPC_MISSING;
+    if (provider)
+        result = provider(
+            rpc->providers.ctx, msg->type, msg->peer,
+            will_wcp_read_le(msg->data, 8), will_wcp_read_le(msg->data + 8, 4),
+            msg->data + REQUEST_HEADER, msg->length - REQUEST_HEADER,
+            rpc->buffer + header,
+            sizeof(rpc->buffer) - header, &length);
+    if ((unsigned)result > WILL_WCP_RPC_CORRUPT ||
+        length > sizeof(rpc->buffer) - header)
+        result = WILL_WCP_RPC_CORRUPT;
+    if (result != WILL_WCP_RPC_OK)
+        length = 0;
+    rpc->buffer[0] = result;
+    if (!node.compact)
+        will_wcp_write_le(rpc->buffer + 1,
+                      rpc_checksum(rpc->buffer + RESPONSE_HEADER, length), 4);
+    will_wcp_options_t options = {
+        .reliable = true,
+        .transaction = msg->transaction,
+        .priority =
+            response == WILL_WCP_PAGE_RESULT || response == WILL_WCP_TASK_RESULT
+                ? WILL_WCP_P0
+            : response == WILL_WCP_CODE_DATA ? WILL_WCP_P1
+                                             : WILL_WCP_P2};
+    /* The request is accepted once the provider has run. If the response queue
+       is full, the caller reaches a business timeout without replaying effects.
+     */
+    will_wcp_status_t queued = will_wcp_send(wcp, msg->peer, response, rpc->buffer,
+                                              header + length, &options, NULL, NULL, NULL);
+    if (queued == WILL_WCP_OK && node.compact &&
+        header + length + WILL_WCP_HEADER + WILL_WCP_TAG <= node.frame_limit)
+        will_wcp_response_queued(wcp);
+    return true;
+}
+
+will_wcp_rpc_t *will_wcp_rpc_create(will_wcp_t *wcp,
+                                    const will_wcp_providers_t *providers) {
+    if (!wcp)
+        return NULL;
+    will_wcp_rpc_t *rpc = calloc(1, sizeof(*rpc));
+    if (!rpc)
+        return NULL;
+    rpc->wcp = wcp;
+    if (providers)
+        rpc->providers = *providers;
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        if (!will_wcp_register(wcp, types[i], dispatch, rpc)) {
+            while (i)
+                will_wcp_register(wcp, types[--i], NULL, NULL);
+            free(rpc);
+            return NULL;
+        }
+    }
+    return rpc;
+}
+
+void will_wcp_rpc_destroy(will_wcp_rpc_t *rpc) {
+    if (!rpc || rpc->closing)
+        return;
+    rpc->closing = true;
+    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
+        will_wcp_register(rpc->wcp, types[i], NULL, NULL);
+    for (unsigned i = 0; i < PENDING_COUNT; ++i)
+        if (rpc->pending[i].id)
+            rpc_complete(&rpc->pending[i], WILL_WCP_RPC_LINK, NULL, 0);
+    free(rpc);
+}

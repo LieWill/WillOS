@@ -1,0 +1,119 @@
+cmake_minimum_required(VERSION 3.16)
+project(willos_wcp_tests C)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+option(WCP_SANITIZE "Enable address and undefined behavior sanitizers" ON)
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+set(parts "../../firmware/components")
+set(core_sources)
+foreach(component will_mm will_mmu will_net will_protocol will_rpc will_member will_txn will_gaddr)
+    file(GLOB sources CONFIGURE_DEPENDS "${parts}/${component}/src/*.c")
+    list(APPEND core_sources ${sources})
+endforeach()
+list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
+add_executable(test_wcp test_wcp.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
+    "${parts}/will_wdsm/src/ownership.c"
+    "${parts}/will_wdsm/src/wcp_adapter.c"
+    sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
+    "${parts}/will_runtime/src/runtime.c" "${parts}/will_wcode/src/integrity.c"
+    "${parts}/will_wcode/src/catalog.c"
+    "${parts}/will_wdsm/src/certificate.c" "${parts}/will_wdsm/src/memory.c"
+    "${parts}/will_wdsm/src/memory_wire.c" "${parts}/will_wdsm/src/cache.c"
+    "${parts}/will_wcode/src/wcp_adapter.c" "${parts}/will_dthread/src/wcp_adapter.c")
+target_include_directories(test_wcp PRIVATE "${parts}/will_mmu/include" "${parts}/will_mm/include" esp32c61/main "${parts}/will_common/include" "${parts}/will_gaddr/include" "${parts}/will_member/include" "${parts}/will_txn/include" "${parts}/will_net/include"
+    "${parts}/will_protocol/include" "${parts}/will_rpc/include"
+    "${parts}/will_wdsm/include" "${parts}/will_wcode/include" "${parts}/will_dthread/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
+target_link_libraries(test_wcp PRIVATE OpenSSL::Crypto Threads::Threads)
+target_compile_options(test_wcp PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_wcp PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_wcp PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+enable_testing()
+foreach(scenario
+        codec wide wide_loss wide_contention wide_runtime wide8 mixed wide_rpc pair four mesh rpc rpc_clock late_rpc security
+        board2 board4 board8 board_bad_key cluster cluster8
+        addresses address_clock txn_clock queued_release late_release
+        memory release_timeout queued_fetch late_fetch timely_fetch
+        owner_clock expired_fetch page_resize dthread reap_race
+        fragment_timeout lost_cancel cross_priority replay_order
+        move_chain move_direct move_retry move_ready_loss move_transfer_loss move_master move_loss move_rollback move_recover move_race move_reboot move_before move_after
+        local_heap vmem_group vmem_fault vmem_abort vmem_scoped runtime star2 star4 star8)
+    add_test(NAME wcp_${scenario} COMMAND test_wcp ${scenario})
+endforeach()
+
+set_tests_properties(wcp_vmem_fault PROPERTIES TIMEOUT 15)
+add_executable(test_certificate test_certificate.c "${parts}/will_wdsm/src/certificate.c")
+target_include_directories(test_certificate PRIVATE
+    "${parts}/will_common/include" "${parts}/will_wdsm/include")
+target_compile_options(test_certificate PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_certificate PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_certificate PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME wdsm_certificate COMMAND test_certificate)
+
+add_executable(test_placement test_placement.c "${parts}/will_sched/src/placement.c")
+target_include_directories(test_placement PRIVATE
+    "${parts}/will_common/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
+target_compile_options(test_placement PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_placement PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_placement PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME sched_placement COMMAND test_placement)
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(wcode_work "${CMAKE_CURRENT_BINARY_DIR}/wcode")
+file(MAKE_DIRECTORY "${wcode_work}")
+configure_file(wcode/manifest.json "${wcode_work}/manifest.json" COPYONLY)
+add_custom_command(OUTPUT "${wcode_work}/catalog.c"
+    COMMAND "${CMAKE_C_COMPILER}" -c "${CMAKE_CURRENT_SOURCE_DIR}/wcode/entry.c" -o "${wcode_work}/entry.o"
+    COMMAND "${CMAKE_C_COMPILER}" -c "${CMAKE_CURRENT_SOURCE_DIR}/wcode/helper.c" -o "${wcode_work}/helper.o"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/willpack/catalog.py"
+        --nm "${CMAKE_NM}" "${wcode_work}/manifest.json" "${wcode_work}/catalog.c"
+    DEPENDS wcode/entry.c wcode/helper.c "${wcode_work}/manifest.json" ../../tools/willpack/catalog.py
+    VERBATIM)
+add_executable(test_catalog wcode/test_catalog.c "${wcode_work}/catalog.c"
+    "${parts}/will_wcode/src/catalog.c")
+target_include_directories(test_catalog PRIVATE
+    "${parts}/will_common/include" "${parts}/will_wcode/include")
+target_compile_options(test_catalog PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_catalog PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_catalog PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME wcode_catalog COMMAND test_catalog)
+
+find_program(WCODE_RISCV_CC riscv32-esp-elf-gcc)
+if(WCODE_RISCV_CC)
+    add_custom_command(OUTPUT "${wcode_work}/entry-rv32.o"
+        COMMAND "${WCODE_RISCV_CC}" -c -Os -fno-pic -mno-relax
+            -mabi=ilp32 -march=rv32imac_zicsr_zifencei
+            "${CMAKE_CURRENT_SOURCE_DIR}/wcode/entry.c" -o "${wcode_work}/entry-rv32.o"
+        DEPENDS wcode/entry.c VERBATIM)
+    add_custom_target(wcode_rv32_fixture DEPENDS "${wcode_work}/entry-rv32.o")
+    add_executable(test_elf wcode/test_elf.c "${parts}/will_wcode/src/elf.c"
+        "${parts}/will_wcode/src/integrity.c" "${parts}/will_wcode/src/relocation.c")
+    add_dependencies(test_elf wcode_rv32_fixture)
+    target_include_directories(test_elf PRIVATE
+        "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_options(test_elf PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_elf PRIVATE OpenSSL::Crypto)
+    if(WCP_SANITIZE)
+        target_compile_options(test_elf PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(test_elf PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_elf COMMAND test_elf "${wcode_work}/entry-rv32.o")
+endif()
+
+add_executable(test_resident wcode/test_resident.c "${parts}/will_wcode/src/cache.c")
+target_include_directories(test_resident PRIVATE
+    "${parts}/will_common/include" "${parts}/will_wcode/include")
+target_compile_options(test_resident PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_resident PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_resident PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME wcode_resident COMMAND test_resident)

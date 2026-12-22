@@ -1,0 +1,9 @@
+/* Placeholder MAC. Replace it with the other board's printed STA MAC. */
+static const bench_profile_t local_bench = {
+    .wcp = {
+        .local_id = 1, .frame_limit = 0, .peer_count = 1,
+        .peers = {{ .id = 2, .mac = {0x02, 0, 0, 0, 0, 2} }},
+    },
+    .radio = { .channel = 6 },
+    .mode = BENCH_SELFTEST, .payload = 128, .interval_ms = 30, .seconds = 60,
+};

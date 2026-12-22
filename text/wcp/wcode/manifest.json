@@ -1,0 +1,18 @@
+{
+  "abi": 1,
+  "build_id": "bfc6a7dc17fc45b08a1e91b3d8b997f5",
+  "units": [
+    {
+      "id": 10, "file": "entry.o", "provider": 1,
+      "version": 1, "address": "0x20000000",
+      "functions": [
+        {"id": 100, "symbol": "entry", "depends": [{"id": 200, "version": 1}]}
+      ]
+    },
+    {
+      "id": 20, "file": "helper.o", "provider": 2,
+      "version": 1, "address": "0x20004000",
+      "functions": [{"id": 200, "symbol": "helper"}]
+    }
+  ]
+}
