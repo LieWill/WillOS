@@ -94,6 +94,27 @@ void will_wcp_stop(will_wcp_t *wcp);
 void will_wcp_destroy(will_wcp_t *wcp);
 bool will_wcp_register(will_wcp_t *wcp, will_wcp_type_t type,
                        will_wcp_handler_t fn, void *ctx);
+typedef struct {
+    uint16_t frame_limit, payload_stride, single_payload, max_message;
+    uint8_t fragment_window;
+    bool secure, compact;
+} will_wcp_peer_limits_t;
+
+typedef struct {
+    will_wcp_t *instance;
+    uint32_t token;
+} will_wcp_reservation_t;
+
+bool will_wcp_peer_limits(const will_wcp_t *, uint8_t, will_wcp_peer_limits_t *);
+/* Owner task only. Fill before submit. A failed submit retains the reservation
+ * until release, disconnect, stop or expiry. expires is absolute ms, 0 disables. */
+will_wcp_status_t will_wcp_tx_reserve(will_wcp_t *, uint8_t, will_wcp_type_t,
+    size_t, const will_wcp_options_t *, uint64_t expires,
+    will_wcp_reservation_t *, uint8_t **);
+will_wcp_status_t will_wcp_tx_submit(will_wcp_reservation_t, will_wcp_complete_t,
+    void *, uint32_t *);
+void will_wcp_tx_release(will_wcp_reservation_t);
+
 will_wcp_status_t will_wcp_send(will_wcp_t *wcp, uint8_t dst,
                                 will_wcp_type_t type, const void *data,
                                 size_t length,

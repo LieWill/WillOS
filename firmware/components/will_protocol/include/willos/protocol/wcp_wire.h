@@ -10,6 +10,8 @@ enum { WILL_WCP_SHORT = 0xd4, WILL_WCP_SHORT_HEADER = 12 };
 /* Inspect routing metadata only. Epochs require authenticated peer context. */
 bool will_wcp_inspect(const uint8_t *, size_t, will_wcp_header_t *, size_t *);
 size_t will_wcp_compact(uint8_t *, size_t, const will_wcp_header_t *);
+/* Canonical authenticated header for a negotiated compact frame. */
+bool will_wcp_encode_compact_header(uint8_t *, size_t, const will_wcp_header_t *);
 bool will_wcp_encode(uint8_t *out, size_t size, const will_wcp_header_t *h);
 bool will_wcp_decode(const uint8_t *in, size_t size, will_wcp_header_t *h);
 #endif

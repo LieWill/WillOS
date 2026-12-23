@@ -24,6 +24,7 @@ add_executable(test_wcp test_wcp.c esp32c61/main/selftest.c esp32c61/main/cluste
 target_include_directories(test_wcp PRIVATE "${parts}/will_mmu/include" "${parts}/will_mm/include" esp32c61/main "${parts}/will_common/include" "${parts}/will_gaddr/include" "${parts}/will_member/include" "${parts}/will_txn/include" "${parts}/will_net/include"
     "${parts}/will_protocol/include" "${parts}/will_rpc/include"
     "${parts}/will_wdsm/include" "${parts}/will_wcode/include" "${parts}/will_dthread/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
+target_link_options(test_wcp PRIVATE -Wl,--wrap=will_mmu_sync,--wrap=will_mmu_access)
 target_link_libraries(test_wcp PRIVATE OpenSSL::Crypto Threads::Threads)
 target_compile_options(test_wcp PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 if(WCP_SANITIZE)
@@ -32,6 +33,9 @@ if(WCP_SANITIZE)
 endif()
 enable_testing()
 foreach(scenario
+        v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
+        v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
+        v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full
         codec wide wide_loss wide_contention wide_runtime wide8 mixed wide_rpc pair four mesh rpc rpc_clock late_rpc security
         board2 board4 board8 board_bad_key cluster cluster8
         addresses address_clock txn_clock queued_release late_release
@@ -42,6 +46,7 @@ foreach(scenario
         local_heap vmem_group vmem_fault vmem_abort vmem_scoped runtime star2 star4 star8)
     add_test(NAME wcp_${scenario} COMMAND test_wcp ${scenario})
 endforeach()
+set_tests_properties(wcp_v2_pin PROPERTIES TIMEOUT 30)
 
 set_tests_properties(wcp_vmem_fault PROPERTIES TIMEOUT 15)
 add_executable(test_certificate test_certificate.c "${parts}/will_wdsm/src/certificate.c")

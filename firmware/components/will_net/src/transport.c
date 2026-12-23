@@ -130,10 +130,45 @@ will_wcp_send_prefixed(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
     if ((!prefix && prefix_size) || prefix_size > WILL_WCP_MAX_MESSAGE ||
         data_size > WILL_WCP_MAX_MESSAGE - prefix_size)
         return WILL_WCP_INVALID;
-    size_t length = prefix_size + data_size;
+    will_wcp_reservation_t handle;
+    uint8_t *copy;
+    will_wcp_status_t result = will_wcp_tx_reserve(w, dst, type,
+        prefix_size + data_size, options, 0, &handle, &copy);
+    if (result != WILL_WCP_OK)
+        return result;
+    if (prefix_size)
+        memcpy(copy, prefix, prefix_size);
+    if (data_size)
+        memcpy(copy + prefix_size, data, data_size);
+    result = will_wcp_tx_submit(handle, done, ctx, ticket);
+    if (result != WILL_WCP_OK)
+        will_wcp_tx_release(handle);
+    return result;
+}
+
+bool will_wcp_peer_limits(const will_wcp_t *w, uint8_t peer,
+                          will_wcp_peer_limits_t *out) {
+    if (!w || !out || !peer || peer > WILL_WCP_MAX_NODES ||
+        !w->running || !w->peers[peer].status.online)
+        return false;
+    const will_wcp_node_status_t *p = &w->peers[peer].status;
+    unsigned single = p->frame_limit - (w->config.secure ? WILL_WCP_TAG : 0)
+                      - (p->compact ? WILL_WCP_SHORT_HEADER : WILL_WCP_HEADER);
+    unsigned stride = single - (p->compact ? 4 : 0);
+    *out = (will_wcp_peer_limits_t){
+        .frame_limit = p->frame_limit, .single_payload = single,
+        .payload_stride = stride, .secure = w->config.secure, .compact = p->compact,
+        .fragment_window = p->compact ? 6 : WINDOW,
+        .max_message = stride * 64 < WILL_WCP_MAX_MESSAGE ? stride * 64 : WILL_WCP_MAX_MESSAGE};
+    return true;
+}
+
+will_wcp_status_t will_wcp_tx_reserve(will_wcp_t *w, uint8_t dst,
+    will_wcp_type_t type, size_t length, const will_wcp_options_t *options,
+    uint64_t expires, will_wcp_reservation_t *handle, uint8_t **out) {
     if (!w || !w->running || w->stopping || !dst || dst > WILL_WCP_MAX_NODES ||
         type < WILL_WCP_STATUS || type >= WILL_WCP_TYPE_COUNT ||
-        (!data && data_size))
+        !handle || !out || length > WILL_WCP_MAX_MESSAGE)
         return WILL_WCP_INVALID;
     if (!w->config.secure && type >= WILL_WCP_PAGE_REQ &&
         (type <= WILL_WCP_TASK_RESULT || type >= WILL_WCP_VIEW))
@@ -149,9 +184,13 @@ will_wcp_send_prefixed(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
         o = *options;
     if ((unsigned)o.priority > WILL_WCP_P2)
         return WILL_WCP_INVALID;
-    size_t stride = w->peers[dst].status.frame_limit - WILL_WCP_HEADER -
-                    (w->config.secure ? WILL_WCP_TAG : 0);
-    size_t count = length > stride ? (length + stride - 1) / stride : 1;
+    will_wcp_peer_limits_t limits;
+    if (!will_wcp_peer_limits(w, dst, &limits))
+        return WILL_WCP_OFFLINE;
+    if (expires && expires <= w->now)
+        return WILL_WCP_TIMEOUT;
+    size_t stride = limits.payload_stride;
+    size_t count = length > limits.single_payload ? (length + stride - 1) / stride : 1;
     if (count > 64 || (count > 1 && !o.reliable))
         return WILL_WCP_INVALID;
     if (w->next_ticket == UINT32_MAX || w->stats.queue_depth[o.priority] >= 8 ||
@@ -182,21 +221,48 @@ will_wcp_send_prefixed(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
                  .stride = count > 1 ? stride : 0,
                  .length = length,
                  .data = copy,
-                 .done = done,
-                 .ctx = ctx,
+                 .reserved = true,
+                 .expires = expires,
                  .enqueued = w->now};
-    if (prefix_size)
-        memcpy(copy, prefix, prefix_size);
-    if (data_size)
-        memcpy(copy + prefix_size, data, data_size);
+    *handle = (will_wcp_reservation_t){w, tx->ticket};
+    *out = copy;
     if (length > 256)
         ++w->large;
     uint32_t depth = ++w->stats.queue_depth[o.priority];
     if (depth > w->stats.queue_peak[o.priority])
         w->stats.queue_peak[o.priority] = depth;
+    return WILL_WCP_OK;
+}
+
+static tx_t *reserved_tx(will_wcp_reservation_t h) {
+    if (h.instance && h.token)
+        for (unsigned i = 0; i < TX_SLOTS; ++i) {
+            tx_t *tx = &h.instance->tx[i];
+            if (tx->reserved && tx->ticket == h.token)
+                return tx;
+        }
+    return NULL;
+}
+
+will_wcp_status_t will_wcp_tx_submit(will_wcp_reservation_t h,
+    will_wcp_complete_t done, void *ctx, uint32_t *ticket) {
+    tx_t *tx = reserved_tx(h);
+    if (!tx)
+        return WILL_WCP_INVALID;
+    if (tx->expires && tx->expires <= h.instance->now)
+        return WILL_WCP_TIMEOUT;
+    tx->reserved = false;
+    tx->done = done;
+    tx->ctx = ctx;
     if (ticket)
         *ticket = tx->ticket;
     return WILL_WCP_OK;
+}
+
+void will_wcp_tx_release(will_wcp_reservation_t h) {
+    tx_t *tx = reserved_tx(h);
+    if (tx)
+        net_finish(h.instance, tx, WILL_WCP_CANCELLED);
 }
 
 void will_wcp_response_queued(will_wcp_t *w) {
@@ -239,7 +305,9 @@ void net_advance(will_wcp_t *w, uint64_t now) {
         (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
     uint64_t tx_ttl = assembly_ttl * 16;
     for (unsigned i = 0; i < TX_SLOTS; ++i)
-        if (w->tx[i].dst && now - w->tx[i].enqueued >= tx_ttl)
+        if (w->tx[i].dst && (now - w->tx[i].enqueued >= tx_ttl ||
+            (w->tx[i].expires && now >= w->tx[i].expires) ||
+            (w->adaptive && w->tx[i].sequence && now - w->tx[i].first_sent >= 1500)))
             net_finish(w, &w->tx[i], WILL_WCP_TIMEOUT);
     for (unsigned i = 0; i < RX_SLOTS; ++i) {
         assembly_t *a = &w->rx[i];

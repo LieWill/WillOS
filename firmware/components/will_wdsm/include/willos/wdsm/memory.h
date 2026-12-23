@@ -9,6 +9,15 @@ enum { WILL_WDSM_BLOCK_BYTES = 256, WILL_WDSM_CACHE_SLOTS = 4 };
 typedef struct will_wdsm_memory will_wdsm_memory_t;
 typedef void (*will_wdsm_done_t)(will_status_t, void *);
 
+typedef struct {
+    uint64_t migration_count, migration_bytes, migration_batches, migration_failed;
+    uint64_t fetch_count, fetch_bytes, local_hits, queue_wait_ms, pool_busy;
+    uint64_t duplicate_batches, copied_bytes, scrubbed_bytes, nvs_commits;
+    uint32_t max_migration_ms, max_service_gap_ms;
+} will_wdsm_stats_t;
+
+void will_wdsm_stats(const will_wdsm_memory_t *, will_wdsm_stats_t *);
+
 /* One managed object per page. Pass this reference by value between nodes.
  * The allocation generation stays fixed across moves. Address alone cannot
  * distinguish a freed object from a later allocation at the same address. */
@@ -40,10 +49,13 @@ typedef void (*will_mem_visit_t)(will_status_t, void *data, uint32_t bytes,
  * Never retain the pointer, block, poll, or destroy from this callback. */
 will_status_t will_vmem_access(will_wdsm_memory_t *, will_mem_ref_t,
                                uint16_t timeout_ms, will_mem_visit_t, void *);
-#ifdef CONFIG_WILL_PMA_WINDOW
 /* One application task, outside locks. No blocking, nested DSM calls or
  * retained pointers. On migration failure the body is abandoned. */
 typedef void (*will_vmem_body_t)(void *, uint32_t, void *);
+/* Worker task only. Join the worker before closing the runtime. */
+will_status_t will_vmem_run_pinned(will_wdsm_memory_t *, will_mem_ref_t,
+    uint16_t timeout_ms, will_vmem_body_t, void *);
+#ifdef CONFIG_WILL_PMA_WINDOW
 will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
                             uint16_t timeout_ms, will_vmem_body_t, void *);
 #endif
@@ -55,6 +67,11 @@ will_status_t will_vmem_resolve(will_wdsm_memory_t *, will_mem_ref_t,
 /* Synchronous local copies, byte offsets relative to the object. No implicit
  * migration. BUSY while frozen, REJECTED for a non-owner, NOT_FOUND if RAM
  * was lost. Caller buffers are borrowed for this call only. */
+/* One outstanding snapshot per instance. Keep out alive until completion.
+ * On error out is untouched. Local completion may run inline. */
+will_status_t will_mem_fetch(will_wdsm_memory_t *, will_mem_ref_t, uint32_t offset,
+                             void *out, uint32_t length, uint16_t timeout_ms,
+                             will_wdsm_done_t, void *);
 will_status_t will_mem_read(will_wdsm_memory_t *, will_mem_ref_t,
                             uint32_t offset, void *out, uint32_t size);
 will_status_t will_mem_write(will_wdsm_memory_t *, will_mem_ref_t,

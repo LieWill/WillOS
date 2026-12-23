@@ -1,4 +1,10 @@
 #include "pma.h"
+#include "sdkconfig.h"
+_Static_assert(CONFIG_WILL_PMA_COPY_CHUNK == 256 ||
+               CONFIG_WILL_PMA_COPY_CHUNK == 512 ||
+               CONFIG_WILL_PMA_COPY_CHUNK == 1024, "Unsupported PMA chunk");
+static uint32_t peak;
+uint32_t will_pma_peak_cycles(void) { return peak; }
 #include "esp_attr.h"
 #include "riscv/csr.h"
 #include "soc/soc.h"
@@ -32,8 +38,11 @@ bool will_pma_set(unsigned page, bool enable) {
     uint32_t value = enable ? 0 : DENY;
     if (!active || page >= 4)
         return false;
-    if (config(page, value) != value)
-        abort();
+    if (config(page, value) != value) {
+        if (config(page, DENY) != DENY)
+            abort();
+        return false;
+    }
     return true;
 }
 bool will_pma_start(will_mmu_window_t *w) {
@@ -58,7 +67,7 @@ bool will_pma_start(will_mmu_window_t *w) {
         uint32_t a =                                                           \
             ((base + i * w->page_size) | (w->page_size / 2 - 1)) >> 2;         \
         RV_WRITE_CSR(CSR_PMAADDR(n), a);                                       \
-        will_pma_set(i, false);                                                \
+        if (!will_pma_set(i, false)) { will_pma_stop(); return false; }                                                \
         if (RV_READ_CSR(CSR_PMAADDR(n)) != a) {                                \
             will_pma_stop();                                                   \
             return false;                                                      \
@@ -70,7 +79,7 @@ bool will_pma_start(will_mmu_window_t *w) {
 }
 void will_pma_stop(void) {
 #define CLEAR(i, n)                                                            \
-    will_pma_set(i, true);                                                     \
+    if (!will_pma_set(i, true)) abort();                                                     \
     RV_WRITE_CSR(CSR_PMAADDR(n), 0);
     SLOTS(CLEAR)
 #undef CLEAR
@@ -78,15 +87,21 @@ void will_pma_stop(void) {
 }
 // M-mode is also subject to PMA. Only open a denied region while this
 // CPU cannot switch tasks. No callbacks, allocation or WCP inside.
-void IRAM_ATTR will_pma_copy(unsigned page, void *shared, void *local,
+bool IRAM_ATTR will_pma_copy(unsigned page, void *shared, void *local,
                              size_t bytes, bool to_window) {
     uint8_t *s = shared, *p = local;
     while (bytes) {
-        size_t n = bytes > 256 ? 256 : bytes;
+        size_t n = bytes > CONFIG_WILL_PMA_COPY_CHUNK ? CONFIG_WILL_PMA_COPY_CHUNK : bytes;
         unsigned saved;
         asm volatile("csrrci %0, mstatus, 8" : "=r"(saved)::"memory");
-        if (config(page, 0) != 0)
-            abort();
+        uint32_t begin = RV_READ_CSR(mcycle);
+        if (config(page, 0) != 0) {
+            if (config(page, DENY) != DENY)
+                abort();
+            if (saved & 8)
+                asm volatile("csrsi mstatus, 8" ::: "memory");
+            return false;
+        }
         if (!p)
             memset(s, 0, n);
         else if (to_window)
@@ -95,6 +110,9 @@ void IRAM_ATTR will_pma_copy(unsigned page, void *shared, void *local,
             memcpy(p, s, n);
         if (config(page, DENY) != DENY)
             abort();
+        uint32_t cycles = RV_READ_CSR(mcycle) - begin;
+        if (cycles > peak)
+            peak = cycles;
         if (saved & 8)
             asm volatile("csrsi mstatus, 8" ::: "memory");
         s += n;
@@ -102,4 +120,5 @@ void IRAM_ATTR will_pma_copy(unsigned page, void *shared, void *local,
             p += n;
         bytes -= n;
     }
+    return true;
 }

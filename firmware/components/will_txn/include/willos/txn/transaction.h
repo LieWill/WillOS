@@ -51,6 +51,13 @@ const will_member_view_t *will_txn_view(const will_txn_t *);
 will_wcp_status_t will_txn_begin(will_txn_t *, uint8_t resource, uint8_t owner,
                                  uint32_t expected_generation,
                                  uint32_t timeout_ms);
+will_wcp_status_t will_txn_request(will_txn_t *, uint8_t page, uint8_t owner,
+    uint32_t generation, uint32_t ownership, uint32_t bytes, uint32_t timeout_ms,
+    uint8_t requester, uint32_t request_id);
+bool will_txn_committed(const will_txn_t *, uint8_t requester, uint32_t id,
+                        uint8_t page, uint32_t view);
+uint64_t will_txn_deadline(const will_txn_t *);
+uint64_t will_txn_saves(const will_txn_t *);
 bool will_txn_abort(will_txn_t *);
 will_txn_state_t will_txn_state(const will_txn_t *);
 bool will_txn_get(const will_txn_t *, uint8_t resource, will_resource_t *out);

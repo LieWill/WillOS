@@ -30,7 +30,8 @@ typedef struct {
 } peer_t;
 typedef struct {
     uint8_t dst, type, priority, count;
-    bool reliable;
+    bool reliable, reserved;
+    uint64_t expires;
     uint16_t stride, length;
     uint32_t ticket, sequence, transaction;
     uint64_t enqueued, first_sent, sent, acknowledged;
@@ -62,7 +63,7 @@ struct will_wcp {
     tx_t tx[TX_SLOTS];
     uint8_t payload[4][WILL_WCP_MAX_MESSAGE];
     bool occupied[4];
-    uint8_t expanded[WILL_WCP_MAX_FRAME];
+    uint8_t expanded[WILL_WCP_MAX_FRAME + WILL_WCP_HEADER - WILL_WCP_SHORT_HEADER];
     control_t control[CONTROL_SLOTS];
     assembly_t rx[RX_SLOTS];
     struct {

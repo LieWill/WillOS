@@ -74,6 +74,7 @@ void memory_result(will_wdsm_memory_t *, const memory_msg_t *, const uint8_t *);
 #ifdef CONFIG_WILL_PMA_WINDOW
 void will_fault_start(will_wdsm_memory_t *);
 void will_fault_poll(will_wdsm_memory_t *);
+bool ownership_pinned(const will_wdsm_memory_t *, unsigned);
 bool will_fault_pinned(will_wdsm_memory_t *,unsigned);
 void will_fault_stop(will_wdsm_memory_t *);
 #endif

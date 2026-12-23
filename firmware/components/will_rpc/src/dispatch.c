@@ -63,8 +63,10 @@ static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
      */
     will_wcp_status_t queued = will_wcp_send(wcp, msg->peer, response, rpc->buffer,
                                               header + length, &options, NULL, NULL, NULL);
+    will_wcp_peer_limits_t limits;
     if (queued == WILL_WCP_OK && node.compact &&
-        header + length + WILL_WCP_HEADER + WILL_WCP_TAG <= node.frame_limit)
+        will_wcp_peer_limits(wcp, msg->peer, &limits) &&
+        header + length <= limits.single_payload)
         will_wcp_response_queued(wcp);
     return true;
 }

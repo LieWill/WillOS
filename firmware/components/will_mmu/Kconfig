@@ -1,0 +1,5 @@
+config WILL_PMA_COPY_CHUNK
+    int "PMA copy bytes per interrupt-masked section"
+    depends on WILL_PMA_WINDOW
+    range 256 1024
+    default 256

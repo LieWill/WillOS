@@ -16,6 +16,12 @@ will_wcp_status_t will_txn_change(will_txn_t *txn, uint8_t resource,
                                   uint8_t owner, uint32_t expected,
                                   uint32_t ownership, uint32_t bytes,
                                   uint32_t timeout) {
+    return will_txn_request(txn, resource, owner, expected, ownership, bytes,
+                            timeout, 0, 0);
+}
+will_wcp_status_t will_txn_request(will_txn_t *txn, uint8_t resource,
+    uint8_t owner, uint32_t expected, uint32_t ownership, uint32_t bytes,
+    uint32_t timeout, uint8_t requester, uint32_t request_id) {
     if (!txn || !timeout || resource >= WILL_TXN_RESOURCES)
         return WILL_WCP_INVALID;
     uint64_t now = will_wcp_service_now_ms(txn->net, txn->now);
@@ -36,8 +42,13 @@ will_wcp_status_t will_txn_change(will_txn_t *txn, uint8_t resource,
     txn->generation = expected;
     txn->votes = will_member_bit(txn->local);
     txn->failed = false;
+    txn->requester = requester;
+    txn->request_id = request_id;
     txn->deadline = now + timeout;
-    uint8_t data[18];
+    uint8_t data[27];
+    will_wcp_write_le(data + 18, timeout, 4);
+    data[22] = requester;
+    will_wcp_write_le(data + 23, request_id, 4);
     will_wcp_write_le(data, txn->version, 4);
     will_wcp_write_le(data + 4, expected, 4);
     data[8] = resource;
@@ -67,7 +78,7 @@ will_wcp_status_t will_txn_change(will_txn_t *txn, uint8_t resource,
     return WILL_WCP_OK;
 }
 bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
-    if (msg->length != 18 || msg->transaction <= txn->sequence ||
+    if (msg->length != 27 || msg->transaction <= txn->sequence ||
         txn->state == WILL_TXN_PREPARING)
         return false;
     uint32_t expected = will_wcp_read_le(msg->data + 4, 4);
@@ -76,6 +87,10 @@ bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
                   will_wcp_read_le(msg->data + 10, 4),
                   will_wcp_read_le(msg->data + 14, 4)))
         return false;
+    txn->deadline = will_wcp_service_now_ms(txn->net, txn->now) +
+                    will_wcp_read_le(msg->data + 18, 4);
+    txn->requester = msg->data[22];
+    txn->request_id = will_wcp_read_le(msg->data + 23, 4);
     txn->sequence = msg->transaction;
     txn->version = will_txn_view(txn)->version;
     txn->generation = expected;
@@ -89,8 +104,11 @@ bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
     will_wcp_options_t options = {.priority = WILL_WCP_P0,
                                   .reliable = true,
                                   .transaction = msg->transaction};
-    return will_wcp_send(txn->net, msg->peer, WILL_WCP_VOTE, msg->data, 4,
-                         &options, NULL, NULL, NULL) == WILL_WCP_OK;
+    if (will_wcp_send(txn->net, msg->peer, WILL_WCP_VOTE, msg->data, 4,
+                      &options, NULL, NULL, NULL) != WILL_WCP_OK)
+        return false;
+    will_wcp_response_queued(txn->net);
+    return true;
 }
 bool txn_vote(will_txn_t *txn, const will_wcp_message_t *msg) {
     if (msg->length != 4 || txn->state != WILL_TXN_PREPARING ||
@@ -98,5 +116,6 @@ bool txn_vote(will_txn_t *txn, const will_wcp_message_t *msg) {
         txn->version != will_txn_view(txn)->version)
         return false;
     txn->votes |= will_member_bit(msg->peer);
+    will_wcp_confirm(txn->net, txn->links[msg->peer].ticket);
     return true;
 }

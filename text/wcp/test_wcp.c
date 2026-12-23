@@ -4,6 +4,7 @@
 #include "willos/dthread/service.h"
 #include "willos/dthread/wcp_adapter.h"
 #include "willos/mm/local.h"
+#include "willos/mmu/window.h"
 #include "willos/runtime/transport.h"
 #include "willos/wcode/wcp_adapter.h"
 #include "willos/wdsm/memory.h"
@@ -13,6 +14,7 @@
 #include <openssl/sha.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -46,6 +48,30 @@ static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
     drop_src, blocked;
 static uint64_t now;
 static bool trace_move;
+static unsigned traffic, data_frames, failure_messages;
+static bool fail_sync, fail_reopen;
+static int missing_fragment = -1;
+static uint8_t batch_prefix[20];
+static uint32_t batch_id;
+static bool hide_commit, capture_batch;
+bool __real_will_mmu_sync(will_mmu_window_t *, unsigned);
+bool __real_will_mmu_access(will_mmu_window_t *, unsigned, bool);
+
+bool __wrap_will_mmu_sync(will_mmu_window_t *window, unsigned page) {
+    if (fail_sync) {
+        fail_sync = false;
+        return false;
+    }
+    return __real_will_mmu_sync(window, page);
+}
+
+bool __wrap_will_mmu_access(will_mmu_window_t *window, unsigned page, bool enable) {
+    if (enable && fail_reopen) {
+        fail_reopen = false;
+        return false;
+    }
+    return __real_will_mmu_access(window, page, enable);
+}
 static unsigned transfers, batches, payload, ready_reports, fragments[64];
 static unsigned managed_page = 4096;
 static unsigned delay_fragment = 64;
@@ -79,6 +105,23 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     will_wcp_header_t h;
     size_t header;
     assert(will_wcp_inspect(data, length, &h, &header));
+    if (h.type == WILL_WCP_MOVE_DATA) {
+        data_frames++;
+        if (missing_fragment == h.fragment) {
+            missing_fragment = -1;
+            return WILL_WCP_OK;
+        }
+        if (capture_batch && !h.fragment && !batch_id) {
+            memcpy(batch_prefix, data + header, sizeof(batch_prefix));
+            batch_id = h.transaction;
+        }
+    }
+    if (h.type == WILL_WCP_MOVE_FAILED)
+        failure_messages++;
+    if (hide_commit && h.type == WILL_WCP_COMMIT && h.dst == 1)
+        return WILL_WCP_OK;
+    if (h.type == WILL_WCP_ACK || h.type == WILL_WCP_NACK || h.type >= WILL_WCP_VIEW)
+        traffic++;
     if (h.type == WILL_WCP_TASK_CREATE || h.type == WILL_WCP_TASK_RESULT ||
         h.type == WILL_WCP_ACK || h.type == WILL_WCP_CANCEL)
         ++rpc_frames;
@@ -96,7 +139,7 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     }
     if (trace_move && h.type == WILL_WCP_MOVE_DATA) {
         assert(transfers && h.src == 1 && h.dst == 3 &&
-               (h.flags & 3) == WILL_WCP_P1);
+               (h.flags & 3) == (managed_page > 4096 ? WILL_WCP_P2 : WILL_WCP_P1));
         batches += h.fragment == 0;
         ++fragments[h.fragment];
         payload += h.length;
@@ -994,6 +1037,278 @@ static void check_object(will_mem_ref_t ref, unsigned owner, unsigned version,
     }
 }
 
+static atomic_int pin_stage;
+static void pin_body(void *data, uint32_t bytes, void *ctx) {
+    (void)ctx;
+    assert(bytes == 4096);
+    *(uint8_t *)data = 97;
+    pin_stage = 1;
+    while (pin_stage == 1)
+        sched_yield();
+}
+static void *pin_thread(void *arg) {
+    assert(will_vmem_run_pinned(nodes[1].memory, *(will_mem_ref_t *)arg, 2000, pin_body,
+                                NULL) == WILL_OK);
+    pin_stage = 3;
+    return NULL;
+}
+
+static void test_v2(const char *name) {
+    master = 2;
+    wide = true;
+    size = !strcmp(name, "v2_frames") ? 8 : 3;
+    managed_page = 262144;
+    for (unsigned i = 1; i <= size; ++i)
+        managed_node(i, 1);
+    advance(900);
+    node_t *a = &nodes[1], *b = &nodes[3];
+    will_wcp_peer_limits_t limits;
+    assert(will_wcp_peer_limits(a->wcp, 3, &limits));
+    assert(limits.single_payload == 1442 && limits.payload_stride == 1438);
+    if (!strcmp(name, "v2_bounds")) {
+        const unsigned sizes[] = {1441, 1442, 1443, 2876, 2877, 8192};
+        unsigned previous = b->received;
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
+            completion_t c = {0};
+            max_bytes = 0;
+            assert(will_wcp_send(a->wcp, 3, WILL_WCP_ECHO, sample, sizes[i], NULL, done, &c,
+                                 NULL) == WILL_WCP_OK);
+            advance(100);
+            assert(c.calls == 1 && c.status == WILL_WCP_OK);
+            assert(b->received == previous + i + 1);
+            assert(max_bytes == (i ? 1470 : 1469));
+        }
+        return;
+    }
+    if (!strcmp(name, "v2_handles")) {
+        will_wcp_reservation_t old, current;
+        uint8_t *data;
+        assert(will_wcp_tx_reserve(a->wcp, 3, WILL_WCP_ECHO, 8192, NULL, 0, &old, &data) ==
+               WILL_WCP_OK);
+        will_wcp_tx_release(old);
+        will_wcp_tx_release(old);
+        assert(will_wcp_tx_reserve(a->wcp, 3, WILL_WCP_ECHO, 8192, NULL, 0, &current, &data) ==
+               WILL_WCP_OK);
+        will_wcp_tx_release(old);
+        assert(will_wcp_tx_submit(old, NULL, NULL, NULL) == WILL_WCP_INVALID);
+        isolated = 3;
+        advance(1100);
+        assert(!will_wcp_peer_limits(a->wcp, 3, &limits));
+        assert(will_wcp_tx_submit(current, NULL, NULL, NULL) == WILL_WCP_INVALID);
+        will_wcp_tx_release(current);
+        return;
+    }
+    if (!strcmp(name, "v2_pool")) {
+        will_wcp_reservation_t handles[4];
+        uint8_t *data;
+        will_wcp_options_t opt = {WILL_WCP_P2, true, 12};
+        for (int i = 0; i < 3; i++)
+            assert(will_wcp_tx_reserve(a->wcp, 3, WILL_WCP_ECHO, 8192, &opt, now + 50,
+                                       &handles[i], &data) == WILL_WCP_OK);
+        assert(will_wcp_tx_reserve(a->wcp, 3, WILL_WCP_ECHO, 8192, &opt, 0, &handles[3],
+                                   &data) == WILL_WCP_BUSY);
+        opt.priority = WILL_WCP_P0;
+        assert(will_wcp_tx_reserve(a->wcp, 3, WILL_WCP_ECHO, 1442, &opt, 0, &handles[3],
+                                   &data) == WILL_WCP_OK);
+        memcpy(data, sample, 1442);
+        assert(will_wcp_tx_submit(handles[3], NULL, NULL, NULL) == WILL_WCP_OK);
+        will_wcp_tx_release(handles[3]);
+        advance(60);
+        assert(max_bytes == 1470);
+        assert(will_wcp_tx_submit(handles[1], NULL, NULL, NULL) == WILL_WCP_INVALID);
+        will_wcp_tx_release(handles[1]);
+        return;
+    }
+    bool sync_error = !strcmp(name, "v2_sync");
+    bool poison = !strcmp(name, "v2_poison");
+    if (sync_error || poison)
+        assert(will_mem_enable_window(poison ? a->memory : b->memory));
+    unsigned n = 4096;
+    if (!strcmp(name, "v2_big"))
+        n = 262144;
+    if (!strcmp(name, "v2_medium"))
+        n = 65536;
+    if (!strcmp(name, "v2_tail"))
+        n = 8192;
+    if (!strcmp(name, "v2_full"))
+        n = 8172;
+    static uint8_t source[262144], target[262144];
+    for (unsigned i = 0; i < n; ++i)
+        source[i] = i * 7 + 21;
+    will_mem_ref_t ref;
+    address_result_t result = {0};
+    assert(will_mem_alloc(a->memory, n, &ref, 2000, managed_done, &result) == WILL_OK);
+    advance(300);
+    assert(result.calls == 1 && result.status == WILL_OK);
+    assert(will_mem_write(a->memory, ref, 0, source, n) == WILL_OK);
+    result = (address_result_t){0};
+    traffic = data_frames = 0;
+    if (!strcmp(name, "v2_fetch_race")) {
+        drop_forever = WILL_WCP_MOVE_READY;
+        assert(will_mem_acquire(b->memory, ref, 2000, managed_done, &result) == WILL_OK);
+        advance(100);
+        address_result_t read = {0};
+        target[0] = 0xab;
+        will_status_t rc =
+            will_mem_fetch(nodes[2].memory, ref, 0, target, 4, 500, memory_done, &read);
+        if (rc == WILL_OK) {
+            advance(100);
+            assert(read.calls == 1 && read.status != WILL_OK);
+        } else {
+            assert(rc == WILL_ERR_BUSY || rc == WILL_ERR_STALE);
+        }
+        assert(target[0] == 0xab);
+        drop_forever = 0;
+        advance(2000);
+        assert(result.calls == 1);
+        return;
+    }
+    if (!strcmp(name, "v2_fetch")) {
+        assert(will_mem_fetch(b->memory, ref, 8, target, 4, 500, memory_done, &result) ==
+               WILL_OK);
+        advance(50);
+        assert(result.calls == 1 && result.status == WILL_OK && !memcmp(source + 8, target, 4));
+        assert(traffic == 3);
+        assert(will_mem_fetch(b->memory, ref, 0, target, n, 500, memory_done, &result) ==
+               WILL_OK);
+        advance(100);
+        assert(result.calls == 2 && !memcmp(source, target, n));
+        check_object(ref, 1, 1, source, n);
+        drop_forever = WILL_WCP_MEM_FETCH_RESULT;
+        target[0] = 0;
+        assert(will_mem_fetch(b->memory, ref, 0, target, 4, 30, memory_done, &result) ==
+               WILL_OK);
+        advance(100);
+        assert(result.calls == 3 && result.status == WILL_ERR_TIMEOUT && !target[0]);
+        return;
+    }
+    if (!strcmp(name, "v2_pin")) {
+        pthread_t thread;
+        assert(!pthread_create(&thread, NULL, pin_thread, &ref));
+        while (!pin_stage) {
+            advance(1);
+            sched_yield();
+        }
+        assert(will_mem_free(a->memory, ref, 500, managed_done, &result) == WILL_OK);
+        advance(100);
+        assert(result.calls == 1 && result.status != WILL_OK);
+        assert(will_mem_acquire(b->memory, ref, 500, managed_done, &result) == WILL_OK);
+        advance(100);
+        assert(result.calls == 2 && result.status != WILL_OK);
+        pin_stage = 2;
+        while (pin_stage != 3) {
+            advance(1);
+            sched_yield();
+        }
+        assert(!pthread_join(thread, NULL));
+        source[0] = 97;
+        check_object(ref, 1, 1, source, n);
+        return;
+    }
+    if (!strcmp(name, "v2_offline")) {
+        assert(will_mem_acquire(nodes[2].memory, ref, 2000, managed_done, &result) == WILL_OK);
+        advance(300);
+        isolated = 3;
+        advance(900);
+        assert(will_mem_read(nodes[2].memory, ref, 0, target, n) == WILL_OK);
+        assert(!memcmp(source, target, n));
+        assert(will_mem_write(nodes[2].memory, ref, 0, source, n) == WILL_ERR_OFFLINE);
+        return;
+    }
+    if (!strcmp(name, "v2_first"))
+        missing_fragment = 0;
+    if (!strcmp(name, "v2_middle"))
+        missing_fragment = 1;
+    if (!strcmp(name, "v2_last"))
+        missing_fragment = 2;
+    bool lost = missing_fragment >= 0;
+    bool queue = !strcmp(name, "v2_queue") || !strcmp(name, "v2_expiry");
+    hide_commit = !strcmp(name, "v2_early");
+    capture_batch = !strcmp(name, "v2_duplicate") || !strcmp(name, "v2_corrupt");
+    if (capture_batch)
+        drop_forever = WILL_WCP_MOVE_READY;
+    fail_sync = sync_error || poison;
+    fail_reopen = poison;
+    assert(will_mem_acquire(b->memory, ref, 10000, managed_done, &result) == WILL_OK);
+    if (queue) {
+        bool expire = !strcmp(name, "v2_expiry");
+        advance(12);
+        address_result_t another = {0};
+        will_page_entry_t entry;
+        assert(will_gaddr_query(a->addresses, 3, &entry) == WILL_OK);
+        assert(will_gaddr_request(a->addresses, 3, true, &entry, expire ? 5 : 1000,
+                                  address_done, &another) == WILL_OK);
+        advance(300);
+        assert(result.calls == 1 && result.status == WILL_OK);
+        assert(another.calls == 1 && another.status == (expire ? WILL_ERR_TIMEOUT : WILL_OK));
+        assert(will_gaddr_query(a->addresses, 3, &entry) == WILL_OK);
+        assert(entry.owner == (expire ? 0 : 1));
+        return;
+    }
+    if (capture_batch) {
+        advance(40);
+        assert(batch_id && !result.calls);
+        will_wcp_options_t options = {WILL_WCP_P1, true, batch_id};
+        bool corrupt = !strcmp(name, "v2_corrupt");
+        memcpy(target, source, n);
+        if (corrupt)
+            target[9] ^= 1;
+        assert(will_wcp_send_prefixed(a->wcp, 3, WILL_WCP_MOVE_DATA, batch_prefix,
+                                      sizeof(batch_prefix), target, n, &options, NULL, NULL,
+                                      NULL) == WILL_WCP_OK);
+        advance(25);
+        drop_forever = 0;
+        advance(400);
+        if (corrupt) {
+            assert(failure_messages && result.calls == 1 && result.status != WILL_OK);
+            check_object(ref, 1, 1, source, n);
+        } else {
+            will_wdsm_stats_t s;
+            will_wdsm_stats(b->memory, &s);
+            assert(s.duplicate_batches == 1 && result.calls == 1 && result.status == WILL_OK);
+            check_object(ref, 3, 2, source, n);
+        }
+        return;
+    }
+    if (sync_error || poison) {
+        advance(200);
+        assert(!fail_sync && !fail_reopen && result.calls == 1 && result.status != WILL_OK);
+        if (sync_error) {
+            assert(failure_messages);
+            check_object(ref, 1, 1, source, n);
+        } else {
+            assert(will_mem_read(a->memory, ref, 0, target, 1) == WILL_ERR_NOT_FOUND);
+            assert(will_mem_write(a->memory, ref, 0, target, 1) == WILL_ERR_NOT_FOUND);
+        }
+        return;
+    }
+    for (unsigned i = 0; !result.calls && i < 10000; i++)
+        advance(1);
+    advance(30);
+    assert(result.calls == 1 && result.status == WILL_OK);
+    assert(will_mem_read(b->memory, ref, 0, target, n) == WILL_OK &&
+           !memcmp(source, target, n));
+    will_wdsm_stats_t stats;
+    will_wdsm_stats(a->memory, &stats);
+    assert(stats.migration_batches == (n + 8171) / 8172);
+    if (lost)
+        assert(missing_fragment == -1 && data_frames == 4);
+    if (hide_commit) {
+        assert(!will_txn_ready(nodes[master].txn));
+        assert(will_mem_read(a->memory, ref, 0, target, 1) == WILL_ERR_BUSY);
+        hide_commit = false;
+        advance(500);
+        assert(result.calls == 1);
+        check_object(ref, 3, 2, source, n);
+    }
+    if (n == 8192)
+        assert(data_frames == 6);
+    if (size == 8) {
+        printf("traffic=%u data=%u\n", traffic, data_frames);
+        assert(data_frames == 3 && traffic - data_frames - 1 <= 41);
+    }
+}
+
 static void test_private_heap(void) {
     uint8_t *slots[WILL_LOCAL_SLOTS];
     assert(!will_local_alloc(0) &&
@@ -1413,7 +1728,7 @@ static void test_late_release(void) {
     will_page_entry_t entry;
     address_result_t result = {0};
     assert(will_gaddr_query(space, 3, &entry) == WILL_OK);
-    /* Lose the first reply, then let its retransmission arrive before poll. */
+    /* Success uses COMMIT; a paused caller still observes its deadline. */
     drop_type = WILL_WCP_ADDR_RESULT;
     drops = 1;
     assert(will_gaddr_request(space, 3, false, &entry, 50, address_done,
@@ -1422,7 +1737,7 @@ static void test_late_release(void) {
     advance(150);
     owner->addresses = space;
     advance(1);
-    assert(!drops && result.calls == 1);
+    assert(drops == 1 && result.calls == 1);
     assert(result.status == WILL_ERR_TIMEOUT);
     check_cluster(0, 2);
 }
@@ -1956,7 +2271,9 @@ static void test_cluster_board(unsigned total) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (!strcmp(argv[1], "wide_contention"))
+    if (!strncmp(argv[1], "v2_", 3))
+        test_v2(argv[1]);
+    else if (!strcmp(argv[1], "wide_contention"))
         test_wide_contention();
     else if (!strcmp(argv[1], "wide_runtime")) {
         wide = true;
@@ -1971,7 +2288,7 @@ int main(int argc, char **argv) {
         mixed = !strcmp(argv[1], "mixed");
         test_board(2, false);
         assert(max_fragments == (mixed ? 43u : 6u));
-        assert(max_bytes == (mixed ? 250u : 1446u));
+        assert(max_bytes == (mixed ? 250u : 1470u));
         for (unsigned i = 1; i <= 2; ++i) {
             will_wcp_stats_t stats;
             will_wcp_stats(nodes[i].wcp, &stats);

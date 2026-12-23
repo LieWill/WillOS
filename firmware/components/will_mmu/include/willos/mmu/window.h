@@ -16,5 +16,8 @@ bool will_mmu_access(will_mmu_window_t *, unsigned page, bool enable);
 bool will_mmu_sync(will_mmu_window_t *, unsigned page);
 /* Service task only. Local buffer must be outside the window. NULL on
  * input zeros the range. Never leave a frozen region open across a yield. */
-void will_mmu_copy(will_mmu_window_t *, unsigned page, size_t offset,
+#ifdef CONFIG_WILL_PMA_WINDOW
+uint32_t will_pma_peak_cycles(void);
+#endif
+bool will_mmu_copy(will_mmu_window_t *, unsigned page, size_t offset,
                    void *local, size_t bytes, bool to_window);

@@ -2,14 +2,18 @@
 
 will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
                            const uint8_t *data) {
-    uint8_t frame[WILL_WCP_MAX_FRAME], tag[32];
+    uint8_t frame[sizeof(w->expanded)], tag[32];
     h->src = w->config.local_id;
     h->dst = peer->config.id;
     h->epoch = w->config.epoch;
     if (w->config.secure)
         h->flags |= WILL_WCP_AUTH;
     size_t length = WILL_WCP_HEADER + h->length;
-    if (!will_wcp_encode(frame, sizeof(frame), h))
+    bool compact = peer->status.compact && peer->status.online &&
+                   h->target_epoch == peer->status.epoch &&
+                   h->type != WILL_WCP_JOIN && h->type != WILL_WCP_JOIN_REPLY;
+    if (!(compact ? will_wcp_encode_compact_header(frame, sizeof(frame), h)
+                  : will_wcp_encode(frame, sizeof(frame), h)))
         return WILL_WCP_INVALID;
     if (h->length)
         memcpy(frame + WILL_WCP_HEADER, data, h->length);
@@ -20,9 +24,10 @@ will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
         memcpy(frame + length, tag, WILL_WCP_TAG);
         length += WILL_WCP_TAG;
     }
-    if (peer->status.compact && peer->status.online &&
-        h->target_epoch == peer->status.epoch)
+    if (compact)
         length = will_wcp_compact(frame, length, h);
+    if (length > w->frame_limit)
+        return WILL_WCP_INVALID;
     will_wcp_status_t result = w->config.transport.send(
         w->config.transport.ctx, peer->config.mac, frame, length);
     if (result == WILL_WCP_OK) {
@@ -111,13 +116,14 @@ void will_wcp_receive(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,
     size_t wire_length = length;
     if (compact) {
         if (!p->status.online || !p->status.compact ||
-            length + WILL_WCP_HEADER - header > w->frame_limit) {
+            length > p->status.frame_limit ||
+            h.stride > p->status.frame_limit - header - WILL_WCP_TAG) {
             ++w->stats.invalid;
             return;
         }
         h.epoch = p->status.epoch;
         h.target_epoch = w->config.epoch;
-        if (!will_wcp_encode(w->expanded, sizeof(w->expanded), &h))
+        if (!will_wcp_encode_compact_header(w->expanded, sizeof(w->expanded), &h))
             return;
         memcpy(w->expanded + WILL_WCP_HEADER, frame + header, length - header);
         frame = w->expanded;

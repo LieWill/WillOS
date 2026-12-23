@@ -47,7 +47,7 @@ bool net_send_data(will_wcp_t *w) {
         int fragment = -1;
         for (unsigned i = 0; i < TX_SLOTS; ++i) {
             tx_t *tx = &w->tx[i];
-            if (!tx->dst || tx->priority != lane ||
+            if (!tx->dst || tx->reserved || tx->priority != lane ||
                 (best && tx->ticket > best->ticket))
                 continue;
             if (lane && !open) {
@@ -57,7 +57,7 @@ bool net_send_data(will_wcp_t *w) {
             bool blocked = false;
             for (unsigned j = 0; j < TX_SLOTS; ++j) {
                 const tx_t *other = &w->tx[j];
-                if (other->dst != tx->dst)
+                if (other->reserved || other->dst != tx->dst)
                     continue;
                 /* Tickets serialize large messages. The replay window uses
                  * send order instead, since single frames can overtake them. */

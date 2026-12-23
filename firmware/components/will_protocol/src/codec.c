@@ -10,7 +10,7 @@ void will_wcp_write_le(uint8_t *bytes, uint64_t value, unsigned width) {
     will_write_le(bytes, value, width);
 }
 
-static bool valid(const will_wcp_header_t *h) {
+static bool valid(const will_wcp_header_t *h, size_t header) {
     if (!h->type || h->type >= WILL_WCP_TYPE_COUNT || (h->flags & ~15u) ||
         (h->flags & 3) == 3 || !h->src || h->src > WILL_WCP_MAX_NODES ||
         !h->dst || h->dst > WILL_WCP_MAX_NODES || h->src == h->dst ||
@@ -21,7 +21,7 @@ static bool valid(const will_wcp_header_t *h) {
         return false;
     if (h->type != WILL_WCP_JOIN && !h->target_epoch)
         return false;
-    size_t payload_limit = WILL_WCP_MAX_FRAME - WILL_WCP_HEADER -
+    size_t payload_limit = WILL_WCP_MAX_FRAME - header -
                            ((h->flags & WILL_WCP_AUTH) ? WILL_WCP_TAG : 0);
     if (h->length > payload_limit || h->stride > payload_limit)
         return false;
@@ -34,8 +34,9 @@ static bool valid(const will_wcp_header_t *h) {
            (size_t)h->fragment * h->stride + h->length <= WILL_WCP_MAX_MESSAGE;
 }
 
-bool will_wcp_encode(uint8_t *out, size_t size, const will_wcp_header_t *h) {
-    if (!out || !h || size < WILL_WCP_HEADER || !valid(h))
+static bool encode_header(uint8_t *out, size_t size, const will_wcp_header_t *h,
+                          size_t wire_header) {
+    if (!out || size < WILL_WCP_HEADER || !h || !valid(h, wire_header))
         return false;
     out[0] = 'W';
     out[1] = 'C';
@@ -57,6 +58,16 @@ bool will_wcp_encode(uint8_t *out, size_t size, const will_wcp_header_t *h) {
     return true;
 }
 
+bool will_wcp_encode(uint8_t *out, size_t size, const will_wcp_header_t *h) {
+    return encode_header(out, size, h, WILL_WCP_HEADER);
+}
+
+bool will_wcp_encode_compact_header(uint8_t *out, size_t size,
+                                    const will_wcp_header_t *h) {
+    return h && (h->flags & WILL_WCP_AUTH) &&
+           encode_header(out, size, h, WILL_WCP_SHORT_HEADER + (h->count > 1 ? 4 : 0));
+}
+
 bool will_wcp_decode(const uint8_t *in, size_t size, will_wcp_header_t *h) {
     if (!in || !h || size < WILL_WCP_HEADER || size > WILL_WCP_MAX_FRAME ||
         in[0] != 'W' || in[1] != 'C' || in[2] != WILL_WCP_VERSION ||
@@ -76,7 +87,7 @@ bool will_wcp_decode(const uint8_t *in, size_t size, will_wcp_header_t *h) {
         .length = will_wcp_read_le(in + 34, 2),
         .stride = will_wcp_read_le(in + 36, 2),
     };
-    return valid(h) &&
+    return valid(h, WILL_WCP_HEADER) &&
            size == WILL_WCP_HEADER + (size_t)h->length +
                        ((h->flags & WILL_WCP_AUTH) ? WILL_WCP_TAG : 0);
 }
@@ -134,7 +145,7 @@ bool will_wcp_inspect(const uint8_t *frame, size_t size, will_wcp_header_t *h,
         .length = size - *header - WILL_WCP_TAG,
         .epoch = 1, .target_epoch = 1,
     };
-    bool ok = valid(h);
+    bool ok = valid(h, *header);
     h->epoch = h->target_epoch = 0;
     return ok;
 }

@@ -1,6 +1,6 @@
 #include "member_internal.h"
 
-enum { VIEW_BYTES = 1 + 8 * WILL_WCP_MAX_NODES, SNAPSHOT_MAX = 224 };
+enum { VIEW_BYTES = 1 + 8 * WILL_WCP_MAX_NODES, SNAPSHOT_MAX = WILL_MEMBER_SNAPSHOT_MAX };
 static const will_wcp_options_t request = {.priority = WILL_WCP_P0,
                                            .reliable = true};
 

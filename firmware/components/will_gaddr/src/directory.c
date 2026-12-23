@@ -1,4 +1,5 @@
 #include "gaddr_internal.h"
+_Static_assert(WILL_TXN_RESOURCES <= 16, "Free bitmap too small");
 
 will_status_t will_gaddr_query(const will_gaddr_space_t *space,
                                will_page_id_t page, will_page_entry_t *out) {

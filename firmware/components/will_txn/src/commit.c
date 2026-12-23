@@ -19,10 +19,13 @@ void txn_decide(will_txn_t *txn, bool commit) {
         if (!txn_save(txn)) {
             txn->entries[txn->resource] = previous;
             txn->state = WILL_TXN_ABORTED;
-        }
+        } else if (txn->config.save)
+            ++txn->saves;
     }
     txn_finish(txn);
-    uint8_t data[4];
+    uint8_t data[9];
+    data[4] = txn->requester;
+    will_wcp_write_le(data + 5, txn->request_id, 4);
     will_wcp_write_le(data, txn->version, 4);
     will_wcp_type_t type =
         txn->state == WILL_TXN_COMMITTED ? WILL_WCP_COMMIT : WILL_WCP_ABORT;
@@ -34,7 +37,7 @@ void txn_decide(will_txn_t *txn, bool commit) {
             continue;
         txn_link_t *link = &txn->links[id];
         *link = (txn_link_t){.txn = txn, .peer = id};
-        if (will_wcp_send(txn->net, id, type, data, sizeof(data), &options,
+        if (will_wcp_send(txn->net, id, type, data, type == WILL_WCP_COMMIT ? 9 : 4, &options,
                           notified, link, &link->ticket) != WILL_WCP_OK)
             will_member_resync(txn->members, id);
     }

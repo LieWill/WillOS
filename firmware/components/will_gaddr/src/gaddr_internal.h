@@ -11,7 +11,8 @@ typedef struct {
     will_page_id_t page;
     uint16_t timeout;
     will_addr_op_t op;
-    bool reply;
+    uint64_t arrived;
+    bool queued, reply;
     will_status_t result;
 } page_request_t;
 
@@ -21,7 +22,10 @@ struct will_gaddr_space {
     will_gaddr_t base;
     uint32_t page_size, ticket;
     will_node_id_t local, master, active;
-    uint64_t now, deadline;
+    uint64_t now, deadline, queue_wait;
+    uint8_t cursor;
+    bool (*published)(void *, uint8_t, will_resource_t);
+    void *publisher;
     will_epoch_t requested_master_epoch;
     will_request_id_t next_id;
     page_request_t pending, clients[WILL_WCP_MAX_NODES + 1];

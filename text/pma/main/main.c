@@ -6,6 +6,14 @@
 #include <stdatomic.h>
 #include <stdio.h>
 
+void test_pma_transport(void);
+bool __real_will_gaddr_locate(const will_gaddr_space_t *, will_gaddr_t,
+                             will_page_id_t *, uint32_t *);
+will_status_t __real_will_gaddr_query(const will_gaddr_space_t *, will_page_id_t,
+                                     will_page_entry_t *);
+will_status_t __real_will_vmem_resolve(will_wdsm_memory_t *, will_mem_ref_t,
+    uintptr_t, uint16_t, will_gaddr_done_t, void *);
+
 enum { REGION = 4 * 65536 };
 static will_mmu_window_t w;
 static will_wdsm_memory_t memory;
@@ -17,6 +25,8 @@ static uint32_t value;
 bool __wrap_will_gaddr_locate(const will_gaddr_space_t *space,
                               will_gaddr_t address, will_page_id_t *id,
                               uint32_t *off) {
+    if (space)
+        return __real_will_gaddr_locate(space, address, id, off);
     *id = page;
     *off = 0;
     return address == (uintptr_t)w.application + page * REGION;
@@ -24,6 +34,8 @@ bool __wrap_will_gaddr_locate(const will_gaddr_space_t *space,
 will_status_t __wrap_will_gaddr_query(const will_gaddr_space_t *space,
                                       will_page_id_t id,
                                       will_page_entry_t *entry) {
+    if (space)
+        return __real_will_gaddr_query(space, id, entry);
     *entry = (will_page_entry_t){
         .state = WILL_PAGE_OWNED, .generation = 1, .bytes = REGION};
     return WILL_OK;
@@ -34,6 +46,8 @@ will_status_t __wrap_will_vmem_resolve(will_wdsm_memory_t *m,
                                        will_mem_ref_t ref, uintptr_t fault,
                                        uint16_t timeout, will_gaddr_done_t done,
                                        void *ctx) {
+    if (m != &memory)
+        return __real_will_vmem_resolve(m, ref, fault, timeout, done, ctx);
     assert(fault == ref.address + offset && will_fault_pinned(m, page));
     hits++;
     vTaskDelay(2);
@@ -84,7 +98,14 @@ static void worker(void *ctx) {
 void app_main(void) {
     vTaskDelay(pdMS_TO_TICKS(2500));
     printf("WillOS PMA start\n");
+    assert(!will_mmu_open(&w, CONFIG_WILL_PSRAM_BASE + 1, REGION, 4));
+    assert(!w.storage && !w.application);
+    puts("PMA invalid base rejected");
     assert(will_mmu_open(&w, CONFIG_WILL_PSRAM_BASE, REGION, 4));
+    for (unsigned i = 0; i < REGION; i += 4096)
+        assert(will_mmu_copy(&w, 0, i, NULL, 4096, true));
+    printf("chunk=%d peak_cycles=%lu\n", CONFIG_WILL_PMA_COPY_CHUNK,
+           (unsigned long)will_pma_peak_cycles());
     will_fault_start(&memory);
     assert(xTaskCreate(worker, "app", 6144, NULL, 3, NULL) == pdPASS);
     while (!finished) {
@@ -93,5 +114,6 @@ void app_main(void) {
     }
     will_fault_stop(&memory);
     will_mmu_close(&w);
+    test_pma_transport();
     printf("WillOS PMA PASS hits=%u\n", hits);
 }

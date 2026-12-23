@@ -69,3 +69,7 @@ python3 text/wcp/summarize.py board.log --seconds 60
 ## 本地隔离与映射
 
 Linux 主机运行 `ctest --test-dir /tmp/willos-wcp-host -R 'local_heap|vmem_' --output-on-failure`。四个场景分别验证私有槽、真实访问异常后指令重试、决议中止恢复权限和受控指针访问。详见[分区说明](../../docs/vmem.md)。
+
+## WDSM V2 专项回归
+
+沿用上面的主机构建目录，保持 WCP_SANITIZE=ON。使用 ctest --test-dir /tmp/willos-wcp-host -R '^wcp_v2_' --output-on-failure 运行专项测试，再去掉过滤器运行全套。覆盖发送池、分片缺失、重复数据、损坏数据、快照、排队超时、提交恢复、固定作用域和 256 KiB 迁移。PMA 真实撤权与缺页重试另在 text/pma 上板验证。

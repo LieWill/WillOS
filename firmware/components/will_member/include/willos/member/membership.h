@@ -1,4 +1,5 @@
 #pragma once
+enum { WILL_MEMBER_SNAPSHOT_MAX = 224 };
 #include "willos/net/wcp.h"
 
 typedef struct will_member will_member_t;

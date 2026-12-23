@@ -1,4 +1,6 @@
 #include "txn_internal.h"
+_Static_assert(12 + WILL_TXN_STORE_SIZE <= WILL_MEMBER_SNAPSHOT_MAX,
+               "Directory exceeds member snapshot capacity");
 
 static void encode(const will_txn_t *txn, uint8_t *data) {
     for (unsigned index = 0; index < WILL_TXN_RESOURCES; ++index, data += 13) {
@@ -64,9 +66,17 @@ bool txn_restore(void *ctx, const uint8_t *data, size_t size) {
         (epoch == txn->master_epoch && sequence < txn->sequence) ||
         !decode(txn, data + 12))
         return false;
+    /* A same-session snapshot may replace a lost COMMIT. Only the
+     * exact staged transition proves this request was applied. */
+    const will_resource_t *entry = &txn->entries[txn->resource];
+    bool recovered = txn->state == WILL_TXN_PREPARING &&
+        txn->master_epoch == epoch && txn->sequence == sequence &&
+        entry->owner == txn->next.owner && entry->bytes == txn->next.bytes &&
+        entry->generation == txn->next.generation &&
+        entry->ownership == txn->next.ownership;
     txn->master_epoch = epoch;
     txn->sequence = sequence;
-    txn->state = WILL_TXN_IDLE;
+    txn->state = recovered ? WILL_TXN_COMMITTED : WILL_TXN_IDLE;
     txn_finish(txn);
     return true;
 }

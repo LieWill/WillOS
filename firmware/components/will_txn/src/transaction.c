@@ -16,7 +16,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         return false;
     if (msg->type == WILL_WCP_PREPARE)
         return txn_prepare(txn, msg);
-    if (msg->length != 4 || msg->transaction < txn->sequence)
+    if (msg->length != (msg->type == WILL_WCP_COMMIT ? 9 : 4) || msg->transaction < txn->sequence)
         return false;
     if (msg->type == WILL_WCP_ABORT) {
         if (msg->transaction == txn->sequence &&
@@ -31,6 +31,9 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         txn->version != version)
         return false;
     if (txn->state == WILL_TXN_PREPARING) {
+        if (txn->requester != msg->data[4] ||
+            txn->request_id != will_wcp_read_le(msg->data + 5, 4))
+            return false;
         txn_apply(txn);
         txn_finish(txn);
     }
@@ -123,3 +126,11 @@ void will_txn_poll(will_txn_t *txn, uint64_t now) {
             txn_decide(txn, status == WILL_WCP_OK);
     }
 }
+
+bool will_txn_committed(const will_txn_t *txn, uint8_t requester, uint32_t id,
+                        uint8_t page, uint32_t view) {
+    return txn && txn->state == WILL_TXN_COMMITTED && txn->version == view &&
+           txn->resource == page && txn->requester == requester && txn->request_id == id;
+}
+uint64_t will_txn_deadline(const will_txn_t *txn) { return txn->deadline; }
+uint64_t will_txn_saves(const will_txn_t *txn) { return txn->saves; }

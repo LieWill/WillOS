@@ -6,6 +6,7 @@ enum { REQUEST_BYTES = 20, RESULT_BYTES = 6 };
 static const will_status_t outcomes[] = {
     WILL_OK,           WILL_ERR_INVALID, WILL_ERR_BUSY, WILL_ERR_OFFLINE,
     WILL_ERR_REJECTED, WILL_ERR_STALE,   WILL_ERR_IO,
+    WILL_ERR_TIMEOUT, WILL_ERR_CANCELLED, WILL_ERR_NOT_FOUND, WILL_ERR_NO_SPACE,
 };
 
 static will_status_t link_status(will_wcp_status_t status) {
@@ -32,6 +33,7 @@ static void complete(will_gaddr_space_t *space, will_status_t status) {
 
 static void decide(page_request_t *request, will_status_t status) {
     request->result = status;
+    request->queued = false;
     request->reply = true;
 }
 
@@ -50,6 +52,15 @@ static void enqueue(will_gaddr_space_t *space, will_node_id_t peer,
                     page_request_t request) {
     page_request_t *record = &space->clients[peer];
     *record = request;
+    record->arrived = will_wcp_service_now_ms(space->net, space->now);
+    record->queued = true;
+}
+
+static void dispatch(will_gaddr_space_t *space, uint8_t peer, uint64_t elapsed) {
+    page_request_t *record = &space->clients[peer];
+    page_request_t request = *record;
+    record->queued = false;
+    space->queue_wait += elapsed;
     will_page_entry_t entry;
     will_status_t status = will_gaddr_query(space, request.page, &entry);
     if (status != WILL_OK) {
@@ -70,13 +81,28 @@ static void enqueue(will_gaddr_space_t *space, will_node_id_t peer,
         decide(record, WILL_ERR_REJECTED);
         return;
     }
-    status = link_status(will_txn_change(
+    status = link_status(will_txn_request(
         space->txn, request.page, request.op == WILL_ADDR_FREE ? 0 : peer,
-        request.generation, request.ownership, request.bytes, request.timeout));
+        request.generation, request.ownership, request.bytes, request.timeout - elapsed, peer, request.id));
     if (status == WILL_OK)
         space->active = peer;
     else
         decide(record, status);
+}
+
+static will_wcp_status_t send_failure(will_gaddr_space_t *space, uint8_t peer,
+                                      const page_request_t *request,
+                                      will_status_t error) {
+    uint8_t data[RESULT_BYTES] = {0};
+    data[5] = 6; /* Unknown failures map to IO, never success. */
+    will_write_le(data, request->view, 4);
+    data[4] = request->page;
+    for (size_t i = 1; i < sizeof(outcomes) / sizeof(outcomes[0]); ++i)
+        if (outcomes[i] == error)
+            data[5] = i;
+    const will_wcp_options_t options = {WILL_WCP_P0, true, request->id};
+    return will_wcp_send(space->net, peer, WILL_WCP_ADDR_RESULT, data,
+                         sizeof(data), &options, NULL, NULL, NULL);
 }
 
 static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
@@ -106,18 +132,24 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
         return false;
     page_request_t *record = &space->clients[msg->peer];
     if (record->source_epoch == node.epoch && request.id <= record->id) {
-        if (request.id != record->id || request.view != record->view ||
+        if (request.id != record->id || request.timeout != record->timeout || request.view != record->view ||
             request.page != record->page || request.op != record->op ||
             request.bytes != record->bytes ||
             request.ownership != record->ownership ||
             request.generation != record->generation)
             return false;
-        if (space->active != msg->peer)
+        if (!record->queued && space->active != msg->peer && record->result != WILL_OK)
             record->reply = true;
         return true;
     }
-    if (space->active == msg->peer)
-        return false;
+    if (space->active == msg->peer || record->queued || record->reply ||
+        request.view != view->version) {
+        will_status_t rc = request.view != view->version ? WILL_ERR_STALE : WILL_ERR_BUSY;
+        if (send_failure(space, msg->peer, &request, rc) != WILL_WCP_OK)
+            return false;
+        will_wcp_response_queued(net);
+        return true;
+    }
     enqueue(space, msg->peer, request);
     return true;
 }
@@ -125,7 +157,7 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
 static bool receive_result(will_wcp_t *net, const will_wcp_message_t *msg,
                            void *ctx) {
     will_gaddr_space_t *space = ctx;
-    if (msg->peer != space->master || msg->length != RESULT_BYTES ||
+    if (msg->peer != space->master || msg->length != RESULT_BYTES || !msg->data[5] ||
         msg->data[5] >= sizeof(outcomes) / sizeof(outcomes[0]))
         return false;
     const page_request_t *pending = &space->pending;
@@ -133,8 +165,10 @@ static bool receive_result(will_wcp_t *net, const will_wcp_message_t *msg,
         will_wcp_service_now_ms(net, space->now) < space->deadline &&
         msg->transaction == pending->id &&
         will_read_le(msg->data, 4) == pending->view &&
-        msg->data[4] == pending->page)
+        msg->data[4] == pending->page) {
+        will_wcp_confirm(net, space->ticket);
         complete(space, outcomes[msg->data[5]]);
+    }
     return true;
 }
 
@@ -148,17 +182,29 @@ bool gaddr_register(will_gaddr_space_t *space) {
 
 static void poll_master(will_gaddr_space_t *space,
                         const will_member_view_t *view) {
+    uint64_t now = will_wcp_service_now_ms(space->net, space->now);
     if (space->active && will_txn_state(space->txn) != WILL_TXN_PREPARING) {
         page_request_t *active = &space->clients[space->active];
-        if (will_txn_state(space->txn) != WILL_TXN_COMMITTED ||
-            active->view != view->version || will_txn_ready(space->txn)) {
-            will_status_t status =
-                active->view != view->version ? WILL_ERR_STALE
-                : will_txn_state(space->txn) == WILL_TXN_COMMITTED
-                    ? WILL_OK
-                    : WILL_ERR_REJECTED;
-            decide(active, status);
-            space->active = 0;
+        if (will_txn_state(space->txn) != WILL_TXN_COMMITTED)
+            decide(active, active->view == view->version ? WILL_ERR_REJECTED : WILL_ERR_STALE);
+        space->active = 0;
+    }
+    uint8_t start = space->cursor;
+    for (unsigned i = 0; i < WILL_WCP_MAX_NODES; ++i) {
+        uint8_t peer = (start + i) % WILL_WCP_MAX_NODES + 1;
+        page_request_t *r = &space->clients[peer];
+        if (!r->queued)
+            continue;
+        uint64_t elapsed = now - r->arrived;
+        if (r->view != view->version || r->source_epoch != view->epoch[peer])
+            decide(r, WILL_ERR_STALE);
+        else if (elapsed >= r->timeout)
+            decide(r, WILL_ERR_TIMEOUT);
+        else if (!will_txn_view_ready(space->txn))
+            decide(r, WILL_ERR_OFFLINE);
+        else if (!space->active && will_txn_ready(space->txn)) {
+            space->cursor = peer;
+            dispatch(space, peer, elapsed);
         }
     }
     for (will_node_id_t peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer) {
@@ -175,17 +221,7 @@ static void poll_master(will_gaddr_space_t *space,
             request->reply = false;
             continue;
         }
-        uint8_t data[RESULT_BYTES] = {0};
-        will_write_le(data, request->view, 4);
-        data[4] = (uint8_t)request->page;
-        for (uint8_t code = 0; code < sizeof(outcomes) / sizeof(outcomes[0]);
-             ++code)
-            if (outcomes[code] == request->result)
-                data[5] = code;
-        const will_wcp_options_t options = {WILL_WCP_P0, true, request->id};
-        will_wcp_status_t status =
-            will_wcp_send(space->net, peer, WILL_WCP_ADDR_RESULT, data,
-                          sizeof(data), &options, NULL, NULL, NULL);
+        will_wcp_status_t status = send_failure(space, peer, request, request->result);
         if (status != WILL_WCP_BUSY)
             request->reply = false;
     }
@@ -208,6 +244,24 @@ void will_gaddr_poll(will_gaddr_space_t *space, uint64_t now) {
         complete(space, WILL_ERR_STALE);
     else if (!space->completed && now >= space->deadline)
         complete(space, WILL_ERR_TIMEOUT);
+    else if (!space->completed && will_txn_committed(space->txn, space->local,
+                 space->pending.id, space->pending.page, space->pending.view)) {
+        const page_request_t *r = &space->pending;
+        will_resource_t entry;
+        bool released = r->op == WILL_ADDR_FREE;
+        uint32_t generation = r->generation + (r->op != WILL_ADDR_MOVE);
+        uint32_t ownership = released || !r->bytes ? 0 : r->ownership + 1;
+        if (!will_txn_get(space->txn, r->page, &entry) ||
+            entry.owner != (released ? 0 : space->local) ||
+            entry.bytes != (released ? 0 : r->bytes) ||
+            entry.generation != generation || entry.ownership != ownership)
+            complete(space, WILL_ERR_STALE);
+        else if (entry.bytes && space->published &&
+                 !space->published(space->publisher, r->page, entry))
+            complete(space, WILL_ERR_NOT_FOUND);
+        else
+            complete(space, WILL_OK);
+    }
     if (space->completed) {
         /* A blocked transport may still hold an unsent request. */
         will_wcp_cancel(space->net, space->ticket);
@@ -239,7 +293,7 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
     if (UINT64_MAX - now < timeout)
         return WILL_ERR_INVALID;
     if (space->done || space->next_id == UINT32_MAX ||
-        space->active == space->local)
+        space->active == space->local || space->clients[space->local].queued)
         return WILL_ERR_BUSY;
     will_page_entry_t entry;
     will_status_t status = will_gaddr_query(space, page, &entry);
@@ -287,4 +341,13 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
     space->done = done;
     space->done_ctx = ctx;
     return WILL_OK;
+}
+
+void will_gaddr_publication_check(will_gaddr_space_t *space,
+    bool (*check)(void *, uint8_t, will_resource_t), void *ctx) {
+    space->published = check;
+    space->publisher = ctx;
+}
+uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *space) {
+    return space->queue_wait;
 }

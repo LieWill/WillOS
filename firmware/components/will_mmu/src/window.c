@@ -35,9 +35,12 @@ bool will_mmu_open(will_mmu_window_t *w, uint64_t base, size_t size,
     ESP_LOGI("will_mmu", "PSRAM window %p expected %p, page=%u entries=%u", p,
              (void *)(uintptr_t)base, (unsigned)size,
              (unsigned)SOC_MMU_ENTRY_NUM);
-    if (!p)
+    if (!p) {
+        ESP_LOGE("will_mmu", "PSRAM reservation failed bytes=%u", (unsigned)bytes);
         return false;
+    }
     if ((uintptr_t)p != base) {
+        ESP_LOGE("will_mmu", "unexpected PSRAM address %p expected %p", p, (void *)(uintptr_t)base);
         heap_caps_free(p);
         return false;
     }
@@ -46,6 +49,7 @@ bool will_mmu_open(will_mmu_window_t *w, uint64_t base, size_t size,
         mmu_target_t target;
         if (esp_mmu_vaddr_to_paddr(p + i, &physical, &target) != ESP_OK ||
             target != MMU_TARGET_PSRAM0 || physical % SOC_MMU_PAGE_SIZE) {
+            ESP_LOGE("will_mmu", "invalid PSRAM mapping offset=%u", (unsigned)i);
             heap_caps_free(p);
             return false;
         }
@@ -131,14 +135,14 @@ void will_mmu_close(will_mmu_window_t *w) {
     *w = (will_mmu_window_t){0};
 }
 
-void will_mmu_copy(will_mmu_window_t *w, unsigned page, size_t offset,
+bool will_mmu_copy(will_mmu_window_t *w, unsigned page, size_t offset,
                    void *local, size_t bytes, bool to_window) {
     if (!w || !w->storage || page >= w->pages || offset > w->page_size ||
         bytes > w->page_size - offset || (!local && !to_window))
         abort();
     uint8_t *shared = w->storage + page * w->page_size + offset;
 #ifdef CONFIG_WILL_PMA_WINDOW
-    will_pma_copy(page, shared, local, bytes, to_window);
+    return will_pma_copy(page, shared, local, bytes, to_window);
 #else
     if (!local)
         memset(shared, 0, bytes);
@@ -146,5 +150,6 @@ void will_mmu_copy(will_mmu_window_t *w, unsigned page, size_t offset,
         memcpy(shared, local, bytes);
     else
         memcpy(local, shared, bytes);
+    return true;
 #endif
 }

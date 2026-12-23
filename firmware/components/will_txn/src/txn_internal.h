@@ -21,6 +21,9 @@ struct will_txn {
     uint64_t now, deadline, master_epoch;
     uint32_t sequence, version, generation;
     uint8_t local, resource, owner, votes;
+    uint8_t requester;
+    uint32_t request_id;
+    uint64_t saves;
     bool failed;
 };
 bool txn_plan(will_txn_t *, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t);

@@ -80,7 +80,8 @@ void will_fault_poll(will_wdsm_memory_t *m) {
             if (status == WILL_OK) {
                 if (entry.generation != slot.ref.generation || !entry.bytes)
                     status = WILL_ERR_STALE;
-                else if (entry.state != WILL_PAGE_OWNED)
+                else if (entry.state != WILL_PAGE_OWNED ||
+                         ownership_pinned(m, slot.page))
                     status = WILL_ERR_BUSY;
                 else
                     slot.bytes = entry.bytes;

@@ -65,5 +65,8 @@ will_status_t will_gaddr_change(will_gaddr_space_t *, will_page_id_t,
                                 will_addr_op_t, uint32_t bytes,
                                 const will_page_entry_t *, uint16_t,
                                 will_gaddr_done_t, void *);
+void will_gaddr_publication_check(will_gaddr_space_t *,
+    bool (*check)(void *, uint8_t, will_resource_t), void *);
+uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *);
 uint32_t will_gaddr_page_size(const will_gaddr_space_t *);
 #endif
