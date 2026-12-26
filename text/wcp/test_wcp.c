@@ -881,15 +881,18 @@ static void address_done(will_status_t result, will_page_id_t page, void *ctx) {
     report->status = result;
 }
 
+static void address_node(uint8_t id, uint64_t epoch) {
+    cluster_node(id, epoch);
+    nodes[id].addresses =
+        will_gaddr_create(nodes[id].wcp, nodes[id].txn, 0x10000000, 4096);
+    assert(nodes[id].addresses);
+}
+
 static void test_addresses(void) {
     master = 2;
     size = 3;
-    for (uint8_t id = 1; id <= size; ++id) {
-        cluster_node(id, 1);
-        nodes[id].addresses =
-            will_gaddr_create(nodes[id].wcp, nodes[id].txn, 0x10000000, 4096);
-        assert(nodes[id].addresses);
-    }
+    for (uint8_t id = 1; id <= size; ++id)
+        address_node(id, 1);
     will_gaddr_space_t *first = nodes[1].addresses,
                        *second = nodes[3].addresses;
     will_page_id_t page;
@@ -958,8 +961,9 @@ static void test_addresses(void) {
     drop_forever = drop_src = 0;
 
     // An old view cannot release the page even when the generation agrees.
-    cluster_node(other, 2);
+    address_node(other, 2);
     advance(900);
+    check_cluster(owner, 1);
     assert(will_gaddr_request(nodes[owner].addresses, 3, false, &current, 300,
                               address_done, &a) == WILL_ERR_STALE);
     assert(will_gaddr_query(nodes[owner].addresses, 3, &current) == WILL_OK);
