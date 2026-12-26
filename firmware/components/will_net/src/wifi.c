@@ -322,7 +322,7 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
     uint8_t index;
     bool received = xQueueReceive(backend.rx, &index, wait) == pdTRUE;
     uint64_t now = esp_timer_get_time() / 1000;
-    net_advance(wcp, now);
+    will_wcp_advance(wcp, now);
     for (unsigned i = 0; received && i < 8; ++i) {
         if (index < RX_DEPTH) {
             const rx_item_t *rx = &backend.pool[index];
@@ -340,7 +340,7 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
     will_wcp_link_stats(wcp, ok, failed, dropped);
     if (tick)
         tick(wcp, now, ctx);
-    net_flush(wcp);
+    will_wcp_flush(wcp);
     return !backend.fault;
 }
 

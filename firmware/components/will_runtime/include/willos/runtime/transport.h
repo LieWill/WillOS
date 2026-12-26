@@ -3,8 +3,8 @@
 
 #include "willos/runtime/runtime.h"
 
-/* For transport adapters. First drive WCP receive and poll on the owner task.
- * Then call runtime update with the same monotonic time. */
+/* On the owner task, advance WCP with now_ms, deliver received frames,
+ * update the runtime with now_ms, then flush WCP. */
 will_wcp_t *will_runtime_transport(const will_runtime_t *);
 void will_runtime_update(will_runtime_t *, uint64_t now_ms);
 

@@ -47,9 +47,9 @@ will_wcp_status_t will_wcp_rpc_request(will_wcp_rpc_t *rpc, uint8_t peer,
             .priority = op == WILL_WCP_PAGE_COMMIT || op == WILL_WCP_TASK_CREATE
                             ? WILL_WCP_P0
                             : WILL_WCP_P1};
-        will_wcp_status_t status = will_wcp_send_prefixed(
+        will_wcp_status_t status = will_wcp_send_prefixed_until(
             rpc->wcp, peer, op, rpc->buffer, REQUEST_HEADER, data, length, &options,
-            transport_done, p, &p->ticket);
+            p->deadline, transport_done, p, &p->ticket);
         if (status != WILL_WCP_OK)
             p->id = 0;
         return status;

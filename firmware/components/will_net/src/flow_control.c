@@ -144,9 +144,9 @@ bool net_send_data(will_wcp_t *w) {
     return false;
 }
 
-void net_flush(will_wcp_t *w) {
-    if (!w->running || (!w->control_count && !w->stats.queue_depth[0] &&
-                        !w->stats.queue_depth[1] && !w->stats.queue_depth[2]))
+void will_wcp_flush(will_wcp_t *w) {
+    if (!w || !w->running || (!w->control_count && !w->stats.queue_depth[0] &&
+                             !w->stats.queue_depth[1] && !w->stats.queue_depth[2]))
         return;
     const will_wcp_transport_t *transport = &w->config.transport;
     for (unsigned i = 0; i < 8; ++i) {

@@ -61,16 +61,19 @@ will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
 will_status_t will_vmem_resolve(will_wdsm_memory_t *, will_mem_ref_t,
                                 uintptr_t fault, uint16_t timeout_ms,
                                 will_gaddr_done_t, void *);
-/* Synchronous local copies, byte offsets relative to the object. No implicit
- * migration. BUSY while frozen, REJECTED for a non-owner, NOT_FOUND if RAM
- * was lost. Caller buffers are borrowed for this call only. */
 /* One outstanding snapshot per instance. Keep out alive until completion.
  * On error out is untouched. Local completion may run inline. */
 will_status_t will_mem_fetch(will_wdsm_memory_t *, will_mem_ref_t, uint32_t offset,
                              void *out, uint32_t length, uint16_t timeout_ms,
                              will_wdsm_done_t, void *);
+/* Synchronous local copies, byte offsets relative to the object. No implicit
+ * migration. BUSY while frozen, REJECTED for a non-owner, NOT_FOUND if RAM
+ * was lost. Caller buffers are borrowed for this call only. */
 will_status_t will_mem_read(will_wdsm_memory_t *, will_mem_ref_t,
                             uint32_t offset, void *out, uint32_t size);
+/* Writes also require the installed roster to be locally reachable and
+ * each remote member to be online at its installed epoch. A locally observed
+ * disconnect or epoch mismatch prevents the copy and returns OFFLINE. */
 will_status_t will_mem_write(will_wdsm_memory_t *, will_mem_ref_t,
                              uint32_t offset, const void *data, uint32_t size);
 

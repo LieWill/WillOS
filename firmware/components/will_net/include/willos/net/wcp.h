@@ -128,15 +128,27 @@ will_wcp_send_prefixed(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
                        const void *prefix, size_t prefix_size, const void *data,
                        size_t data_size, const will_wcp_options_t *options,
                        will_wcp_complete_t done, void *ctx, uint32_t *ticket);
+/* The queued message expires at the absolute monotonic time in ms.
+ * Zero uses the default transport lifetime. */
+will_wcp_status_t
+will_wcp_send_prefixed_until(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
+                             const void *prefix, size_t prefix_size,
+                             const void *data, size_t data_size,
+                             const will_wcp_options_t *options, uint64_t expires,
+                             will_wcp_complete_t done, void *ctx, uint32_t *ticket);
 /* Handler only, after queuing a reliable single-frame RPC response. */
 void will_wcp_response_queued(will_wcp_t *);
 /* Complete a request only after validating its matching RPC response. */
 bool will_wcp_confirm(will_wcp_t *, uint32_t ticket);
 bool will_wcp_cancel(will_wcp_t *wcp, uint32_t ticket);
+/* Adapters can advance time, deliver input and update services, then flush.
+ * Poll performs both phases for standalone transport use. */
+void will_wcp_advance(will_wcp_t *wcp, uint64_t now_ms);
+void will_wcp_flush(will_wcp_t *wcp);
 void will_wcp_poll(will_wcp_t *wcp, uint64_t now_ms);
-/* Latest monotonic time supplied to poll, in ms. Zero before the first
- * poll or for a null instance. Receive handlers run on the same owner. */
 uint64_t will_wcp_next_deadline(const will_wcp_t *);
+/* Latest monotonic time supplied to advance or poll, in ms. Zero before
+ * the first advance or for a null instance. */
 uint64_t will_wcp_now_ms(const will_wcp_t *wcp);
 /* Services and WCP share a monotonic clock. Receive handlers can run
  * after transport polling but before the next service poll. */

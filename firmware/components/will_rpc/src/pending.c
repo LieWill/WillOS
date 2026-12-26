@@ -20,6 +20,19 @@ void rpc_complete(pending_t *p, will_wcp_rpc_result_t result,
     done(result, data, size, ctx);
 }
 
+bool will_wcp_rpc_cancel(will_wcp_rpc_t *rpc, will_wcp_rpc_done_t done, void *ctx) {
+    if (!rpc || rpc->closing || !done)
+        return false;
+    for (unsigned i = 0; i < PENDING_COUNT; ++i) {
+        pending_t *p = &rpc->pending[i];
+        if (p->id && p->done == done && p->ctx == ctx) {
+            rpc_complete(p, WILL_WCP_RPC_LINK, NULL, 0);
+            return true;
+        }
+    }
+    return false;
+}
+
 void will_wcp_rpc_stats(const will_wcp_rpc_t *rpc, will_wcp_rpc_stats_t *out) {
     if (rpc && out)
         *out = rpc->stats;

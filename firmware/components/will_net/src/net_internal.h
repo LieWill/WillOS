@@ -104,5 +104,3 @@ void net_sync_clock(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
                     const uint8_t *data);
 bool net_send_data(will_wcp_t *w);
 void net_probe(will_wcp_t *, uint64_t now, uint64_t interval);
-void net_advance(will_wcp_t *, uint64_t);
-void net_flush(will_wcp_t *);

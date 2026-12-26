@@ -755,12 +755,10 @@ will_status_t will_mem_free(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16_t 
                              done, ctx);
 }
 
-static will_status_t access_bytes(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
-                                  void *out, const void *in, uint32_t size) {
+static will_status_t local_bytes(will_wdsm_memory_t *m, will_mem_ref_t ref,
+                                 uint32_t offset, uint32_t size, uint8_t **data) {
     will_page_id_t page;
     will_page_entry_t entry;
-    if (!out && !in)
-        return WILL_ERR_INVALID;
     will_status_t status = lookup(m, ref, &page, &entry);
     if (status != WILL_OK)
         return status;
@@ -770,20 +768,23 @@ static will_status_t access_bytes(will_wdsm_memory_t *m, will_mem_ref_t ref, uin
     if (!will_range_valid((will_range_t){offset, size}, entry.bytes))
         return WILL_ERR_INVALID;
 #ifdef CONFIG_WILL_PMA_WINDOW
-    if (will_fault_pinned(m,page))
+    if (will_fault_pinned(m, page))
         return WILL_ERR_BUSY;
 #endif
-    uint8_t *data = m->managed->objects[page].ram.data + offset;
-    if (in)
-        memcpy(data, in, size);
-    else
-        memcpy(out, data, size);
+    *data = m->managed->objects[page].ram.data + offset;
     return WILL_OK;
 }
 
 will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
                             void *out, uint32_t size) {
-    will_status_t status = access_bytes(m, ref, offset, out, NULL, size);
+    if (!out)
+        return WILL_ERR_INVALID;
+    uint8_t *data;
+    will_status_t status = local_bytes(m, ref, offset, size, &data);
+    if (status == WILL_OK) {
+        memcpy(out, data, size);
+        return WILL_OK;
+    }
     if (status != WILL_ERR_OFFLINE || m->local != m->master)
         return status;
     will_page_id_t page;
@@ -806,7 +807,21 @@ will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t 
 }
 will_status_t will_mem_write(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
                              const void *in, uint32_t size) {
-    return access_bytes(m, ref, offset, NULL, in, size);
+    if (!in)
+        return WILL_ERR_INVALID;
+    uint8_t *data;
+    will_status_t status = local_bytes(m, ref, offset, size, &data);
+    if (status != WILL_OK)
+        return status;
+    const will_member_view_t *view = will_txn_view(m->txn);
+    if (view->reachable != view->roster)
+        return WILL_ERR_OFFLINE;
+    for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
+        if (id != m->local && (view->roster & will_member_bit(id)) &&
+            !connected(m, id))
+            return WILL_ERR_OFFLINE;
+    memcpy(data, in, size);
+    return WILL_OK;
 }
 
 typedef struct {

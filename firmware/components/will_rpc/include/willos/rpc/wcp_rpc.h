@@ -35,6 +35,9 @@ will_wcp_status_t will_wcp_rpc_request(will_wcp_rpc_t *, uint8_t peer,
                                        uint32_t version, const void *data,
                                        size_t size, uint64_t timeout_ms,
                                        will_wcp_rpc_done_t done, void *ctx);
+/* On the owner task, cancel one pending request matching done and ctx.
+ * The matching callback runs inline with LINK before this returns true. */
+bool will_wcp_rpc_cancel(will_wcp_rpc_t *, will_wcp_rpc_done_t done, void *ctx);
 typedef struct {
     uint64_t ok, failed, timed_out;
 } will_wcp_rpc_stats_t;

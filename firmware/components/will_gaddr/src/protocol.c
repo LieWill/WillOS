@@ -21,6 +21,8 @@ static will_status_t link_status(will_wcp_status_t status) {
         return WILL_ERR_OFFLINE;
     case WILL_WCP_REJECTED:
         return WILL_ERR_REJECTED;
+    case WILL_WCP_TIMEOUT:
+        return WILL_ERR_TIMEOUT;
     default:
         return WILL_ERR_IO;
     }
@@ -292,6 +294,7 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
     uint64_t now = will_wcp_service_now_ms(space->net, space->now);
     if (UINT64_MAX - now < timeout)
         return WILL_ERR_INVALID;
+    uint64_t deadline = now + timeout;
     if (space->done || space->next_id == UINT32_MAX ||
         space->active == space->local || space->clients[space->local].queued)
         return WILL_ERR_BUSY;
@@ -329,14 +332,14 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         will_write_le(data + 12, bytes, 4);
         will_write_le(data + 16, entry.ownership, 4);
         const will_wcp_options_t options = {WILL_WCP_P0, true, request.id};
-        status = link_status(
-            will_wcp_send(space->net, space->master, WILL_WCP_ADDR_REQ, data,
-                          sizeof(data), &options, NULL, NULL, &space->ticket));
+        status = link_status(will_wcp_send_prefixed_until(
+            space->net, space->master, WILL_WCP_ADDR_REQ, NULL, 0, data,
+            sizeof(data), &options, deadline, NULL, NULL, &space->ticket));
         if (status != WILL_OK)
             return status;
     }
     space->pending = request;
-    space->deadline = now + timeout;
+    space->deadline = deadline;
     space->requested_master_epoch = expected->master_epoch;
     space->done = done;
     space->done_ctx = ctx;

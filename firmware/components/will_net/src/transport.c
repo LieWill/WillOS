@@ -127,13 +127,24 @@ will_wcp_send_prefixed(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
                        const void *prefix, size_t prefix_size, const void *data,
                        size_t data_size, const will_wcp_options_t *options,
                        will_wcp_complete_t done, void *ctx, uint32_t *ticket) {
-    if ((!prefix && prefix_size) || prefix_size > WILL_WCP_MAX_MESSAGE ||
+    return will_wcp_send_prefixed_until(w, dst, type, prefix, prefix_size, data,
+                                       data_size, options, 0, done, ctx, ticket);
+}
+
+will_wcp_status_t
+will_wcp_send_prefixed_until(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
+                             const void *prefix, size_t prefix_size,
+                             const void *data, size_t data_size,
+                             const will_wcp_options_t *options, uint64_t expires,
+                             will_wcp_complete_t done, void *ctx, uint32_t *ticket) {
+    if ((!prefix && prefix_size) || (!data && data_size) ||
+        prefix_size > WILL_WCP_MAX_MESSAGE ||
         data_size > WILL_WCP_MAX_MESSAGE - prefix_size)
         return WILL_WCP_INVALID;
     will_wcp_reservation_t handle;
     uint8_t *copy;
     will_wcp_status_t result = will_wcp_tx_reserve(w, dst, type,
-        prefix_size + data_size, options, 0, &handle, &copy);
+        prefix_size + data_size, options, expires, &handle, &copy);
     if (result != WILL_WCP_OK)
         return result;
     if (prefix_size)
@@ -295,7 +306,7 @@ bool will_wcp_cancel(will_wcp_t *w, uint32_t ticket) {
     return false;
 }
 
-void net_advance(will_wcp_t *w, uint64_t now) {
+void will_wcp_advance(will_wcp_t *w, uint64_t now) {
     if (!w || !w->running || now < w->now)
         return;
     w->now = now;
@@ -328,8 +339,8 @@ void net_advance(will_wcp_t *w, uint64_t now) {
 void will_wcp_poll(will_wcp_t *w, uint64_t now) {
     if (!w || !w->running || now < w->now)
         return;
-    net_advance(w, now);
-    net_flush(w);
+    will_wcp_advance(w, now);
+    will_wcp_flush(w);
 }
 
 uint64_t will_wcp_now_ms(const will_wcp_t *w) { return w ? w->now : 0; }

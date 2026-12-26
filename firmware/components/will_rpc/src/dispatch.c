@@ -1,15 +1,22 @@
 #include "rpc_internal.h"
 
-static const will_wcp_type_t types[] = {
-    WILL_WCP_PAGE_REQ,    WILL_WCP_PAGE_COMMIT, WILL_WCP_CODE_REQ,
-    WILL_WCP_TASK_CREATE, WILL_WCP_APPLY, WILL_WCP_PAGE_DATA,   WILL_WCP_PAGE_RESULT,
-    WILL_WCP_CODE_DATA,   WILL_WCP_TASK_RESULT, WILL_WCP_APPLY_RESULT,
+static const struct {
+    will_wcp_type_t request;
+    will_wcp_type_t response;
+} operations[] = {
+    {WILL_WCP_PAGE_REQ, WILL_WCP_PAGE_DATA},
+    {WILL_WCP_PAGE_COMMIT, WILL_WCP_PAGE_RESULT},
+    {WILL_WCP_CODE_REQ, WILL_WCP_CODE_DATA},
+    {WILL_WCP_TASK_CREATE, WILL_WCP_TASK_RESULT},
+    {WILL_WCP_APPLY, WILL_WCP_APPLY_RESULT},
 };
 
+enum { OPERATION_COUNT = sizeof(operations) / sizeof(operations[0]) };
+
 will_wcp_type_t rpc_response_type(will_wcp_type_t request) {
-    for (unsigned i = 0; i < 5; ++i)
-        if (types[i] == request)
-            return types[i + 5];
+    for (unsigned i = 0; i < OPERATION_COUNT; ++i)
+        if (operations[i].request == request)
+            return operations[i].response;
     return 0;
 }
 
@@ -76,6 +83,11 @@ static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
     return true;
 }
 
+static void unregister_operation(will_wcp_t *wcp, unsigned i) {
+    will_wcp_register(wcp, operations[i].request, NULL, NULL);
+    will_wcp_register(wcp, operations[i].response, NULL, NULL);
+}
+
 will_wcp_rpc_t *will_wcp_rpc_create(will_wcp_t *wcp,
                                     const will_wcp_providers_t *providers) {
     if (!wcp)
@@ -86,23 +98,29 @@ will_wcp_rpc_t *will_wcp_rpc_create(will_wcp_t *wcp,
     rpc->wcp = wcp;
     if (providers)
         rpc->providers = *providers;
-    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        if (!will_wcp_register(wcp, types[i], dispatch, rpc)) {
-            while (i)
-                will_wcp_register(wcp, types[--i], NULL, NULL);
-            free(rpc);
-            return NULL;
+    unsigned i = 0;
+    for (; i < OPERATION_COUNT; ++i) {
+        if (!will_wcp_register(wcp, operations[i].request, dispatch, rpc))
+            break;
+        if (!will_wcp_register(wcp, operations[i].response, dispatch, rpc)) {
+            will_wcp_register(wcp, operations[i].request, NULL, NULL);
+            break;
         }
     }
-    return rpc;
+    if (i == OPERATION_COUNT)
+        return rpc;
+    while (i)
+        unregister_operation(wcp, --i);
+    free(rpc);
+    return NULL;
 }
 
 void will_wcp_rpc_destroy(will_wcp_rpc_t *rpc) {
     if (!rpc || rpc->closing)
         return;
     rpc->closing = true;
-    for (unsigned i = 0; i < sizeof(types) / sizeof(types[0]); ++i)
-        will_wcp_register(rpc->wcp, types[i], NULL, NULL);
+    for (unsigned i = 0; i < OPERATION_COUNT; ++i)
+        unregister_operation(rpc->wcp, i);
     for (unsigned i = 0; i < PENDING_COUNT; ++i)
         if (rpc->pending[i].id)
             rpc_complete(&rpc->pending[i], WILL_WCP_RPC_LINK, NULL, 0);
