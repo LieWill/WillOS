@@ -2,7 +2,7 @@
 
 bool will_txn_get(const will_txn_t *txn, uint8_t resource,
                   will_resource_t *out) {
-    if (!txn || !out || resource >= WILL_TXN_RESOURCES)
+    if (!txn || !out || !txn->store_ready || resource >= WILL_TXN_RESOURCES)
         return false;
     if (txn->local != txn->config.master &&
         (!will_member_ready(txn->members) ||

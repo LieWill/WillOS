@@ -1,5 +1,5 @@
 #pragma once
-enum { WILL_MEMBER_SNAPSHOT_MAX = 224 };
+enum { WILL_MEMBER_SNAPSHOT_MAX = 224, WILL_MEMBER_LAYOUT_BYTES = 16 };
 #include "willos/net/wcp.h"
 
 typedef struct will_member will_member_t;
@@ -25,3 +25,7 @@ uint8_t will_member_bit(uint8_t id);
 bool will_member_configure_mesh(will_wcp_config_t *, uint8_t master,
                                 uint8_t roster);
 void will_member_resync(will_member_t *, uint8_t peer);
+/* Bind the versioned VIEW prefix before installing a view. Byte zero is
+ * reserved as the prefix marker and must be zero. */
+bool will_member_bind_layout(will_member_t *,
+                             const uint8_t layout[WILL_MEMBER_LAYOUT_BYTES]);

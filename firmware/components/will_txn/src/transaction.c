@@ -44,7 +44,8 @@ static void changed(void *ctx, const will_member_view_t *view) {
     if (txn->config.changed)
         txn->config.changed(txn->config.ctx, view);
 }
-will_txn_t *will_txn_create(will_wcp_t *net, const will_txn_config_t *config) {
+will_txn_t *txn_create(will_wcp_t *net, const will_txn_config_t *config,
+                       const txn_store_t *store) {
     if (!config || !net || !!config->load != !!config->save)
         return NULL;
     will_txn_t *txn = calloc(1, sizeof(*txn));
@@ -53,9 +54,14 @@ will_txn_t *will_txn_create(will_wcp_t *net, const will_txn_config_t *config) {
     txn->config = *config;
     txn->net = net;
     txn->local = will_wcp_local_id(net);
+    txn->store = store;
+    txn->layout[1] = TXN_LAYOUT_VERSION;
+    txn->layout[2] = WILL_TXN_RESOURCES;
+    txn->layout[3] = TXN_DIRECTORY_VERSION;
+    txn->store_ready = !store || txn->local != config->master;
     if (txn->local == config->master) {
         txn->master_epoch = will_wcp_epoch(net);
-        if (!txn_load(txn)) {
+        if (!store && !txn_load(txn, txn->layout)) {
             free(txn);
             return NULL;
         }
@@ -77,6 +83,30 @@ will_txn_t *will_txn_create(will_wcp_t *net, const will_txn_config_t *config) {
         }
     }
     return txn;
+}
+will_txn_t *will_txn_create(will_wcp_t *net, const will_txn_config_t *config) {
+    return txn_create(net, config, NULL);
+}
+bool will_txn_bind_layout(will_txn_t *txn, will_wcp_t *net, uint64_t base,
+                          uint32_t page_size) {
+    if (!txn || txn->net != net || !page_size)
+        return false;
+    uint8_t layout[WILL_MEMBER_LAYOUT_BYTES];
+    memcpy(layout, txn->layout, sizeof(layout));
+    will_wcp_write_le(layout + TXN_LAYOUT_BASE, base, 8);
+    will_wcp_write_le(layout + TXN_LAYOUT_PAGE_SIZE, page_size, 4);
+    if (txn->layout_bound)
+        return !memcmp(txn->layout, layout, sizeof(layout));
+    if (will_txn_view(txn)->version ||
+        (txn->store && txn->local == txn->config.master && txn->store_ready))
+        return false;
+    if ((!txn->store_ready && !txn_load(txn, layout)) ||
+        !will_member_bind_layout(txn->members, layout))
+        return false;
+    memcpy(txn->layout, layout, sizeof(layout));
+    txn->layout_bound = true;
+    txn->store_ready = true;
+    return true;
 }
 void txn_cancel_links(will_txn_t *txn) {
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
@@ -110,6 +140,14 @@ void will_txn_poll(will_txn_t *txn, uint64_t now) {
     if (!txn || now < txn->now)
         return;
     txn->now = now;
+    if (!txn->store_ready) {
+        if (txn->store_attempted)
+            return;
+        txn->store_attempted = true;
+        txn->store_ready = txn_load(txn, txn->layout);
+        if (!txn->store_ready)
+            return;
+    }
     now = will_wcp_service_now_ms(txn->net, now);
     will_member_poll(txn->members, now);
     if (txn->state != WILL_TXN_PREPARING || txn->local != txn->config.master)

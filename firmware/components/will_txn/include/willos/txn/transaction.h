@@ -44,6 +44,10 @@ typedef struct {
     void *ctx;
 } will_txn_config_t;
 will_txn_t *will_txn_create(will_wcp_t *, const will_txn_config_t *);
+/* Attach the address layout before the first view is installed. A bound
+ * transaction service can only be attached again with the same layout. */
+bool will_txn_bind_layout(will_txn_t *, will_wcp_t *, uint64_t base,
+                          uint32_t page_size);
 void will_txn_destroy(will_txn_t *);
 void will_txn_poll(will_txn_t *, uint64_t now_ms);
 bool will_txn_ready(const will_txn_t *);

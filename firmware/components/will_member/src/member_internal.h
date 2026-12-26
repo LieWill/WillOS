@@ -16,6 +16,8 @@ struct will_member {
     will_member_hooks_t hooks;
     member_link_t links[WILL_WCP_MAX_NODES + 1];
     uint64_t now, next_request;
+    uint8_t layout[WILL_MEMBER_LAYOUT_BYTES];
+    bool layout_bound;
 };
 bool member_receive(will_wcp_t *, const will_wcp_message_t *, void *);
 void member_heartbeat(will_member_t *);

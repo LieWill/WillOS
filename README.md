@@ -15,7 +15,7 @@ WillOS 是面向 ESP32-C61 N8R2 的嵌入式分布式系统项目，使用 ESP-I
 | --- | --- |
 | `firmware/` | ESP-IDF 固件工程，包含启动入口和分层组件 |
 | `tools/` | 主机端代码打包、节点管理及辅助脚本 |
-| `tests/` | 单元、集成、分布式、故障和性能测试 |
+| `tests/` | 测试计划，主机用例见 `text/wcp/` |
 | `examples/` | 示例应用 |
 | `text/wcp/` | WCP 主机测试、ESP32-C61 例程和基准数据工具 |
 | `docs/` | 设计与协议文档 |
@@ -26,11 +26,11 @@ WillOS 是面向 ESP32-C61 N8R2 的嵌入式分布式系统项目，使用 ESP-I
 ## 当前状态
 执行记录见 [实施状态](docs/implementation-status.md)。
 
-工程支持单节点调度、单主多从成员同步、逻辑页面分配、[整对象所有权迁移](docs/memory-model.md)、旧页面缓存与写回，以及预注册入口的远程线程执行。`CONFIG_WILL_WCP_ENABLE` 可启用 WCP 启动入口。[运行时文档](docs/runtime.md) 说明启动方式与应用接口。主机验证及实机依赖详见实施状态。[WCP 测试与运行说明](text/wcp/README.md)
+工程支持单节点调度、单主多从成员同步、逻辑页面分配、[整对象所有权迁移](docs/memory-model.md)、远端只读快照与持有者本地计算，以及预注册入口的远程线程执行。`CONFIG_WILL_WCP_ENABLE` 可启用 WCP 启动入口。[运行时文档](docs/runtime.md) 说明启动方式与应用接口。主机验证及实机依赖详见实施状态。[WCP 测试与运行说明](text/wcp/README.md)
 
 每台设备的线程栈和预留堆始终归本机使用。默认保留 16 KiB 内部 SRAM 作为私有堆。参见[地址分区、PSRAM 与缺页实验](docs/vmem.md)。
 
-集群使用 WCP v3，所有节点须同步更新固件。新应用使用 `will_mem_alloc/acquire/read/write/free`，持有者可直接修改和回收对象。生产主节点持久化归属目录，RAM 中的业务数据需另行备份。
+集群使用 WCP v3，所有节点须同步更新固件。新版 VIEW 和 NVS 目录带地址布局信息，升级前请先阅读[目录迁移说明](firmware/components/will_txn/README.md)。新应用使用 `will_mem_alloc/acquire/read/write/free`，持有者可直接修改和回收对象。生产主节点持久化归属目录，RAM 中的业务数据需另行备份。
 
 ## WSL 构建
 

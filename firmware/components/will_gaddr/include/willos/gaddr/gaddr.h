@@ -27,7 +27,8 @@ typedef struct {
 /* All nodes must use the same base and page size. A space has exactly
  * WILL_TXN_RESOURCES pages. A space borrows the network and transaction
  * service. Create one per WCP session and destroy it before those services.
- * Calls and callbacks run on the WCP owner task; they do not block. */
+ * Create before polling. The master may load its NVS directory here.
+ * Subsequent calls and callbacks run on the WCP owner task. */
 will_gaddr_space_t *will_gaddr_create(will_wcp_t *net, will_txn_t *txn,
                                       will_gaddr_t base, uint32_t page_size);
 void will_gaddr_destroy(will_gaddr_space_t *space);

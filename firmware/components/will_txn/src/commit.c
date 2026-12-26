@@ -19,7 +19,7 @@ void txn_decide(will_txn_t *txn, bool commit) {
         if (!txn_save(txn)) {
             txn->entries[txn->resource] = previous;
             txn->state = WILL_TXN_ABORTED;
-        } else if (txn->config.save)
+        } else if (txn->config.save || txn->store)
             ++txn->saves;
     }
     txn_finish(txn);

@@ -34,6 +34,10 @@ will_gaddr_space_t *will_gaddr_create(will_wcp_t *net, will_txn_t *txn,
         free(space);
         return NULL;
     }
+    if (!will_txn_bind_layout(txn, net, base, page_size)) {
+        will_gaddr_destroy(space);
+        return NULL;
+    }
     return space;
 }
 

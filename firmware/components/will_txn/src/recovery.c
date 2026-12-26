@@ -32,18 +32,21 @@ static bool decode(will_txn_t *txn, const uint8_t *data) {
     memcpy(txn->entries, entries, sizeof(entries));
     return true;
 }
-bool txn_load(will_txn_t *txn) {
+bool txn_load(will_txn_t *txn, const uint8_t *layout) {
     uint8_t data[WILL_TXN_STORE_SIZE] = {0};
+    if (txn->store)
+        return txn->store->load(layout, data, sizeof(data)) && decode(txn, data);
     return !txn->config.load ||
            (txn->config.load(txn->config.ctx, data, sizeof(data)) &&
             decode(txn, data));
 }
 bool txn_save(will_txn_t *txn) {
-    if (!txn->config.save)
+    if (!txn->config.save && !txn->store)
         return true;
     uint8_t data[WILL_TXN_STORE_SIZE];
     encode(txn, data);
-    return txn->config.save(txn->config.ctx, data, sizeof(data));
+    return txn->store ? txn->store->save(txn->layout, data, sizeof(data))
+                      : txn->config.save(txn->config.ctx, data, sizeof(data));
 }
 size_t txn_snapshot(void *ctx, uint8_t *data, size_t capacity) {
     will_txn_t *txn = ctx;
