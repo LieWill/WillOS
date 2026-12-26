@@ -1,0 +1,152 @@
+"""Link named RV32 groups into deterministic, immutable XIP pages."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+BASE, PAGE = 0x43E00000, 65536
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def build(source, dest, prefix):
+    spec = json.loads(source.read_text())
+    dest.mkdir(parents=True, exist_ok=True)
+    lock = dest / "layout.json"
+    old = json.loads(lock.read_text()) if lock.exists() else {"groups": {}, "entries": {}}
+    # Never accept stale output after a failed incremental repack.
+    marker = dest / "trap.sha256"
+    marker.unlink(missing_ok=True)
+    groups = {}
+    exports = {}
+    slots = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        def tool(name, *args):
+            return subprocess.check_output([prefix + name, *args], cwd=tmp, text=True)
+
+        for i, g in enumerate(spec["units"]):
+            uid = str(g["id"])
+            require(uid not in groups and 1 <= g["provider"] <= 8, uid)
+            obj = f"g{i}.o"
+            Path(tmp, obj).write_bytes((source.parent / g["file"]).read_bytes())
+            header = tool("readelf", "-h", obj)
+            require("RISC-V" in header and "ELF32" in header and "little endian" in header
+                    and "REL (Relocatable file)" in header and "soft-float ABI" in header, obj)
+            size = 0
+            for line in tool("size", "-A", obj).splitlines():
+                fields = line.split()
+                if fields and fields[0].startswith((".text", ".rodata", ".srodata")):
+                    size += int(fields[1]) + 3
+            require(0 < size <= PAGE, obj)
+            names = {l.split()[0] for l in tool("nm", "-Pg", "--defined-only", obj).splitlines()
+                     if l.split()[1] == "T"}
+            for f in g["functions"]:
+                key = str(f["id"])
+                require(key not in exports and f["symbol"] in names and 0 < f["id"] < 2**32, key)
+                exports[key] = (uid, f["symbol"], g["version"])
+            groups[uid] = (g, obj, size)
+        require(0 < len(exports) <= 64 and spec["abi"] == 1, "ABI or function count")
+        for uid in sorted(groups, key=lambda k: (k not in old["groups"] and "page" not in groups[k][0],
+                                                 -groups[k][2], k)):
+            g, obj, size = groups[uid]
+            page = g.get("page", old["groups"].get(uid))
+            for n in range(32) if page is None else [page]:
+                require(0 <= n < 32, "invalid page")
+                slot = slots.setdefault(n, [])
+                if (not slot or groups[slot[0]][0]["provider"] == g["provider"]) and sum(
+                        groups[u][2] for u in slot) + size <= PAGE:
+                    slot.append(uid)
+                    break
+            else:
+                raise ValueError("group overflow/provider mismatch " + uid)
+        for uid, (group, obj, _) in groups.items():
+            allowed = set()
+            for export in group["functions"]:
+                for dep in export.get("depends", []):
+                    target = exports.get(str(dep["id"]))
+                    require(target and target[2] == dep["version"], "missing export or version conflict")
+                    allowed.add(target[1])
+            imports = {line.split()[0] for line in tool("nm", "-Pg", "--undefined-only", obj).splitlines()}
+            require(imports <= allowed, "undeclared imports " + str(imports - allowed))
+        pages = {u: n for n, members in slots.items() for u in members}
+        # The zero page traps instruction fetches only. Permit cross-page
+        # imports solely as zero-addend transfers to declared entry symbols.
+        owners = {name: pages[uid] for uid, name, _ in exports.values()}
+        for uid, (_, obj, _) in groups.items():
+            section = ""
+            for line in tool("readelf", "-Wr", obj).splitlines():
+                if line.startswith("Relocation section "):
+                    section = line.split("'")[1]
+                    continue
+                fields = line.split()
+                if len(fields) < 5 or not fields[2].startswith("R_RISCV_"):
+                    continue
+                symbol = fields[4]
+                if symbol not in owners or owners[symbol] == pages[uid]:
+                    continue
+                require(section.startswith(".rela.text") and
+                        fields[2] in {"R_RISCV_CALL", "R_RISCV_CALL_PLT",
+                                      "R_RISCV_JAL", "R_RISCV_RVC_JUMP"} and
+                        fields[5:] == ["+", "0"],
+                        "unsafe cross-page relocation " + obj + ": " + line)
+        rules = ["SECTIONS {"]
+        for n, members in sorted(slots.items()):
+            rules.append(f".p{n} {BASE+n*PAGE:#x} : {{")
+            for u in sorted(members):
+                rules.append(groups[u][1] + "(.text* .rodata* .srodata*)")
+            rules.append("}")
+        rules += ["/DISCARD/ : { *(.comment .note.GNU-stack .riscv.attributes .debug*) }",
+                  ".bad : { *(*) }", 'ASSERT(SIZEOF(.bad) == 0, "unsupported sections")', "}"]
+        Path(tmp, "pages.ld").write_text("\n".join(rules))
+        tool("ld", "--no-relax", "-m", "elf32lriscv", "-T", "pages.ld", "-o", "pages.elf",
+             *(v[1] for v in groups.values()))
+        symbols = {r[0]: int(r[2], 16) for r in map(str.split, tool("nm", "-Pg", "pages.elf").splitlines())}
+        entries = {}
+        functions = []
+        for fid, (uid, name, version) in exports.items():
+            pc = symbols[name]
+            n = pages[uid]
+            require(0 <= pc-BASE-n*PAGE < PAGE and pc % 2 == 0 and 0 < version < 2**32, name)
+            require(old["entries"].get(fid, pc) == pc, "public address moved " + name)
+            entries[fid] = pc
+            functions.append(f"{{{fid},{n+1},{pc%PAGE},{version}}}")
+        lines = ['#include "willos/wcode/pages.h"', 'static const will_code_page_t pages[] = {']
+        def array(b):
+            return "{" + ",".join(map(str, b)) + "}"
+        for n, members in sorted(slots.items()):
+            tool("objcopy", "-O", "binary", "-j", f".p{n}", "pages.elf", "page.bin")
+            data = Path(tmp, "page.bin").read_bytes()
+            # Leave the last halfword zero. No linked instruction can start
+            # there and consume bytes from the next virtual page.
+            require(0 < len(data) <= PAGE - 2, "image crosses page guard")
+            digest = hashlib.sha256(data.ljust(PAGE,bytes(1))).digest()
+            layout = hashlib.sha256(json.dumps({k:v for k,v in entries.items() if (v-BASE)//PAGE == n},
+                                               sort_keys=True).encode()).digest()
+            provider = groups[members[0]][0]["provider"]
+            version = max(groups[u][0]["version"] for u in members)
+            lines.append("{{.id=%d,.provider=%d,.abi=1,.version=%d,.logical_address=%d,"
+                         ".byte_size=%d,.sha256=%s},%s}," %
+                         (n+1,provider,version,BASE+n*PAGE,len(data),array(digest),array(layout)))
+            (dest / f"page-{n+1}.bin").write_bytes(data)
+        lines += ["};", "static const will_code_entry_t entries[] = {"+",".join(functions)+"};",
+                  "const will_code_manifest_t will_pages = {pages,entries,%d,%d};" %
+                  (len(slots),len(entries))]
+        (dest / "pages.c").write_text("\n".join(lines)+"\n")
+        artifacts = ["pages.c"] + [f"page-{n+1}.bin" for n in sorted(slots)]
+        marker.write_text("".join(hashlib.sha256((dest / name).read_bytes()).hexdigest()
+                                  + "  " + name + "\n" for name in artifacts))
+        lock.write_text(json.dumps({"groups":pages,"entries":entries},indent=2)+"\n")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("dest", type=Path)
+    parser.add_argument("--prefix", default="riscv32-esp-elf-")
+    args = parser.parse_args()
+    build(args.manifest,args.dest,args.prefix)

@@ -4,7 +4,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
-#include "mbedtls/md.h"
+#include "willos/idf_crypto.h"
 #include "net_internal.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -93,8 +93,7 @@ static void send_cb(const esp_now_send_info_t *info,
 static bool hmac(void *ctx, const uint8_t *key, size_t key_length,
                  const uint8_t *data, size_t length, uint8_t digest[32]) {
     (void)ctx;
-    return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key,
-                           key_length, data, length, digest) == 0;
+    return will_hmac_sha256(key, key_length, data, length, digest);
 }
 
 static void close_backend(void *ctx) {
@@ -293,12 +292,35 @@ will_wcp_espnow_transport(const will_wcp_espnow_config_t *config) {
                                   .ctx = (void *)config};
 }
 
+/* Called by a registered worker before it waits for its owner. A full
+ * queue already guarantees a wake. Workers join before backend shutdown. */
+void will_wcp_espnow_wake(void) {
+    uint8_t wake = RX_DEPTH;
+    if (backend.rx)
+        xQueueSend(backend.rx, &wake, 0);
+}
+
 bool will_wcp_espnow_step(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
                           void *ctx) {
+    /* Legacy periodic application hooks have no deadline contract. */
+    return will_wcp_espnow_until(wcp,tick,ctx,tick ? 0 : UINT64_MAX);
+}
+bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
+                           void *ctx, uint64_t service_deadline) {
     if (!wcp || !backend.rx || backend.fault)
         return false;
+    uint64_t deadline=will_wcp_next_deadline(wcp);
+    if (service_deadline<deadline) deadline=service_deadline;
+    uint64_t start=esp_timer_get_time()/1000;
+    TickType_t wait=1;
+    if (deadline==UINT64_MAX) wait=portMAX_DELAY;
+    else if (deadline>start) {
+        uint64_t ms=deadline-start;
+        if(ms>60000) ms=60000;
+        wait=(ms*configTICK_RATE_HZ+999)/1000;
+    }
     uint8_t index;
-    bool received = xQueueReceive(backend.rx, &index, 1) == pdTRUE;
+    bool received = xQueueReceive(backend.rx, &index, wait) == pdTRUE;
     uint64_t now = esp_timer_get_time() / 1000;
     net_advance(wcp, now);
     for (unsigned i = 0; received && i < 8; ++i) {

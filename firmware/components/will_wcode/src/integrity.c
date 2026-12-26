@@ -1,7 +1,7 @@
 #include "willos/wcode/elf.h"
 #include <string.h>
 #ifdef ESP_PLATFORM
-#include "mbedtls/sha256.h"
+#include "willos/idf_crypto.h"
 #else
 #include <openssl/sha.h>
 #endif
@@ -12,7 +12,7 @@ bool will_wcode_matches_digest(const will_code_unit_t *unit, const void *bytes,
         return false;
     uint8_t digest[WILL_WCODE_DIGEST_BYTES];
 #ifdef ESP_PLATFORM
-    if (mbedtls_sha256(bytes, size, digest, 0))
+    if (!will_sha256(bytes, size, digest))
         return false;
 #else
     if (!SHA256(bytes, size, digest))

@@ -8,4 +8,6 @@
 will_wcp_t *will_runtime_transport(const will_runtime_t *);
 void will_runtime_update(will_runtime_t *, uint64_t now_ms);
 
+
+uint64_t will_runtime_deadline_ms(const will_runtime_t *);
 #endif

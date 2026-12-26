@@ -1,7 +1,7 @@
 #include "runtime_probe.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "mbedtls/sha256.h"
+#include "willos/idf_crypto.h"
 #include "willos/runtime/transport.h"
 #include <inttypes.h>
 #include <stdatomic.h>
@@ -299,7 +299,7 @@ void bench_runtime(const bench_profile_t *profile) {
         .byte_size = sizeof(builtin_id),
         .build_id = {1},
     };
-    if (mbedtls_sha256(builtin_id, sizeof(builtin_id), unit.sha256, 0))
+    if (!will_sha256(builtin_id, sizeof(builtin_id), unit.sha256))
         return;
     const will_code_function_t function = {
         .id = entry.id, .unit = unit.id, .symbol = "double_u32"};

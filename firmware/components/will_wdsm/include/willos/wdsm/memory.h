@@ -2,9 +2,6 @@
 #define WILLOS_WDSM_MEMORY_H
 
 #include "willos/gaddr/gaddr.h"
-#include "willos/wdsm/certificate.h"
-
-enum { WILL_WDSM_BLOCK_BYTES = 256, WILL_WDSM_CACHE_SLOTS = 4 };
 
 typedef struct will_wdsm_memory will_wdsm_memory_t;
 typedef void (*will_wdsm_done_t)(will_status_t, void *);
@@ -85,40 +82,7 @@ will_wdsm_memory_t *will_wdsm_memory_create(will_wcp_t *, will_txn_t *,
                                             will_gaddr_space_t *);
 void will_wdsm_memory_destroy(will_wdsm_memory_t *);
 void will_wdsm_memory_poll(will_wdsm_memory_t *, uint64_t now_ms);
-/* Legacy APIs below accept unmanaged pages only.
- * Attach a caller-owned physical page after it is allocated locally. The
- * buffer remains borrowed until detach or destroy. Access it through the
- * local access API while attached. Detach before reattaching. A new
- * allocation may use a different buffer size within the logical page. */
-will_status_t will_wdsm_attach(will_wdsm_memory_t *, will_page_id_t,
-                               void *bytes, uint32_t size);
-void will_wdsm_detach(will_wdsm_memory_t *, will_page_id_t);
-will_status_t will_wdsm_local(will_wdsm_memory_t *, will_page_id_t,
-                              will_range_t, void *bytes, bool write);
-/* Open a remote extent in an empty slot. A slot owns its cached bytes for
- * its lease. A failed operation may leave the remote outcome unknown.
- * Remote replies must arrive within 500 ms, including relay time.
- * The callback receives its status once from poll or destroy. It may enqueue
- * another operation. Do not destroy the service or poll recursively. */
-will_status_t will_wdsm_open(will_wdsm_memory_t *, unsigned slot,
-                             will_page_id_t, will_range_t, will_wdsm_right_t,
-                             will_wdsm_done_t, void *ctx);
-will_status_t will_wdsm_cache_read(will_wdsm_memory_t *, unsigned slot,
-                                   will_range_t, void *bytes);
-will_status_t will_wdsm_cache_write(will_wdsm_memory_t *, unsigned slot,
-                                    will_range_t, const void *bytes);
-/* Ranges passed to cache read/write are page-relative. Commit only sends
- * the dirty range, retaining the lease. Writes are frozen while dirty data
- * has an unconfirmed commit. Retry commit on the same slot to reuse its
- * request ID, or discard the slot after an invalidation. */
-will_status_t will_wdsm_flush(will_wdsm_memory_t *, unsigned slot,
-                              will_wdsm_done_t, void *ctx);
-/* Once close is queued, cached access returns STALE. Success frees the slot.
- * On callback failure discard the invalid slot before opening it again. */
-will_status_t will_wdsm_close(will_wdsm_memory_t *, unsigned slot,
-                              will_wdsm_done_t, void *ctx);
-/* Local discard drops bytes and never claims that a remote write committed.
- * Remote authority expires at its lease deadline. */
-will_status_t will_wdsm_discard(will_wdsm_memory_t *, unsigned slot);
 
+
+uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *);
 #endif

@@ -2,9 +2,26 @@
 #define WILLOS_RUNTIME_H
 
 #include "willos/dthread/service.h"
+#include "willos/wcode/pages.h"
 #include "willos/wdsm/memory.h"
 
 typedef struct will_runtime will_runtime_t;
+/* Pure, bounded native operation on private scratch. No blocking or reentry. */
+typedef struct {
+    uint32_t id, version;
+    bool (*run)(uint8_t *, uint32_t length, uint32_t argument, uint32_t *result);
+} will_apply_entry_t;
+typedef struct {
+    will_mem_ref_t ref;
+    uint8_t owner;
+    uint64_t owner_epoch;
+    uint32_t request, ownership, offset, length, function, version, argument;
+} will_apply_request_t;
+/* One outstanding ID per caller boot and owner, increasing. Query the original
+ * owner with identical fields before issuing the next operation. Result is
+ * status (0 OK, 1 busy, 2 stale, 3 rejected) then 4 LE bytes. */
+will_wcp_status_t will_runtime_apply(will_runtime_t *, const will_apply_request_t *,
+    bool query, uint32_t timeout, will_wcp_rpc_done_t, void *);
 typedef enum {
     WILL_RUNTIME_LOCAL,
     WILL_RUNTIME_SYNCHRONIZING,
@@ -42,6 +59,11 @@ typedef struct {
     will_txn_t *(*open_transactions)(will_wcp_t *, uint8_t master,
                                      uint8_t roster);
     bool fixed_window;
+    const will_code_manifest_t *pages;
+    const will_runtime_code_t *images;
+    size_t image_count;
+    const will_apply_entry_t *methods;
+    size_t method_count;
 } will_runtime_config_t;
 
 /* Open and drive from one service task. The config is copied for startup.
@@ -61,6 +83,23 @@ const will_member_view_t *will_runtime_members(const will_runtime_t *);
 
 /* Use the target epoch from the member view for all calls associated with
  * one remote thread request. Code fetch returns a bounded unit block. */
+#ifdef ESP_PLATFORM
+/* Queue short work from any application task to the radio owner. Stop all
+ * producers before closing. ctx is borrowed until the single callback,
+ * which receives NULL on shutdown. No blocking or recursive shutdown. */
+typedef void (*will_runtime_action_t)(will_runtime_t *, void *);
+will_status_t will_runtime_post(will_runtime_t *, will_runtime_action_t, void *);
+#endif
+/* Blocking loader adapter. Only call from a worker while the owner polls. */
+#ifdef ESP_PLATFORM
+will_status_t will_runtime_page_pull(void *, const will_code_page_t *, unsigned,
+                                     void *, unsigned);
+#endif
+unsigned will_runtime_page_batch(will_runtime_t *, uint8_t);
+will_wcp_status_t will_runtime_page_request(will_runtime_t *,
+                                            const will_code_page_t *, unsigned,
+                                            unsigned, uint32_t,
+                                            will_wcp_rpc_done_t, void *);
 enum { WILL_RUNTIME_CODE_BLOCK = 1024 };
 will_wcp_status_t will_runtime_thread(
     will_runtime_t *, will_node_id_t peer, will_epoch_t target,

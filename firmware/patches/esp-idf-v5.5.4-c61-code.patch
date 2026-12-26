@@ -1,0 +1,48 @@
+--- a/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
++++ b/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
+@@ -238,6 +238,9 @@
+     _Static_assert(SOC_IROM_LOW < SOC_IROM_HIGH, "Invalid I/D_Cache region");
+ #endif
+ 
++#if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
++    PMP_ENTRY_SET(13, PMPADDR_NAPOT(0x43e00000u, 0x44000000u), PMP_NAPOT | RX);
++#endif
+     // 5. Peripheral addresses
+     const uint32_t pmpaddr12 = PMPADDR_NAPOT(SOC_PERIPHERAL_LOW, SOC_PERIPHERAL_HIGH);
+     PMP_ENTRY_SET(12, pmpaddr12, PMP_NAPOT | RW);
+--- a/components/esp_mm/esp_mmu_map.c
++++ b/components/esp_mm/esp_mmu_map.c
+@@ -234,6 +234,13 @@
+     }
+ 
+     //Count the mem regions left after coalescing
++#if CONFIG_WILL_CODE_FAULT
++    _Static_assert(CONFIG_MMU_PAGE_SIZE == 65536 && SOC_MMU_LINEAR_ADDRESS_REGION_NUM == 1, "WCODE layout");
++    if (hw_mem_regions[0].end != 0x2000000 || hw_mem_regions[0].max_slot_size < 0x200000) abort();
++    hw_mem_regions[0].end -= 0x200000;
++    hw_mem_regions[0].region_size -= 0x200000;
++    hw_mem_regions[0].max_slot_size -= 0x200000;
++#endif
+     uint32_t region_num = 0;
+     for (int i = 0; i < SOC_MMU_LINEAR_ADDRESS_REGION_NUM; i++) {
+         if (hw_mem_regions[i].caps != MEM_REGION_MERGED) {
+@@ -916,3 +923,19 @@
+     return is_overlapped;
+ }
+ #endif  //#if ENABLE_PADDR_CHECK
++
++#if CONFIG_WILL_CODE_FAULT
++bool will_sdk_code_map(uint32_t va, uint32_t pa, bool enable)
++{
++    if (va < 0x43e00000 || va >= 0x44000000 || ((va | pa) & 65535)) return false;
++    _lock_acquire(&s_mmu_ctx.mutex);
++    if (enable) s_do_mapping(MMU_TARGET_FLASH0, va, pa, 65536);
++    else s_do_unmapping(va, 65536);
++    _lock_release(&s_mmu_ctx.mutex);
++    if (!enable) return true;
++    esp_paddr_t check = 0;
++    mmu_target_t target;
++    return esp_mmu_vaddr_to_paddr((void *)va, &check, &target) == ESP_OK &&
++           check == pa && target == MMU_TARGET_FLASH0;
++}
++#endif

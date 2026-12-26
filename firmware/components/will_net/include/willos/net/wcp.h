@@ -136,6 +136,7 @@ bool will_wcp_cancel(will_wcp_t *wcp, uint32_t ticket);
 void will_wcp_poll(will_wcp_t *wcp, uint64_t now_ms);
 /* Latest monotonic time supplied to poll, in ms. Zero before the first
  * poll or for a null instance. Receive handlers run on the same owner. */
+uint64_t will_wcp_next_deadline(const will_wcp_t *);
 uint64_t will_wcp_now_ms(const will_wcp_t *wcp);
 /* Services and WCP share a monotonic clock. Receive handlers can run
  * after transport polling but before the next service poll. */

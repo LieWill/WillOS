@@ -48,3 +48,26 @@ static will_status_t unmap(void *ctx, uintptr_t handle) {
 will_wcode_mapper_t will_wcode_flash_mapper(will_port_store_t *store) {
     return (will_wcode_mapper_t){.ctx = store, .map = map, .unmap = unmap};
 }
+
+static bool page_read(void *c, unsigned a, void *b, size_t n) {
+    return will_port_store_read(c, a, b, n) == ESP_OK;
+}
+static bool page_write(void *c, unsigned a, const void *b, size_t n) {
+    return will_port_store_write(c, a, b, n) == ESP_OK;
+}
+static bool page_erase(void *c, unsigned a, size_t n) {
+    return will_port_store_erase(c, a, n) == ESP_OK;
+}
+bool will_wcode_flash_backend(will_port_store_t *store,
+                              will_code_backend_t *out) {
+    if (!store || !out || will_port_store_open("will_code", store) != ESP_OK ||
+        store->partition->address % WILL_CODE_SIZE ||
+        store->partition->size < 16 * WILL_CODE_SIZE ||
+        store->partition->encrypted)
+        return false;
+    *out = (will_code_backend_t){.ctx = store,
+                                 .read = page_read,
+                                 .write = page_write,
+                                 .erase = page_erase};
+    return true;
+}

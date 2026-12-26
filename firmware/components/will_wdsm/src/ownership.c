@@ -7,6 +7,8 @@
 #ifdef ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "willos/net/wcp_espnow.h"
 typedef TaskHandle_t worker_id_t;
 #else
 #include <pthread.h>
@@ -53,6 +55,10 @@ struct ownership {
     fetch_t fetch;
     uint32_t fetch_id;
     worker_id_t service;
+#ifdef ESP_PLATFORM
+    StaticSemaphore_t pin_storage;
+    SemaphoreHandle_t pin_signal;
+#endif
     atomic_uint pin_phase;
     will_mem_ref_t pin_ref;
     uint16_t pin_timeout;
@@ -593,6 +599,7 @@ bool ownership_start(will_wdsm_memory_t *m) {
     atomic_init(&m->managed->pin_phase, 0);
 #ifdef ESP_PLATFORM
     m->managed->service = xTaskGetCurrentTaskHandle();
+    m->managed->pin_signal = xSemaphoreCreateBinaryStatic(&m->managed->pin_storage);
     if (m->local == m->master) {
         for (uint8_t page = 0; page < WILL_TXN_RESOURCES; ++page) {
             will_resource_t e;
@@ -620,6 +627,9 @@ bool ownership_start(will_wdsm_memory_t *m) {
     will_gaddr_publication_check(m->directory, published, m->managed);
     return true;
 fail:
+#ifdef ESP_PLATFORM
+    vSemaphoreDelete(m->managed->pin_signal);
+#endif
     free(m->managed);
     m->managed = NULL;
     return false;
@@ -652,6 +662,9 @@ void ownership_stop(will_wdsm_memory_t *m) {
         }
     }
     will_mmu_close(window);
+#ifdef ESP_PLATFORM
+    vSemaphoreDelete(m->managed->pin_signal);
+#endif
     free(m->managed);
     m->managed = NULL;
 }
@@ -756,6 +769,10 @@ static will_status_t access_bytes(will_wdsm_memory_t *m, will_mem_ref_t ref, uin
         return status;
     if (!will_range_valid((will_range_t){offset, size}, entry.bytes))
         return WILL_ERR_INVALID;
+#ifdef CONFIG_WILL_PMA_WINDOW
+    if (will_fault_pinned(m,page))
+        return WILL_ERR_BUSY;
+#endif
     uint8_t *data = m->managed->objects[page].ram.data + offset;
     if (in)
         memcpy(data, in, size);
@@ -1064,6 +1081,9 @@ static void pin_acquired(will_status_t rc, will_page_id_t page, void *ctx) {
     }
     s->pin_result = rc;
     s->pin_phase = PIN_READY;
+#ifdef ESP_PLATFORM
+        xSemaphoreGive(s->pin_signal);
+#endif
 }
 
 static void pin_poll(will_wdsm_memory_t *m) {
@@ -1076,17 +1096,22 @@ static void pin_poll(will_wdsm_memory_t *m) {
     } else if (s->pin_phase == PIN_RELEASE) {
         s->pinned = false;
         s->pin_phase = PIN_DONE;
+#ifdef ESP_PLATFORM
+        xSemaphoreGive(s->pin_signal);
+#endif
     }
 }
 
 static void wait_pin(struct ownership *s, unsigned phase) {
-    while (s->pin_phase != phase) {
 #ifdef ESP_PLATFORM
-        vTaskDelay(1);
+    will_wcp_espnow_wake();
+    do {
+        while (xSemaphoreTake(s->pin_signal, portMAX_DELAY) != pdTRUE) {}
+    } while (s->pin_phase != phase);
 #else
+    while (s->pin_phase != phase)
         sched_yield();
 #endif
-    }
 }
 
 will_status_t will_vmem_run_pinned(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16_t timeout,
@@ -1114,4 +1139,13 @@ will_status_t will_vmem_run_pinned(will_wdsm_memory_t *m, will_mem_ref_t ref, ui
     wait_pin(s, PIN_DONE);
     s->pin_phase = PIN_IDLE;
     return rc;
+}
+
+uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *s) {
+    const struct ownership *o=s->managed;
+    if(o->move.sequence || o->pin_phase==PIN_REQUEST || o->pin_phase==PIN_RELEASE)
+        return s->now+1;
+    for(unsigned i=0;i<WILL_TXN_RESOURCES;i++)
+        if(o->objects[i].state==SCRUBBING) return s->now+1;
+    return o->fetch.done ? o->fetch.deadline : UINT64_MAX;
 }

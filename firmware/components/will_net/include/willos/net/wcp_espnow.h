@@ -19,6 +19,9 @@ will_wcp_espnow_transport(const will_wcp_espnow_config_t *);
 will_wcp_status_t will_wcp_espnow_peer_set(const will_wcp_peer_t *);
 will_wcp_status_t will_wcp_espnow_peer_remove(const uint8_t mac[6]);
 bool will_wcp_espnow_peer_get(const uint8_t mac[6], bool *encrypted);
+void will_wcp_espnow_wake(void);
+bool will_wcp_espnow_until(will_wcp_t *, will_wcp_espnow_tick_t, void *,
+                           uint64_t service_deadline_ms);
 bool will_wcp_espnow_step(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
                           void *ctx);
 esp_err_t will_wcp_espnow_next_epoch(uint8_t id, uint64_t *epoch);

@@ -21,14 +21,19 @@ static void delivered(will_wcp_status_t status, void *ctx) {
     else
         link->retry = members->now + 50;
 }
+static void requested(will_wcp_status_t status, void *ctx) {
+    (void)status;
+    ((member_link_t *)ctx)->ticket = 0;
+}
 void member_recover(will_member_t *members) {
     will_member_view_t *view = &members->view;
     if (members->local != view->master) {
-        if ((view->reachable & will_member_bit(view->master)) &&
+        member_link_t *master = &members->links[view->master];
+        if (!master->ticket && (view->reachable & will_member_bit(view->master)) &&
             !will_member_ready(members) &&
             members->now >= members->next_request) {
             will_wcp_send(members->net, view->master, WILL_WCP_VIEW, NULL, 0,
-                          &request, NULL, NULL, NULL);
+                          &request, requested, master, &master->ticket);
             members->next_request = members->now + 500;
         }
         return;
@@ -101,5 +106,8 @@ bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
             : size != 0)
         return false;
     *view = next;
+    /* A pushed snapshot can overtake our queued recovery request. Sending
+     * it after the snapshot ACK would invalidate the first transaction. */
+    will_wcp_cancel(net, members->links[view->master].ticket);
     return true;
 }

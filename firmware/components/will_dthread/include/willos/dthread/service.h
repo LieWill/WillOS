@@ -15,6 +15,8 @@ typedef struct {
     will_function_id_t id;
     will_version_t version;
     will_sched_requirements_t resources;
+    /* C61 code-fault builds allow NULL for a registered paged function.
+     * Its ABI is identical to will_dthread_fn. Reserve at least 16 KiB stack. */
     will_dthread_fn execute;
 } will_dthread_entry_t;
 
@@ -68,4 +70,6 @@ will_dthread_call(will_wcp_rpc_t *, will_node_id_t peer,
 bool will_dthread_decode(const uint8_t *, size_t, uint64_t observed_ms,
                          will_dthread_reply_t *);
 
+
+uint64_t will_dthread_deadline_ms(const will_dthread_service_t *);
 #endif

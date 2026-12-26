@@ -1,8 +1,16 @@
+#include <stdint.h>
 /* Real WCP and WDSM endpoints on one CPU. Only the radio is looped back. */
+#ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "mbedtls/md.h"
+#include "willos/idf_crypto.h"
+#else
+#include <openssl/hmac.h>
+#define CONFIG_WILL_PSRAM_BASE 0x42080000
+static int64_t simulated_us = 5700000;
+static int64_t esp_timer_get_time(void) { return simulated_us; }
+#endif
 #include "willos/mmu/window.h"
 #include "willos/wdsm/memory.h"
 #include <assert.h>
@@ -26,18 +34,25 @@ static struct {
 } packet;
 static unsigned done_count;
 static will_mem_ref_t ref;
+#ifdef ESP_PLATFORM
 static atomic_bool pinned_done;
+#endif
 
 static will_wcp_status_t open_link(void *ctx, size_t *limit) {
+    (void)ctx;
     *limit = WILL_WCP_MAX_FRAME;
     return WILL_WCP_OK;
 }
-static void close_link(void *ctx) {}
-static bool can_send(void *ctx) { return !packet.length; }
+static void close_link(void *ctx) { (void)ctx; }
+static bool can_send(void *ctx) { (void)ctx; return !packet.length; }
 static bool authenticate(void *ctx, const uint8_t *key, size_t keylen, const uint8_t *data,
                          size_t n, uint8_t digest[32]) {
-    return mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), key, keylen, data, n,
-                           digest) == 0;
+    (void)ctx;
+#ifdef ESP_PLATFORM
+    return will_hmac_sha256(key, keylen, data, n, digest);
+#else
+    return HMAC(EVP_sha256(), key, keylen, data, n, digest, NULL) != NULL;
+#endif
 }
 static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6], const uint8_t *data,
                                     size_t n) {
@@ -90,9 +105,17 @@ static void poll_nodes(void) {
             packet.length = 0;
         }
     }
+#ifdef ESP_PLATFORM
     vTaskDelay(1);
+#else
+    simulated_us += 10000;
+#endif
 }
 static void complete(will_status_t result, will_page_id_t page, void *ctx) {
+    (void)ctx;
+    printf("PMA transport step=%u result=%d page=%u txn=%d/%d\n",
+           done_count + 1, result, (unsigned)page,
+           will_txn_state(nodes[1].txn), will_txn_state(nodes[2].txn));
     assert(result == WILL_OK && !page);
     done_count++;
 }
@@ -104,6 +127,7 @@ static void await_commit(unsigned count) {
     }
     assert(done_count == count);
 }
+#ifdef ESP_PLATFORM
 static void fill(void *data, uint32_t n, void *ctx) {
     assert(n == OBJECT);
     for (unsigned i = 0; i < n; ++i)
@@ -114,6 +138,7 @@ static void pin_worker(void *ctx) {
     pinned_done = true;
     vTaskDelete(NULL);
 }
+#endif
 void test_pma_transport(void) {
     start(1);
     assert(will_mem_enable_window(nodes[1].memory));
@@ -121,6 +146,7 @@ void test_pma_transport(void) {
     await_commit(0);
     assert(will_mem_alloc(nodes[1].memory, OBJECT, &ref, 3000, complete, NULL) == WILL_OK);
     await_commit(1);
+#ifdef ESP_PLATFORM
     assert(xTaskCreate(pin_worker, "pin", 4096, NULL, 3, NULL) == pdPASS);
     while (!pinned_done)
         poll_nodes();
@@ -155,6 +181,7 @@ void test_pma_transport(void) {
     printf("PMA transport PASS elapsed_us=%lld scrub=%llu peak=%lu gap_ms=%lu\n",
            (long long)elapsed, stats.scrubbed_bytes, (unsigned long)will_pma_peak_cycles(),
            (unsigned long)stats.max_service_gap_ms);
+#endif
     for (unsigned id = 1; id <= 2; ++id) {
         will_wdsm_memory_destroy(nodes[id].memory);
         will_gaddr_destroy(nodes[id].dir);

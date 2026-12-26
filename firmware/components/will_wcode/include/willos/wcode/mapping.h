@@ -7,4 +7,6 @@
 /* The partition is borrowed for the lifetime of the mapper/cache. */
 will_wcode_mapper_t will_wcode_flash_mapper(will_port_store_t *);
 
+#include "willos/wcode/pages.h"
+bool will_wcode_flash_backend(will_port_store_t *, will_code_backend_t *);
 #endif

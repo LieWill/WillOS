@@ -11,7 +11,7 @@ void will_wcp_write_le(uint8_t *bytes, uint64_t value, unsigned width) {
 }
 
 static bool valid(const will_wcp_header_t *h, size_t header) {
-    if (!h->type || h->type >= WILL_WCP_TYPE_COUNT || (h->flags & ~15u) ||
+    if (!h->type || h->type == 28 || h->type == 29 || h->type >= WILL_WCP_TYPE_COUNT || (h->flags & ~15u) ||
         (h->flags & 3) == 3 || !h->src || h->src > WILL_WCP_MAX_NODES ||
         !h->dst || h->dst > WILL_WCP_MAX_NODES || h->src == h->dst ||
         !h->epoch || !h->sequence || !h->count || h->count > 64 ||

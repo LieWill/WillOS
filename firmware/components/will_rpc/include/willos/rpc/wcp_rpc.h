@@ -22,6 +22,7 @@ typedef void (*will_wcp_rpc_done_t)(will_wcp_rpc_result_t, const uint8_t *,
 typedef struct {
     will_wcp_provider_t page, code, task;
     void *ctx;
+    will_wcp_provider_t apply;
 } will_wcp_providers_t;
 will_wcp_rpc_t *will_wcp_rpc_create(will_wcp_t *, const will_wcp_providers_t *);
 void will_wcp_rpc_destroy(will_wcp_rpc_t *);
@@ -38,4 +39,6 @@ typedef struct {
     uint64_t ok, failed, timed_out;
 } will_wcp_rpc_stats_t;
 void will_wcp_rpc_stats(const will_wcp_rpc_t *, will_wcp_rpc_stats_t *);
+
+uint64_t will_rpc_deadline_ms(const will_wcp_rpc_t *);
 #endif

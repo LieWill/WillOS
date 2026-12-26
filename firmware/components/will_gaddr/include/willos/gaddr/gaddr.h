@@ -69,4 +69,6 @@ void will_gaddr_publication_check(will_gaddr_space_t *,
     bool (*check)(void *, uint8_t, will_resource_t), void *);
 uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *);
 uint32_t will_gaddr_page_size(const will_gaddr_space_t *);
+
+uint64_t will_gaddr_deadline_ms(const will_gaddr_space_t *);
 #endif

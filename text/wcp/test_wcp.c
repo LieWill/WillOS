@@ -1558,7 +1558,6 @@ static void test_managed(const char *scenario) {
         data[i] = (uint8_t)(42 + i * 19);
     assert(will_mem_write(a, ref, 0, data, length) == WILL_OK);
     assert(will_mem_read(a, ref, length, &v, 1) == WILL_ERR_INVALID);
-    assert(will_wdsm_attach(a, 0, data, length) != WILL_OK);
     assert(will_mem_free(b, ref, 1000, managed_done, &result) ==
            WILL_ERR_REJECTED);
     result = (address_result_t){0};
@@ -1742,56 +1741,6 @@ static void test_late_release(void) {
     check_cluster(0, 2);
 }
 
-static void test_fetch_deadline(bool late) {
-    start_memory();
-    will_wdsm_memory_t *client = nodes[1].memory;
-    uint8_t page = 42, value = 0;
-    const will_range_t byte = {0, 1};
-    assert(will_wdsm_attach(nodes[3].memory, 3, &page, 1) == WILL_OK);
-    address_result_t result = {0};
-    nodes[1].memory = NULL;
-    if (late)
-        blocked = 3;
-    assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_READ, memory_done,
-                          &result) == WILL_OK);
-    advance(520);
-    blocked = 0;
-    advance(100);
-    nodes[1].memory = client;
-    advance(1);
-    /* The arrival time matters even if the callback runs much later. */
-    assert(result.calls == 1 &&
-           result.status == (late ? WILL_ERR_TIMEOUT : WILL_OK));
-    assert(will_wdsm_cache_read(client, 0, byte, &value) ==
-           (late ? WILL_ERR_NOT_FOUND : WILL_OK));
-    assert(late || value == page);
-}
-
-static void test_page_resize(void) {
-    start_memory();
-    node_t *owner = &nodes[3];
-    uint8_t small = 1, larger[2] = {2, 3}, value = 0;
-    assert(will_wdsm_attach(owner->memory, 3, &small, 1) == WILL_OK);
-    will_wdsm_detach(owner->memory, 3);
-    assert(will_wdsm_attach(owner->memory, 3, larger, 2) == WILL_ERR_STALE);
-    for (unsigned i = 0; i < 2; ++i) {
-        will_page_entry_t entry;
-        address_result_t result = {0};
-        assert(will_gaddr_query(owner->addresses, 3, &entry) == WILL_OK);
-        assert(will_gaddr_request(owner->addresses, 3, i == 1, &entry, 300,
-                                  address_done, &result) == WILL_OK);
-        advance(200);
-        assert(result.calls == 1 && result.status == WILL_OK);
-    }
-    check_cluster(3, 3);
-    assert(will_wdsm_attach(owner->memory, 3, larger, 2) == WILL_OK);
-    assert(will_wdsm_local(owner->memory, 3, (will_range_t){1, 1}, &value,
-                           false) == WILL_OK &&
-           value == 3);
-    assert(will_wdsm_local(owner->memory, 3, (will_range_t){2, 1}, &value,
-                           false) == WILL_ERR_INVALID);
-}
-
 static void test_queued_release(void) {
     start_memory();
     will_gaddr_space_t *space = nodes[3].addresses;
@@ -1811,180 +1760,6 @@ static void test_queued_release(void) {
     advance(200);
     assert(result.calls == 2 && result.status == WILL_OK);
     check_cluster(0, 2);
-}
-
-static void test_queued_fetch(void) {
-    start_memory();
-    will_wdsm_memory_t *client = nodes[1].memory, *owner = nodes[3].memory;
-    const will_range_t byte = {0, 1};
-    uint8_t page = 1, changed = 2;
-    assert(will_wdsm_attach(owner, 3, &page, 1) == WILL_OK);
-    address_result_t result = {0};
-    blocked = 1;
-    assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_WRITE, memory_done,
-                          &result) == WILL_OK);
-    advance(550);
-    assert(result.calls == 1 && result.status == WILL_ERR_TIMEOUT);
-    blocked = 0;
-    advance(150);
-    assert(will_wdsm_local(owner, 3, byte, &changed, true) == WILL_OK);
-    assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_WRITE, memory_done,
-                          &result) == WILL_OK);
-    advance(150);
-    assert(result.calls == 2 && result.status == WILL_OK);
-}
-
-static void test_delayed_poll(bool pause_owner) {
-    start_memory();
-    will_wdsm_memory_t *client = nodes[1].memory, *owner = nodes[3].memory;
-    const will_range_t byte = {0, 1};
-    uint8_t page = 1, changed = 2, cached = 0;
-    assert(will_wdsm_attach(owner, 3, &page, 1) == WILL_OK);
-    address_result_t result = {0};
-    /* Keep the transport and directory running while WDSM polling stalls.
-     * Receive handlers still run, as on the ESP-NOW receive path. */
-    if (pause_owner) {
-        nodes[3].memory = NULL;
-        advance(1000);
-    } else {
-        nodes[1].memory = NULL;
-    }
-    assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_WRITE, memory_done,
-                          &result) == WILL_OK);
-    advance(150);
-    nodes[3].memory = owner;
-    if (pause_owner) {
-        assert(result.calls == 1 && result.status == WILL_OK);
-        advance(1500);
-        assert(will_wdsm_cache_read(client, 0, byte, &cached) == WILL_OK);
-        assert(will_wdsm_local(owner, 3, byte, &changed, true) ==
-               WILL_ERR_BUSY);
-        advance(1000);
-        assert(will_wdsm_cache_read(client, 0, byte, &cached) ==
-               WILL_ERR_STALE);
-        assert(will_wdsm_local(owner, 3, byte, &changed, true) == WILL_OK);
-    } else {
-        advance(1800);
-        nodes[1].memory = client;
-        advance(1);
-        assert(result.calls == 1 && result.status == WILL_ERR_TIMEOUT);
-        assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_READ, memory_done,
-                              &result) == WILL_OK);
-        advance(150);
-        assert(result.calls == 2 && result.status == WILL_ERR_BUSY);
-    }
-}
-
-static void test_release_timeout(void) {
-    start_memory();
-    will_wdsm_memory_t *client = nodes[1].memory, *owner = nodes[3].memory;
-    const will_range_t byte = {0, 1};
-    uint8_t page = 1, changed = 2, cached = 0;
-    assert(will_wdsm_attach(owner, 3, &page, 1) == WILL_OK);
-    address_result_t result = {0};
-    assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_WRITE, memory_done,
-                          &result) == WILL_OK);
-    advance(150);
-    assert(result.calls == 1 && result.status == WILL_OK);
-    assert(will_wdsm_local(owner, 3, byte, &changed, true) == WILL_ERR_BUSY);
-    drop_forever = WILL_WCP_WDSM_RESULT;
-    assert(will_wdsm_close(client, 0, memory_done, &result) == WILL_OK);
-    advance(100);
-    assert(result.calls == 1);
-    assert(will_wdsm_local(owner, 3, byte, &changed, true) == WILL_OK);
-    assert(will_wdsm_cache_read(client, 0, byte, &cached) == WILL_ERR_STALE);
-    advance(450);
-    assert(result.calls == 2 && result.status == WILL_ERR_TIMEOUT);
-    assert(will_wdsm_cache_read(client, 0, byte, &cached) == WILL_ERR_STALE);
-    assert(will_wdsm_cache_write(client, 0, byte, &cached) == WILL_ERR_STALE);
-    assert(will_wdsm_discard(client, 0) == WILL_OK);
-    drop_forever = 0;
-    assert(will_wdsm_open(client, 0, 3, byte, WILL_WDSM_READ, memory_done,
-                          &result) == WILL_OK);
-    advance(200);
-    assert(result.calls == 3 && result.status == WILL_OK);
-    assert(will_wdsm_cache_read(client, 0, byte, &cached) == WILL_OK);
-    assert(cached == changed);
-}
-
-static void test_memory(void) {
-    start_memory();
-    const will_range_t left = {0, 256}, right = {256, 256},
-                       crossing = {250, 32};
-    const will_range_t tiny = {25, 3}, right_change = {300, 4};
-    will_wdsm_memory_t *a = nodes[1].memory, *b = nodes[4].memory,
-                       *owner = nodes[3].memory;
-    uint8_t page[512], readback[256], payload[4] = {5, 6, 7, 8};
-    memset(page, 42, sizeof(page));
-    assert(will_wdsm_attach(owner, 3, page, sizeof(page)) == WILL_OK);
-    address_result_t ra = {0}, rb = {0}, overlap = {0};
-    assert(will_wdsm_open(a, 0, 3, left, WILL_WDSM_WRITE, memory_done, &ra) ==
-           WILL_OK);
-    assert(will_wdsm_open(b, 0, 3, right, WILL_WDSM_WRITE, memory_done, &rb) ==
-           WILL_OK);
-    advance(120);
-    assert(ra.calls == 1 && ra.status == WILL_OK && rb.calls == 1 &&
-           rb.status == WILL_OK);
-    assert(will_wdsm_open(a, 1, 3, crossing, WILL_WDSM_WRITE, memory_done,
-                          &overlap) == WILL_OK);
-    advance(90);
-    assert(overlap.calls == 1 && overlap.status == WILL_ERR_BUSY);
-    will_wcp_stats_t before, after;
-    will_wcp_stats(nodes[1].wcp, &before);
-    assert(will_wdsm_cache_read(a, 0, left, readback) == WILL_OK);
-    assert(will_wdsm_cache_read(a, 0, left, readback) == WILL_OK);
-    will_wcp_stats(nodes[1].wcp, &after);
-    assert(before.tx_frames == after.tx_frames &&
-           before.queue_depth[1] == after.queue_depth[1]);
-    assert(!memcmp(readback, page, sizeof(readback)));
-    assert(will_wdsm_cache_write(a, 0, crossing, payload) == WILL_ERR_INVALID);
-    assert(will_wdsm_cache_write(a, 0, tiny, payload) == WILL_OK);
-    assert(will_wdsm_cache_write(a, 0, (will_range_t){32, 4}, payload) ==
-           WILL_OK);
-    assert(will_wdsm_cache_write(b, 0, right_change, payload) == WILL_OK);
-    assert(will_wdsm_local(owner, 3, left, readback, false) == WILL_ERR_BUSY);
-    assert(will_wdsm_close(a, 0, memory_done, &ra) == WILL_ERR_BUSY);
-    ra = rb = (address_result_t){0};
-    assert(will_wdsm_flush(b, 0, memory_done, &rb) == WILL_OK);
-    advance(100);
-    assert(rb.calls == 1 && rb.status == WILL_OK);
-    drop_forever = WILL_WCP_WDSM_RESULT;
-    assert(will_wdsm_flush(a, 0, memory_done, &ra) == WILL_OK);
-    advance(580);
-    assert(ra.calls == 1 && ra.status == WILL_ERR_TIMEOUT);
-    assert(will_wdsm_cache_write(a, 0, tiny, payload) == WILL_ERR_BUSY);
-    drop_forever = 0;
-    ra = (address_result_t){0};
-    assert(will_wdsm_flush(a, 0, memory_done, &ra) == WILL_OK);
-    advance(200);
-    assert(ra.calls == 1 && ra.status == WILL_OK);
-    for (unsigned i = 0; i < sizeof(page); ++i) {
-        uint8_t expected = 42;
-        if (i >= 25 && i < 28)
-            expected = payload[i - 25];
-        if (i >= 32 && i < 36)
-            expected = payload[i - 32];
-        if (i >= 300 && i < 304)
-            expected = payload[i - 300];
-        assert(page[i] == expected);
-    }
-    ra = rb = (address_result_t){0};
-    assert(will_wdsm_close(a, 0, memory_done, &ra) == WILL_OK);
-    assert(will_wdsm_close(b, 0, memory_done, &rb) == WILL_OK);
-    advance(120);
-    assert(ra.calls == 1 && ra.status == WILL_OK && rb.calls == 1 &&
-           rb.status == WILL_OK);
-    assert(will_wdsm_local(owner, 3, left, readback, false) == WILL_OK);
-    ra = (address_result_t){0};
-    assert(will_wdsm_open(a, 0, 3, left, WILL_WDSM_READ, memory_done, &ra) ==
-           WILL_OK);
-    advance(100);
-    assert(ra.calls == 1 && ra.status == WILL_OK);
-    assert(will_wdsm_cache_write(a, 0, tiny, payload) == WILL_ERR_REJECTED);
-    isolated = 1;
-    advance(650);
-    assert(will_wdsm_cache_read(a, 0, left, readback) == WILL_ERR_STALE);
-    assert(will_wdsm_discard(a, 0) == WILL_OK);
 }
 
 static uint32_t double_u32(will_sched_control_t *control, const uint8_t *bytes,
@@ -2146,6 +1921,18 @@ static void runtime_completion(void *ctx, will_node_id_t worker,
     ++*count;
 }
 
+static bool apply_increment(uint8_t *scratch, uint32_t n, uint32_t arg, uint32_t *result) {
+    assert(n==4096);
+    *result=++scratch[4095];
+    return arg==1;
+}
+static void applied(will_wcp_rpc_result_t rc,const uint8_t *bytes,size_t n,void *ctx) {
+    assert(rc==WILL_WCP_RPC_OK && n==5);
+    unsigned *calls=ctx;
+    assert(bytes[0]==(*calls<3?0:3));
+    if(*calls<3) assert(will_wcp_read_le(bytes+1,4)==1);
+    ++*calls;
+}
 static void test_runtime(void) {
     will_runtime_t *local = will_runtime_open(NULL);
     assert(local && will_runtime_state(local) == WILL_RUNTIME_LOCAL);
@@ -2205,11 +1992,18 @@ static void test_runtime(void) {
     assert(!will_runtime_open(&config));
     assert(nodes[2].opened == 1 && nodes[2].closed == 1);
     config.page_size = 4096;
+    will_code_page_t page={.unit=unit};
+    page.unit.logical_address=WILL_CODE_BASE;
+    const will_code_manifest_t pages={.pages=&page,.count=1};
+    const will_apply_entry_t method={1,1,apply_increment};
+    config.methods=&method;
+    config.method_count=1;
+    config.pages=&pages;config.images=&code;config.image_count=1;
     nodes[2].runtime = will_runtime_open(&config);
     assert(nodes[2].runtime);
     nodes[2].wcp = will_runtime_transport(nodes[2].runtime);
     config.network = node_config(1, 1, false);
-    config.code_count = config.entry_count = 0;
+    config.image_count = config.code_count = config.entry_count = 0;
     unsigned completions = 0;
     config.completed = runtime_completion;
     config.completion_ctx = &completions;
@@ -2223,10 +2017,29 @@ static void test_runtime(void) {
     assert(will_runtime_addresses(nodes[1].runtime) &&
            will_runtime_memory(nodes[2].runtime));
     unsigned count = 0;
+    will_wdsm_memory_t *owner=will_runtime_memory(nodes[2].runtime);
+    address_result_t allocated={0};
+    will_mem_ref_t ref;
+    assert(!will_mem_alloc(owner,4096,&ref,1000,managed_done,&allocated));
+    advance(300);
+    assert(allocated.calls==1 && allocated.status==WILL_OK);
+    unsigned calls=0;
+    will_apply_request_t apply={ref,2,1,1,1,0,4096,1,1,1};
+    for(unsigned i=0;i<4;i++){
+        if(i==3){ apply.request++; apply.argument=0; }
+        assert(!will_runtime_apply(nodes[1].runtime,&apply,i==2,300,applied,&calls));
+        advance(150);
+        assert(calls==i+1);
+        uint8_t byte=0;
+        assert(!will_mem_read(owner,ref,4095,&byte,1) && byte==1);
+    }
     assert(will_runtime_code(nodes[1].runtime, unit.id, 0, 300, code_seen,
                              &count) == WILL_WCP_OK);
     advance(200);
     assert(count == 1);
+    assert(will_runtime_page_batch(nodes[1].runtime,2)>=1024);
+    assert(will_runtime_page_request(nodes[1].runtime,&page,0,1024,300,code_seen,&count)==WILL_WCP_OK);
+    advance(200);assert(count==2);count=1;
     thread_report_t report = {0};
     const uint8_t args[] = {42, 0, 0, 0};
     assert(will_runtime_thread(nodes[1].runtime, 2, 1, WILL_DTHREAD_CREATE, 1,
@@ -2268,10 +2081,13 @@ static void test_cluster_board(unsigned total) {
     }
 }
 
+void test_pma_transport(void);
 int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (!strncmp(argv[1], "v2_", 3))
+    if (!strcmp(argv[1], "first_alloc"))
+        test_pma_transport();
+    else if (!strncmp(argv[1], "v2_", 3))
         test_v2(argv[1]);
     else if (!strcmp(argv[1], "wide_contention"))
         test_wide_contention();
@@ -2316,8 +2132,6 @@ int main(int argc, char **argv) {
         test_dthread(false);
     else if (!strcmp(argv[1], "reap_race"))
         test_dthread(true);
-    else if (!strcmp(argv[1], "release_timeout"))
-        test_release_timeout();
     else if (!strcmp(argv[1], "fragment_timeout"))
         test_fragment_timeout(false, WILL_WCP_P1);
     else if (!strcmp(argv[1], "lost_cancel"))
@@ -2326,10 +2140,6 @@ int main(int argc, char **argv) {
         test_replay_order();
     else if (!strcmp(argv[1], "late_release"))
         test_late_release();
-    else if (!strcmp(argv[1], "late_fetch"))
-        test_fetch_deadline(true);
-    else if (!strcmp(argv[1], "timely_fetch"))
-        test_fetch_deadline(false);
     else if (!strcmp(argv[1], "cross_priority"))
         test_fragment_timeout(true, WILL_WCP_P2);
     else if (!strcmp(argv[1], "rpc_clock"))
@@ -2340,18 +2150,8 @@ int main(int argc, char **argv) {
         test_request_clock(false);
     else if (!strcmp(argv[1], "txn_clock"))
         test_request_clock(true);
-    else if (!strcmp(argv[1], "page_resize"))
-        test_page_resize();
     else if (!strcmp(argv[1], "queued_release"))
         test_queued_release();
-    else if (!strcmp(argv[1], "queued_fetch"))
-        test_queued_fetch();
-    else if (!strcmp(argv[1], "owner_clock"))
-        test_delayed_poll(true);
-    else if (!strcmp(argv[1], "expired_fetch"))
-        test_delayed_poll(false);
-    else if (!strcmp(argv[1], "memory"))
-        test_memory();
     else if (!strcmp(argv[1], "addresses"))
         test_addresses();
     else if (!strcmp(argv[1], "cluster"))

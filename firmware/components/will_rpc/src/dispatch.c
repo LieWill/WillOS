@@ -2,14 +2,14 @@
 
 static const will_wcp_type_t types[] = {
     WILL_WCP_PAGE_REQ,    WILL_WCP_PAGE_COMMIT, WILL_WCP_CODE_REQ,
-    WILL_WCP_TASK_CREATE, WILL_WCP_PAGE_DATA,   WILL_WCP_PAGE_RESULT,
-    WILL_WCP_CODE_DATA,   WILL_WCP_TASK_RESULT,
+    WILL_WCP_TASK_CREATE, WILL_WCP_APPLY, WILL_WCP_PAGE_DATA,   WILL_WCP_PAGE_RESULT,
+    WILL_WCP_CODE_DATA,   WILL_WCP_TASK_RESULT, WILL_WCP_APPLY_RESULT,
 };
 
 will_wcp_type_t rpc_response_type(will_wcp_type_t request) {
-    for (unsigned i = 0; i < 4; ++i)
+    for (unsigned i = 0; i < 5; ++i)
         if (types[i] == request)
-            return types[i + 4];
+            return types[i + 5];
     return 0;
 }
 
@@ -24,6 +24,8 @@ static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
     if (msg->length < REQUEST_HEADER)
         return false;
     will_wcp_provider_t provider = rpc->providers.page;
+    if (msg->type == WILL_WCP_APPLY)
+        provider = rpc->providers.apply;
     if (msg->type == WILL_WCP_CODE_REQ)
         provider = rpc->providers.code;
     if (msg->type == WILL_WCP_TASK_CREATE)
@@ -54,18 +56,21 @@ static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
         .reliable = true,
         .transaction = msg->transaction,
         .priority =
-            response == WILL_WCP_PAGE_RESULT || response == WILL_WCP_TASK_RESULT
+            response == WILL_WCP_APPLY_RESULT || response == WILL_WCP_PAGE_RESULT || response == WILL_WCP_TASK_RESULT
                 ? WILL_WCP_P0
             : response == WILL_WCP_CODE_DATA ? WILL_WCP_P1
                                              : WILL_WCP_P2};
+    will_wcp_peer_limits_t limits;
+    bool known=will_wcp_peer_limits(wcp,msg->peer,&limits);
+    if(response==WILL_WCP_CODE_DATA && known && header+length>limits.single_payload)
+        options.priority=WILL_WCP_P2;
     /* The request is accepted once the provider has run. If the response queue
        is full, the caller reaches a business timeout without replaying effects.
      */
     will_wcp_status_t queued = will_wcp_send(wcp, msg->peer, response, rpc->buffer,
                                               header + length, &options, NULL, NULL, NULL);
-    will_wcp_peer_limits_t limits;
     if (queued == WILL_WCP_OK && node.compact &&
-        will_wcp_peer_limits(wcp, msg->peer, &limits) &&
+        known &&
         header + length <= limits.single_payload)
         will_wcp_response_queued(wcp);
     return true;

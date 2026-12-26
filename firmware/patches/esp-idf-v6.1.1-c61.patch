@@ -1,0 +1,121 @@
+diff --git a/components/bootloader/project_include.cmake b/components/bootloader/project_include.cmake
+index 121f6514f..be1f0fe2a 100644
+--- a/components/bootloader/project_include.cmake
++++ b/components/bootloader/project_include.cmake
+@@ -124,6 +124,11 @@ idf_build_get_property(bootloader_extra_component_dirs BOOTLOADER_EXTRA_COMPONEN
+ string(REPLACE ";" "|" BOOTLOADER_IGNORE_EXTRA_COMPONENT "${BOOTLOADER_IGNORE_EXTRA_COMPONENT}")
+ string(REPLACE ";" "|" bootloader_extra_component_dirs "${bootloader_extra_component_dirs}")
+ 
++# The bootloader has a separate Kconfig tree. PMA locks survive app startup.
++set(will_pma_layout OFF)
++if(CONFIG_WILL_CODE_FAULT OR CONFIG_WILL_PMA_WINDOW)
++    set(will_pma_layout ON)
++endif()
+ externalproject_add(bootloader
+     SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/subproject"
+     BINARY_DIR "${BOOTLOADER_BUILD_DIR}"
+@@ -135,6 +140,7 @@ externalproject_add(bootloader
+                 -DEXTRA_COMPONENT_DIRS=${bootloader_extra_component_dirs}
+                 -DPROJECT_SOURCE_DIR=${PROJECT_SOURCE_DIR}
+                 -DIGNORE_EXTRA_COMPONENT=${BOOTLOADER_IGNORE_EXTRA_COMPONENT}
++                -DWILL_PMA_LAYOUT=${will_pma_layout}
+                 -DIDF_BUILD_V2=${IDF_BUILD_V2}
+                 ${sign_key_arg} ${ver_key_arg}
+                 ${extra_cmake_args}
+diff --git a/components/esp_hw_support/CMakeLists.txt b/components/esp_hw_support/CMakeLists.txt
+index 8c32bd082..bc6f840ab 100644
+--- a/components/esp_hw_support/CMakeLists.txt
++++ b/components/esp_hw_support/CMakeLists.txt
+@@ -230,3 +230,7 @@ endif()
+ 
+ # Required in `adc_share_hw_ctrl.h`
+ idf_component_optional_requires(PUBLIC esp_hal_ana_conv)
++
++if(BOOTLOADER_BUILD AND WILL_PMA_LAYOUT)
++    target_compile_definitions(${COMPONENT_LIB} PRIVATE WILL_BOOT_PMA_LAYOUT=1)
++endif()
+diff --git a/components/esp_hw_support/port/esp32c61/cpu_region_protect.c b/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
+index 07ad76928..518c003bf 100644
+--- a/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
++++ b/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
+@@ -60,8 +60,13 @@ static void esp_cpu_configure_invalid_regions(void)
+     // This function sets invalid regions but this is a valid memory region configuration that could have
+     // been configured using PMP as well, but due to insufficient PMP entries we are configuring this using PMA.
+     // This entry is also required to be set using PMA because the region needs to be configured as cacheable.
+-    PMA_RESET_AND_ENTRY_SET_NAPOT(7, SOC_IROM_LOW, (SOC_IROM_HIGH - SOC_IROM_LOW), PMA_NAPOT | PMA_RWX);
++#if defined(WILL_BOOT_PMA_LAYOUT) || CONFIG_WILL_CODE_FAULT || CONFIG_WILL_PMA_WINDOW
++    PMA_ENTRY_CFG_RESET(7);
++    PMA_RESET_AND_ENTRY_SET_NAPOT(15, SOC_IROM_LOW, (SOC_IROM_HIGH - SOC_IROM_LOW), PMA_NAPOT | PMA_RWX);
+ 
++#else
++    PMA_RESET_AND_ENTRY_SET_NAPOT(7, SOC_IROM_LOW, (SOC_IROM_HIGH - SOC_IROM_LOW), PMA_NAPOT | PMA_RWX);
++#endif
+     // 6. Gap between D_Cache & peripheral addresses
+     PMA_RESET_AND_ENTRY_SET_TOR(8, SOC_DROM_HIGH, PMA_NONE);
+     PMA_RESET_AND_ENTRY_SET_TOR(9, SOC_PERIPHERAL_LOW, PMA_TOR | PMA_NONE);
+@@ -73,7 +78,10 @@ static void esp_cpu_configure_invalid_regions(void)
+     PMA_ENTRY_CFG_RESET(12);
+     PMA_ENTRY_CFG_RESET(13);
+     PMA_ENTRY_CFG_RESET(14);
++#if !defined(WILL_BOOT_PMA_LAYOUT) && !CONFIG_WILL_CODE_FAULT && !CONFIG_WILL_PMA_WINDOW
+     PMA_ENTRY_CFG_RESET(15);
++#endif
++
+ }
+ 
+ void esp_cpu_configure_region_protection(void)
+@@ -249,6 +257,9 @@ void esp_cpu_configure_region_protection(void)
+     _Static_assert(SOC_IROM_LOW < SOC_IROM_HIGH, "Invalid I/D_Cache region");
+ #endif
+ 
++#if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
++    PMP_ENTRY_SET(13, PMPADDR_NAPOT(0x43e00000u, 0x44000000u), PMP_NAPOT | RX);
++#endif
+     // 5. Peripheral addresses
+     const uint32_t pmpaddr12 = PMPADDR_NAPOT(SOC_PERIPHERAL_LOW, SOC_PERIPHERAL_HIGH);
+     PMP_ENTRY_SET(12, pmpaddr12, PMP_NAPOT | RW);
+diff --git a/components/esp_mm/esp_mmu_map.c b/components/esp_mm/esp_mmu_map.c
+index f1645facf..407c56a47 100644
+--- a/components/esp_mm/esp_mmu_map.c
++++ b/components/esp_mm/esp_mmu_map.c
+@@ -367,6 +367,9 @@ esp_err_t esp_mmu_map_reserve_block_with_caps(size_t size, mmu_mem_caps_t caps,
+     }
+ 
+     laddr = (uint32_t)s_mmu_ctx.mem_regions[found_region_id].free_head;
++#if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
++    if (laddr + aligned_size > 0x1e00000u) return ESP_ERR_NOT_FOUND;
++#endif
+     s_mmu_ctx.mem_regions[found_region_id].free_head += aligned_size;
+     s_mmu_ctx.mem_regions[found_region_id].max_slot_size -= aligned_size;
+     ESP_EARLY_LOGV(TAG, "found laddr is 0x%" PRIx32, laddr);
+@@ -557,6 +560,16 @@ esp_err_t esp_mmu_map_virt(esp_vaddr_t vaddr_start, esp_paddr_t paddr_start, siz
+     TAILQ_FOREACH(mem_block, &found_region->mem_block_head, entries) {
+         if (target == mem_block->target) {
+             if ((s_is_enclosed(mem_block->paddr_start, mem_block->paddr_end, paddr_start, aligned_size))) {
++#if CONFIG_WILL_CODE_TRAP && !BOOTLOADER_BUILD
++                /* Only the dedicated zero page may have identical WCODE aliases. */
++                if (allow_overlap && target == MMU_TARGET_FLASH0 &&
++                    paddr_start == 0x2f0000u && size == 65536u &&
++                    vaddr_start >= 0x43e00000u && vaddr_start < 0x44000000u &&
++                    mem_block->paddr_start == paddr_start && mem_block->size == size &&
++                    mem_block->vaddr_start >= 0x43e00000u && mem_block->vaddr_start < 0x44000000u) {
++                    continue;
++                }
++#endif
+                 //the to-be-mapped paddr block is mapped already
+                 is_enclosed = true;
+                 break;
+@@ -630,6 +643,13 @@ esp_err_t esp_mmu_map_virt(esp_vaddr_t vaddr_start, esp_paddr_t paddr_start, siz
+         if (!found && slot_len > 0) {
+             /* If we have no virtual address to map to, we need to find a block that has enough space */
+             if (vaddr_start == 0 && slot_len >= aligned_size) {
++#if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
++                _Static_assert(CONFIG_MMU_PAGE_SIZE == 65536 && SOC_MMU_LINEAR_ADDRESS_REGION_NUM == 1, "WCODE layout");
++                if (last_end + aligned_size > 0x1e00000u) {
++                    ret = ESP_ERR_NOT_FOUND;
++                    goto err;
++                }
++#endif
+                 //Found it
+                 found = true;
+                 found_block = mem_block;

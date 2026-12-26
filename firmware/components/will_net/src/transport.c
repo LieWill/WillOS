@@ -104,7 +104,7 @@ void will_wcp_destroy(will_wcp_t *w) {
 
 bool will_wcp_register(will_wcp_t *w, will_wcp_type_t type,
                        will_wcp_handler_t fn, void *ctx) {
-    if (!w || type < WILL_WCP_STATUS || type >= WILL_WCP_TYPE_COUNT ||
+    if (!w || type < WILL_WCP_STATUS || type == 28 || type == 29 || type >= WILL_WCP_TYPE_COUNT ||
         (fn && w->handlers[type].fn))
         return false;
     w->handlers[type].fn = fn;
@@ -167,7 +167,7 @@ will_wcp_status_t will_wcp_tx_reserve(will_wcp_t *w, uint8_t dst,
     will_wcp_type_t type, size_t length, const will_wcp_options_t *options,
     uint64_t expires, will_wcp_reservation_t *handle, uint8_t **out) {
     if (!w || !w->running || w->stopping || !dst || dst > WILL_WCP_MAX_NODES ||
-        type < WILL_WCP_STATUS || type >= WILL_WCP_TYPE_COUNT ||
+        type < WILL_WCP_STATUS || type == 28 || type == 29 || type >= WILL_WCP_TYPE_COUNT ||
         !handle || !out || length > WILL_WCP_MAX_MESSAGE)
         return WILL_WCP_INVALID;
     if (!w->config.secure && type >= WILL_WCP_PAGE_REQ &&
@@ -378,3 +378,48 @@ uint8_t will_wcp_local_id(const will_wcp_t *w) {
 }
 uint64_t will_wcp_epoch(const will_wcp_t *w) { return w ? w->config.epoch : 0; }
 bool will_wcp_secure(const will_wcp_t *w) { return w && w->config.secure; }
+
+uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
+    if (!w || !w->running) return 0;
+    uint64_t next = UINT64_MAX;
+    uint64_t ttl = (uint64_t)w->config.retry_ms * 32 +
+                   (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
+#define EARLIER(t) do { uint64_t due = (t); if (due < next) next = due; } while (0)
+    if (w->control_count) EARLIER(w->now + 1);
+    for (unsigned i=1; i<=WILL_WCP_MAX_NODES; ++i) {
+        const peer_t *p=&w->peers[i];
+        if (!p->config.id) continue;
+        EARLIER(p->next_probe);
+        if (p->status.online)
+            EARLIER(p->status.seen_ms + 3ULL*w->config.heartbeat_ms);
+    }
+    for (unsigned i=0;i<RX_SLOTS;i++) {
+        const assembly_t *a=w->rx+i;
+        if (!a->header.src) continue;
+        if (a->report_due) EARLIER(a->report_due);
+        EARLIER(a->updated+ttl);
+    }
+    for (unsigned i=0;i<TX_SLOTS;i++) {
+        const tx_t *t=w->tx+i;
+        if (!t->dst) continue;
+        EARLIER(t->enqueued+ttl*16);
+        if (t->expires) EARLIER(t->expires);
+        if (t->reserved) continue;
+        if(w->adaptive && t->sequence) EARLIER(t->first_sent+1500);
+        if(t->busy_until>w->now) {
+            EARLIER(t->busy_until);
+            continue;
+        }
+        unsigned inflight=0;
+        for(unsigned f=0; f<t->count; ++f) {
+            if(!(t->sent & bit(f)) || (t->acknowledged & bit(f))) continue;
+            inflight++;
+            EARLIER(t->deadline[f]);
+        }
+        if(t->sent != full(t->count) &&
+           inflight < (w->peers[t->dst].status.compact ? 6u : WINDOW))
+            EARLIER(w->now+1);
+    }
+#undef EARLIER
+    return next;
+}

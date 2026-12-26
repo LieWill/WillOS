@@ -1,2 +1,12 @@
-idf_component_register(SRCS "src/wcp_adapter.c" "src/catalog.c" "src/elf.c" "src/integrity.c" "src/relocation.c" "src/cache.c" "src/mapping.c"
-                       INCLUDE_DIRS "include" REQUIRES will_common will_rpc will_port PRIV_REQUIRES mbedtls)
+if(IDF_TARGET STREQUAL "esp32c61")
+    set(code_arch riscv)
+endif()
+idf_component_register(SRCS "src/pages.c" "src/wcp_adapter.c" "src/catalog.c" "src/elf.c" "src/integrity.c" "src/relocation.c" "src/cache.c" "src/mapping.c"
+                       INCLUDE_DIRS "include" REQUIRES will_common will_rpc will_port PRIV_REQUIRES esp_mm esp_rom mbedtls ${code_arch})
+if(CONFIG_WILL_CODE_FAULT AND CONFIG_WILL_PMA_WINDOW AND NOT CONFIG_WILL_CODE_TRAP)
+    message(FATAL_ERROR "Data PMA requires shared trap code paging")
+endif()
+if(CONFIG_WILL_CODE_FAULT)
+    target_sources(${COMPONENT_LIB} PRIVATE src/code_fault.c)
+    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=xt_unhandled_exception")
+endif()

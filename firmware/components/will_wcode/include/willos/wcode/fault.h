@@ -1,0 +1,20 @@
+#pragma once
+#include "willos/wcode/pages.h"
+#ifdef CONFIG_WILL_CODE_FAULT
+bool will_wcode_faultable(void);
+/* Use only on a worker with an internal stack. Single execution scope.
+ * The pull callback runs in task context with interrupts enabled. */
+will_status_t will_wcode_start(const will_code_manifest_t *, will_code_pull_t,
+                               void *);
+will_status_t will_wcode_run(uint32_t id, uint32_t version, uintptr_t arg0,
+                             uintptr_t arg1, uintptr_t arg2, uint32_t *result);
+will_code_stats_t will_wcode_fault_stats(void);
+#endif
+#ifdef CONFIG_WILL_CODE_TRAP
+/* Explicit opt-in for trusted code only. No cross-page data references or
+ * escaped pointers into code pages anywhere in the reachable call tree. */
+will_status_t will_wcode_run_replaceable(uint32_t, uint32_t, uintptr_t, uintptr_t, uintptr_t, uint32_t *);
+#endif
+#ifdef CONFIG_WILL_CODE_TRAP_PROBE
+will_status_t will_wcode_probe_trap(uintptr_t pc);
+#endif

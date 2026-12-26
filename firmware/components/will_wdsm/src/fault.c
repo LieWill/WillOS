@@ -3,6 +3,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "memory_internal.h"
+#include "willos/net/wcp_espnow.h"
 #include "riscv/rvruntime-frames.h"
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -98,6 +99,7 @@ void will_fault_poll(will_wdsm_memory_t *m) {
 }
 
 static void wait_result(void) {
+    will_wcp_espnow_wake();
     while (xSemaphoreTake(slot.wake, portMAX_DELAY) != pdTRUE) {
     }
 }
@@ -127,8 +129,13 @@ will_status_t will_vmem_run(will_wdsm_memory_t *m, will_mem_ref_t ref,
 void __attribute__((used, noinline)) will_fault_wait(void) {
     slot.phase = REQUEST;
     wait_result();
-    if (slot.result != WILL_OK)
+    if (slot.result != WILL_OK) {
+#ifdef CONFIG_WILL_CODE_FAULT
+        extern void will_code_abandon_nested(void);
+        will_code_abandon_nested();
+#endif
         longjmp(slot.failure, 1);
+    }
 }
 
 /* The call restores sp before ecall. IDF restores the original GPRs and
@@ -141,7 +148,11 @@ static void IRAM_ATTR __attribute__((naked)) trampoline(void) {
                  "unimp\n");
 }
 extern void __real_xt_unhandled_exception(void *);
+#ifdef CONFIG_WILL_CODE_FAULT
+void IRAM_ATTR will_data_exception(void *ptr) {
+#else
 void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
+#endif
     RvExcFrame *f = ptr;
     unsigned phase = slot.phase;
     if ((phase == RUNNING || phase == RETRY) && (f->mstatus & (1u << 7)) &&

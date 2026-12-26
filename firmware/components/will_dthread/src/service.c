@@ -1,5 +1,9 @@
 #include "willos/dthread/service.h"
 #include "willos/common/endian.h"
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#include "willos/wcode/fault.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +18,7 @@ typedef struct {
     uint8_t args[WILL_DTHREAD_ARGS_MAX];
     size_t size;
     bool notified;
+    will_status_t execution;
 } job_t;
 
 typedef struct {
@@ -37,8 +42,18 @@ struct will_dthread_service {
 };
 
 static const will_status_t codes[] = {
-    WILL_OK,           WILL_ERR_INVALID, WILL_ERR_BUSY,      WILL_ERR_OFFLINE,
-    WILL_ERR_REJECTED, WILL_ERR_STALE,   WILL_ERR_NOT_FOUND, WILL_ERR_NO_SPACE,
+    WILL_OK,
+    WILL_ERR_INVALID,
+    WILL_ERR_BUSY,
+    WILL_ERR_OFFLINE,
+    WILL_ERR_REJECTED,
+    WILL_ERR_STALE,
+    WILL_ERR_NOT_FOUND,
+    WILL_ERR_NO_SPACE,
+    WILL_ERR_TIMEOUT,
+    WILL_ERR_CANCELLED,
+    WILL_ERR_IO,
+    WILL_ERR_UNSUPPORTED,
 };
 
 will_dthread_service_t *will_dthread_service_create(
@@ -55,7 +70,12 @@ will_dthread_service_t *will_dthread_service_create(
             will_wcode_function(catalog, entry->id);
         const will_code_unit_t *unit =
             function ? will_wcode_unit(catalog, function->unit) : NULL;
-        if (!unit || !entry->execute || unit->version != entry->version ||
+        bool executable = entry->execute != NULL;
+#ifdef CONFIG_WILL_CODE_FAULT
+        if (!executable)
+            executable = entry->resources.stack_bytes >= 16384;
+#endif
+        if (!unit || !executable || unit->version != entry->version ||
             entry->resources.stack_bytes < WILL_SCHED_MIN_STACK ||
             entry->resources.max_load_permille > 1000 ||
             (i && entries[i - 1].id >= entry->id))
@@ -110,6 +130,10 @@ static void notify_completion(will_dthread_service_t *service, job_t *job) {
             WILL_OK ||
         (state != WILL_THREAD_COMPLETE && state != WILL_THREAD_CANCELLED))
         return;
+    if (state == WILL_THREAD_COMPLETE && job->execution != WILL_OK) {
+        state = WILL_THREAD_CANCELLED;
+        result = job->execution;
+    }
     const will_wcp_options_t options = {WILL_WCP_P1, true, job->request};
     uint8_t data[COMPLETION_BYTES] = {WIRE_VERSION, state};
     will_write_le(data + 2, job->thread, 4);
@@ -150,7 +174,16 @@ will_status_t will_dthread_service_destroy(will_dthread_service_t *service) {
 }
 
 static uint32_t run(will_sched_control_t *control, void *ctx) {
-    const job_t *job = ctx;
+    job_t *job = ctx;
+#ifdef CONFIG_WILL_CODE_FAULT
+    if (!job->entry->execute) {
+        uint32_t value = 0;
+        job->execution = will_wcode_run(
+            job->entry->id, job->entry->version, (uintptr_t)control,
+            (uintptr_t)job->args, job->size, &value);
+        return value;
+    }
+#endif
     return job->entry->execute(control, job->args, job->size);
 }
 
@@ -316,6 +349,14 @@ will_wcp_rpc_result_t will_dthread_provider(void *ctx, will_wcp_type_t type,
             reply.thread = job->thread;
             reply.status = will_sched_query(service->scheduler, job->thread,
                                             &reply.state, &reply.result);
+            if (reply.status == WILL_OK &&
+                reply.state == WILL_THREAD_COMPLETE &&
+                job->execution != WILL_OK) {
+                reply.state = WILL_THREAD_CANCELLED;
+                reply.result = job->execution;
+                if (op != WILL_DTHREAD_REAP)
+                    reply.status = job->execution;
+            }
             if (reply.status == WILL_OK && op == WILL_DTHREAD_CANCEL)
                 reply.status =
                     will_sched_cancel(service->scheduler, job->thread);
@@ -360,4 +401,10 @@ will_dthread_call(will_wcp_rpc_t *rpc, will_node_id_t peer, will_epoch_t target,
         memcpy(body + REQUEST_BYTES, args, size);
     return will_wcp_rpc_request(rpc, peer, WILL_WCP_TASK_CREATE, entry, version,
                                 body, REQUEST_BYTES + size, timeout, done, ctx);
+}
+
+uint64_t will_dthread_deadline_ms(const will_dthread_service_t *s) {
+    if(s) for(unsigned i=0;i<WILL_SCHED_MAX_TASKS;i++)
+        if(s->jobs[i].thread && !s->jobs[i].notified) return s->next_poll;
+    return UINT64_MAX;
 }

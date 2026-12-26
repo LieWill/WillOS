@@ -1,1 +1,6 @@
-# 分区布局将在 T01 中根据目标开发板和代码缓存需求确定；尚未启用自定义分区表。
+# Name, Type, SubType, Offset, Size, Flags
+nvs,data,nvs,0x9000,0x6000,
+phy_init,data,phy,0xf000,0x1000,
+factory,app,factory,0x10000,0x200000,
+will_trap,data,0x41,0x2f0000,0x10000,
+will_code,data,0x40,0x300000,0x100000,

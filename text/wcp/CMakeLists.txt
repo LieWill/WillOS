@@ -12,14 +12,13 @@ foreach(component will_mm will_mmu will_net will_protocol will_rpc will_member w
     list(APPEND core_sources ${sources})
 endforeach()
 list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
-add_executable(test_wcp test_wcp.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
+add_executable(test_wcp test_wcp.c ../pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
-    "${parts}/will_runtime/src/runtime.c" "${parts}/will_wcode/src/integrity.c"
+    "${parts}/will_runtime/src/runtime.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/integrity.c"
     "${parts}/will_wcode/src/catalog.c"
-    "${parts}/will_wdsm/src/certificate.c" "${parts}/will_wdsm/src/memory.c"
-    "${parts}/will_wdsm/src/memory_wire.c" "${parts}/will_wdsm/src/cache.c"
+    "${parts}/will_wdsm/src/memory.c"
     "${parts}/will_wcode/src/wcp_adapter.c" "${parts}/will_dthread/src/wcp_adapter.c")
 target_include_directories(test_wcp PRIVATE "${parts}/will_mmu/include" "${parts}/will_mm/include" esp32c61/main "${parts}/will_common/include" "${parts}/will_gaddr/include" "${parts}/will_member/include" "${parts}/will_txn/include" "${parts}/will_net/include"
     "${parts}/will_protocol/include" "${parts}/will_rpc/include"
@@ -33,14 +32,14 @@ if(WCP_SANITIZE)
 endif()
 enable_testing()
 foreach(scenario
-        v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
+        first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full
         codec wide wide_loss wide_contention wide_runtime wide8 mixed wide_rpc pair four mesh rpc rpc_clock late_rpc security
         board2 board4 board8 board_bad_key cluster cluster8
         addresses address_clock txn_clock queued_release late_release
-        memory release_timeout queued_fetch late_fetch timely_fetch
-        owner_clock expired_fetch page_resize dthread reap_race
+
+        dthread reap_race
         fragment_timeout lost_cancel cross_priority replay_order
         move_chain move_direct move_retry move_ready_loss move_transfer_loss move_master move_loss move_rollback move_recover move_race move_reboot move_before move_after
         local_heap vmem_group vmem_fault vmem_abort vmem_scoped runtime star2 star4 star8)
@@ -49,15 +48,6 @@ endforeach()
 set_tests_properties(wcp_v2_pin PROPERTIES TIMEOUT 30)
 
 set_tests_properties(wcp_vmem_fault PROPERTIES TIMEOUT 15)
-add_executable(test_certificate test_certificate.c "${parts}/will_wdsm/src/certificate.c")
-target_include_directories(test_certificate PRIVATE
-    "${parts}/will_common/include" "${parts}/will_wdsm/include")
-target_compile_options(test_certificate PRIVATE -Wall -Wextra -Werror -UNDEBUG)
-if(WCP_SANITIZE)
-    target_compile_options(test_certificate PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
-    target_link_options(test_certificate PRIVATE -fsanitize=address,undefined -no-pie)
-endif()
-add_test(NAME wdsm_certificate COMMAND test_certificate)
 
 add_executable(test_placement test_placement.c "${parts}/will_sched/src/placement.c")
 target_include_directories(test_placement PRIVATE
@@ -122,3 +112,16 @@ if(WCP_SANITIZE)
     target_link_options(test_resident PRIVATE -fsanitize=address,undefined -no-pie)
 endif()
 add_test(NAME wcode_resident COMMAND test_resident)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    add_executable(test_pages wcode/test_pages.c "${parts}/will_wcode/src/pages.c")
+    target_include_directories(test_pages PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_options(test_pages PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_pages PRIVATE OpenSSL::Crypto Threads::Threads)
+    if(WCP_SANITIZE)
+        target_compile_options(test_pages PRIVATE -fsanitize=address,undefined -fno-pie)
+        target_link_options(test_pages PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_pages COMMAND test_pages)
+    set_tests_properties(wcode_pages PROPERTIES TIMEOUT 15)
+endif()

@@ -351,3 +351,10 @@ void will_gaddr_publication_check(will_gaddr_space_t *space,
 uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *space) {
     return space->queue_wait;
 }
+
+uint64_t will_gaddr_deadline_ms(const will_gaddr_space_t *s) {
+    if(s->completed || s->active) return s->now+1;
+    for(unsigned i=1;i<=WILL_WCP_MAX_NODES;i++)
+        if(s->clients[i].queued || s->clients[i].reply) return s->now+1;
+    return s->done ? s->deadline : UINT64_MAX;
+}

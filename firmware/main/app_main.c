@@ -15,7 +15,9 @@ will_app_runtime_configure(will_runtime_config_t *config) {
     (void)config;
 }
 
-__attribute__((weak)) void will_app_runtime_tick(will_runtime_t *runtime) {
+void will_default_tick(will_runtime_t *runtime);
+void will_app_runtime_tick(will_runtime_t *) __attribute__((weak, alias("will_default_tick")));
+void will_default_tick(will_runtime_t *runtime) {
     (void)runtime;
 }
 
@@ -89,8 +91,10 @@ static void run_wcp(void) {
     }
     cluster_loop_t loop = {runtime, WILL_RUNTIME_SYNCHRONIZING};
     ESP_LOGI(TAG, "SYNCHRONIZING");
-    while (will_wcp_espnow_step(will_runtime_transport(runtime), cluster_tick,
-                                &loop))
+    /* Preserve the cadence of applications with an existing periodic hook. */
+    while (will_wcp_espnow_until(will_runtime_transport(runtime), cluster_tick,
+                                 &loop, will_app_runtime_tick == will_default_tick
+                                      ? will_runtime_deadline_ms(runtime) : 0))
         ;
     while (will_runtime_close(runtime) == WILL_ERR_BUSY)
         vTaskDelay(1);

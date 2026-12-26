@@ -1,1 +1,31 @@
-# will_wcode 的配置项将在实现时添加。
+config WILL_CODE_FAULT
+    bool "Experimental RV32 XIP demand paging (patched SDK)"
+    depends on IDF_TARGET_ESP32C61 && (ESP_SYSTEM_PMP_IDRAM_SPLIT || (ESP_SYSTEM_MEMPROT && ESP_SYSTEM_MEMPROT_PMP))
+    default n
+
+config WILL_CODE_FAULT_TRACE
+    bool "Trace code faults over the console"
+    depends on WILL_CODE_FAULT
+    default n
+    help
+        Log the saved registers after leaving the exception context.
+        Enable for validation only. Console output adds latency to each fault.
+
+config WILL_CODE_TRAP
+    bool "Shared illegal-instruction page (patched IDF 6.1.1)"
+    depends on WILL_CODE_FAULT
+    default y if WILL_PMA_WINDOW
+    default n
+    help
+        Keep verified mappings across calls. Requires the dedicated will_trap
+        partition and trusted RV32 images built with the trap-aware packer.
+
+config WILL_CODE_TRAP_PROBE
+    bool "Probe trap aliases before executing code"
+    depends on WILL_CODE_TRAP
+    default n
+
+config WILL_CODE_TRAP_SWEEP
+    bool "Exercise every aligned PC in the entire WCODE window"
+    depends on WILL_CODE_TRAP_PROBE
+    default n
