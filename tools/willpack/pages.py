@@ -15,17 +15,18 @@ def require(ok, reason):
 
 
 def build(source, dest, prefix):
-    spec = json.loads(source.read_text())
     dest.mkdir(parents=True, exist_ok=True)
     lock = dest / "layout.json"
-    old = json.loads(lock.read_text()) if lock.exists() else {"groups": {}, "entries": {}}
     # Never accept stale output after a failed incremental repack.
     marker = dest / "trap.sha256"
     marker.unlink(missing_ok=True)
+    spec = json.loads(source.read_text())
+    old = json.loads(lock.read_text()) if lock.exists() else {"groups": {}, "entries": {}}
     groups = {}
     exports = {}
     slots = {}
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=dest) as tmp:
+        stage = Path(tmp).resolve()
         def tool(name, *args):
             return subprocess.check_output([prefix + name, *args], cwd=tmp, text=True)
 
@@ -132,15 +133,20 @@ def build(source, dest, prefix):
             lines.append("{{.id=%d,.provider=%d,.abi=1,.version=%d,.logical_address=%d,"
                          ".byte_size=%d,.sha256=%s},%s}," %
                          (n+1,provider,version,BASE+n*PAGE,len(data),array(digest),array(layout)))
-            (dest / f"page-{n+1}.bin").write_bytes(data)
+            (stage / f"page-{n+1}.bin").write_bytes(data)
         lines += ["};", "static const will_code_entry_t entries[] = {"+",".join(functions)+"};",
                   "const will_code_manifest_t will_pages = {pages,entries,%d,%d};" %
                   (len(slots),len(entries))]
-        (dest / "pages.c").write_text("\n".join(lines)+"\n")
+        (stage / "pages.c").write_text("\n".join(lines)+"\n")
         artifacts = ["pages.c"] + [f"page-{n+1}.bin" for n in sorted(slots)]
-        marker.write_text("".join(hashlib.sha256((dest / name).read_bytes()).hexdigest()
-                                  + "  " + name + "\n" for name in artifacts))
-        lock.write_text(json.dumps({"groups":pages,"entries":entries},indent=2)+"\n")
+        (stage / lock.name).write_text(json.dumps({"groups": pages, "entries": entries}, indent=2) + "\n")
+        artifacts.append(lock.name)
+        (stage / marker.name).write_text("".join(
+            hashlib.sha256((stage / name).read_bytes()).hexdigest() + "  " + name + "\n"
+            for name in artifacts))
+        # The checksum file is the publication boundary for downstream builds.
+        for name in artifacts + [marker.name]:
+            (stage / name).replace(dest / name)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ static uint32_t mapped[LIMIT];
 #endif
 enum { IDLE, CLAIMED, ACTIVE, LOAD, RETRY };
 static _Atomic unsigned phase;
+static atomic_bool ready;
 static TaskHandle_t worker;
 static RvExcFrame saved;
 static jmp_buf unwind;
@@ -123,11 +124,16 @@ static bool unmap(void *ctx, uintptr_t v) {
     return false;
 }
 #endif
-bool will_wcode_faultable(void) { return space != NULL; }
+bool will_wcode_faultable(void) { return ready; }
 will_code_stats_t will_wcode_fault_stats(void) {
-    return space ? will_wcode_stats(space) : (will_code_stats_t){0};
+    unsigned idle = IDLE;
+    if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
+        return (will_code_stats_t){0};
+    will_code_stats_t stats = space ? will_wcode_stats(space) : (will_code_stats_t){0};
+    phase = IDLE;
+    return stats;
 }
-will_status_t will_wcode_start(const will_code_manifest_t *m,
+static will_status_t start_loader(const will_code_manifest_t *m,
                                will_code_pull_t fetch, void *ctx) {
     if (space)
         return WILL_ERR_BUSY;
@@ -166,7 +172,51 @@ will_status_t will_wcode_start(const will_code_manifest_t *m,
     directory = m;
     pull = fetch;
     source = ctx;
+    ready = true;
     return WILL_OK;
+}
+will_status_t will_wcode_start(const will_code_manifest_t *m,
+                               will_code_pull_t fetch, void *ctx) {
+    unsigned idle = IDLE;
+    if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
+        return WILL_ERR_BUSY;
+    will_status_t rc = start_loader(m, fetch, ctx);
+    phase = IDLE;
+    return rc;
+}
+will_status_t will_wcode_stop(void *ctx) {
+    unsigned idle = IDLE;
+    if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
+        return WILL_ERR_BUSY;
+    will_status_t rc = WILL_OK;
+    if (space && source == ctx) {
+        ready = false;
+        rc = will_wcode_close(space);
+        if (rc != WILL_OK) {
+            phase = IDLE;
+            return rc;
+        }
+#ifdef CONFIG_WILL_CODE_TRAP
+        /* Closing replaces every real mapping with a trap alias. */
+        for (unsigned i = 0; i < VIRTUAL_PAGES; ++i) {
+            uintptr_t va = WILL_CODE_BASE + i * WILL_CODE_SIZE;
+            if (!alias_matches(va, TRAP_PA) || !will_sdk_code_map(va, 0, false))
+                abort();
+        }
+        trap_mask = 0;
+        previous_entry = 0;
+        memset(working, 0, sizeof working);
+#else
+        RV_WRITE_CSR(CSR_PMACFG(14), 0);
+#endif
+        asm volatile("fence iorw,iorw; fence.i" ::: "memory");
+        space = NULL;
+        directory = NULL;
+        pull = NULL;
+        source = NULL;
+    }
+    phase = IDLE;
+    return rc;
 }
 void __attribute__((used, noinline)) will_code_wait(void) {
     uintptr_t pc = saved.mepc;
@@ -263,15 +313,18 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
 }
 static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
                              uintptr_t b, uintptr_t c, uint32_t *out) {
-    if (!space || !out || xPortInIsrContext() || !xPortCanYield())
+    if (!out || xPortInIsrContext() || !xPortCanYield())
         return WILL_ERR_INVALID;
-    uintptr_t pc;
-    will_status_t rc = will_wcode_resolve(directory, id, v, &pc);
-    if (rc)
-        return rc;
     unsigned idle = IDLE;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
+    uintptr_t pc;
+    will_status_t rc = ready ? will_wcode_resolve(directory, id, v, &pc)
+                             : WILL_ERR_INVALID;
+    if (rc) {
+        phase = IDLE;
+        return rc;
+    }
     worker = xTaskGetCurrentTaskHandle();
     error = WILL_OK;
 #ifdef CONFIG_WILL_CODE_TRAP
@@ -333,12 +386,12 @@ will_status_t will_wcode_run_replaceable(uint32_t id, uint32_t v, uintptr_t a,
 #ifdef CONFIG_WILL_CODE_TRAP_PROBE
 will_status_t will_wcode_probe_trap(uintptr_t pc) {
     unsigned idle = IDLE;
-    if (!space || (pc & 1) || pc - WILL_CODE_BASE >= 32 * WILL_CODE_SIZE ||
+    if (!ready || (pc & 1) || pc - WILL_CODE_BASE >= 32 * WILL_CODE_SIZE ||
         xPortInIsrContext() || !xPortCanYield())
         return WILL_ERR_INVALID;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
-    if (trap_mask != UINT32_MAX ||
+    if (!ready || trap_mask != UINT32_MAX ||
         !alias_matches(pc & ~(uintptr_t)(WILL_CODE_SIZE - 1), TRAP_PA)) {
         phase = IDLE;
         return WILL_ERR_IO;

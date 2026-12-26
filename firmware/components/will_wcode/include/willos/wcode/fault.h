@@ -6,6 +6,9 @@ bool will_wcode_faultable(void);
  * The pull callback runs in task context with interrupts enabled. */
 will_status_t will_wcode_start(const will_code_manifest_t *, will_code_pull_t,
                                void *);
+/* Stop producers first. Only the matching pull context is detached.
+ * Retry BUSY after the active execution scope exits. */
+will_status_t will_wcode_stop(void *ctx);
 will_status_t will_wcode_run(uint32_t id, uint32_t version, uintptr_t arg0,
                              uintptr_t arg1, uintptr_t arg2, uint32_t *result);
 will_code_stats_t will_wcode_fault_stats(void);

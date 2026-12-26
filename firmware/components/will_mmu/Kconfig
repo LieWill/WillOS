@@ -1,5 +1,19 @@
-config WILL_PMA_COPY_CHUNK
-    int "PMA copy bytes per interrupt-masked section"
+choice WILL_PMA_CHUNK
+    prompt "PMA copy bytes per interrupt-masked section"
     depends on WILL_PMA_WINDOW
-    range 256 1024
+    default WILL_PMA_CHUNK_256
+
+    config WILL_PMA_CHUNK_256
+        bool "256 bytes"
+    config WILL_PMA_CHUNK_512
+        bool "512 bytes"
+    config WILL_PMA_CHUNK_1024
+        bool "1024 bytes"
+endchoice
+
+config WILL_PMA_COPY_CHUNK
+    int
+    depends on WILL_PMA_WINDOW
+    default 1024 if WILL_PMA_CHUNK_1024
+    default 512 if WILL_PMA_CHUNK_512
     default 256

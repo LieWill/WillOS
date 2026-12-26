@@ -224,6 +224,10 @@ static will_status_t create_job(will_dthread_service_t *service,
         }
     if (!entry)
         return WILL_ERR_NOT_FOUND;
+#ifdef CONFIG_WILL_CODE_FAULT
+    if (!entry->execute && !will_wcode_faultable())
+        return WILL_ERR_BUSY;
+#endif
     for (size_t i = 0; i < WILL_SCHED_MAX_TASKS; ++i) {
         job = &service->jobs[i];
         if (job->thread)
