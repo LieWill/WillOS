@@ -18,8 +18,9 @@ typedef struct {
     uint32_t request, ownership, offset, length, function, version, argument;
 } will_apply_request_t;
 /* One outstanding ID per caller boot and owner, increasing. Query the original
- * owner with identical fields before issuing the next operation. Result is
- * status (0 OK, 1 busy, 2 stale, 3 rejected) then 4 LE bytes. */
+ * owner with identical fields before issuing the next operation. Fresh writes
+ * require a current membership view. A query retrieves only a matching saved
+ * result, which is status (0 OK, 1 busy, 2 stale, 3 rejected) then 4 LE bytes. */
 will_wcp_status_t will_runtime_apply(will_runtime_t *, const will_apply_request_t *,
     bool query, uint32_t timeout, will_wcp_rpc_done_t, void *);
 typedef enum {
@@ -67,12 +68,13 @@ typedef struct {
 } will_runtime_config_t;
 
 /* Open and drive from one service task. The config is copied for startup.
- * Installed registry/catalog and code bytes remain borrowed until shutdown.
+ * Installed registry, catalogs, manifests and images remain borrowed and
+ * immutable until shutdown.
  * A null config opens local scheduling without a radio. */
 will_runtime_t *will_runtime_open(const will_runtime_config_t *);
 will_runtime_state_t will_runtime_state(const will_runtime_t *);
-/* Close may return BUSY while a cooperative task is exiting. Retry after
- * it becomes terminal. No new requests are accepted once closing starts.
+/* Close cancels blocking page pulls and may return BUSY while workers exit.
+ * Retry until shutdown completes. Closing stops admission of new requests.
  * Call from the owning loop outside protocol callbacks. */
 will_status_t will_runtime_close(will_runtime_t *);
 will_sched_t *will_runtime_scheduler(const will_runtime_t *);
@@ -90,7 +92,8 @@ const will_member_view_t *will_runtime_members(const will_runtime_t *);
 typedef void (*will_runtime_action_t)(will_runtime_t *, void *);
 will_status_t will_runtime_post(will_runtime_t *, will_runtime_action_t, void *);
 #endif
-/* Blocking loader adapter. Only call from a worker while the owner polls. */
+/* Blocking loader adapter. Call from a worker while the owner services requests.
+ * Close unblocks the worker with WILL_ERR_CANCELLED for a pending pull. */
 #ifdef ESP_PLATFORM
 will_status_t will_runtime_page_pull(void *, const will_code_page_t *, unsigned,
                                      void *, unsigned);

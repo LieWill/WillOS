@@ -91,34 +91,39 @@ static bool matches(const record_t *r, const will_code_page_t *p) {
            !memcmp(r->hash, p->unit.sha256, 32) &&
            !memcmp(r->layout, p->layout, 32);
 }
-will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
-                                   will_code_backend_t io) {
+will_status_t will_wcode_manifest_validate(const will_code_manifest_t *m) {
     if (!m || !m->count || m->count > 32 || !m->pages || m->functions > 64 ||
-        (m->functions && !m->entries) || !io.read || !io.write || !io.erase ||
-        (io.mappings && (!io.map_rx || !io.unmap)))
-        return NULL;
+        (m->functions && !m->entries))
+        return WILL_ERR_INVALID;
     for (unsigned i = 0; i < m->count; i++) {
         const will_code_unit_t *u = &m->pages[i].unit;
         if (!u->id || !u->version || u->abi != 1 || !u->provider ||
             u->provider > 8 || !u->byte_size || u->byte_size > PAGE ||
             u->logical_address % PAGE ||
             u->logical_address - WILL_CODE_BASE >= 32 * PAGE)
-            return NULL;
+            return WILL_ERR_INVALID;
         for (unsigned j = 0; j < i; j++)
             if (m->pages[j].unit.id == u->id ||
                 m->pages[j].unit.logical_address == u->logical_address)
-                return NULL;
+                return WILL_ERR_INVALID;
     }
     for (unsigned i = 0; i < m->functions; i++) {
         uintptr_t pc;
         const will_code_entry_t *e = m->entries + i;
         if (!e->id || !e->version ||
             will_wcode_resolve(m, e->id, e->version, &pc))
-            return NULL;
+            return WILL_ERR_INVALID;
         for (unsigned j = 0; j < i; j++)
             if (m->entries[j].id == e->id)
-                return NULL;
+                return WILL_ERR_INVALID;
     }
+    return WILL_OK;
+}
+will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
+                                   will_code_backend_t io) {
+    if (will_wcode_manifest_validate(m) != WILL_OK || !io.read || !io.write ||
+        !io.erase || (io.mappings && (!io.map_rx || !io.unmap)))
+        return NULL;
     will_code_space_t *s = calloc(1, sizeof(*s));
     if (!s)
         return NULL;
@@ -145,47 +150,83 @@ will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
     }
     return s;
 }
-static bool verify(will_code_space_t *s, unsigned slot,
-                   const uint8_t *expected) {
+#if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
+typedef psa_hash_operation_t page_digest_t;
+#elif defined(ESP_PLATFORM)
+typedef mbedtls_sha256_context page_digest_t;
+#else
+typedef EVP_MD_CTX *page_digest_t;
+#endif
+
+static bool digest_begin(page_digest_t *h) {
+#if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
+    const page_digest_t initial = PSA_HASH_OPERATION_INIT;
+    *h = initial;
+    return psa_crypto_init() == PSA_SUCCESS &&
+           psa_hash_setup(h, PSA_ALG_SHA_256) == PSA_SUCCESS;
+#elif defined(ESP_PLATFORM)
+    mbedtls_sha256_init(h);
+    return !mbedtls_sha256_starts(h, 0);
+#else
+    *h = EVP_MD_CTX_new();
+    return *h && EVP_DigestInit_ex(*h, EVP_sha256(), NULL);
+#endif
+}
+
+static bool digest_update(page_digest_t *h, const void *bytes, size_t size) {
+#if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
+    return psa_hash_update(h, bytes, size) == PSA_SUCCESS;
+#elif defined(ESP_PLATFORM)
+    return !mbedtls_sha256_update(h, bytes, size);
+#else
+    return EVP_DigestUpdate(*h, bytes, size);
+#endif
+}
+
+static bool digest_matches(page_digest_t *h, const uint8_t *expected, bool ok) {
     uint8_t hash[32];
-#if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
-    psa_hash_operation_t h = PSA_HASH_OPERATION_INIT;
-    bool ok = psa_crypto_init() == PSA_SUCCESS &&
-              psa_hash_setup(&h, PSA_ALG_SHA_256) == PSA_SUCCESS;
-#elif defined(ESP_PLATFORM)
-    mbedtls_sha256_context h;
-    mbedtls_sha256_init(&h);
-    bool ok = !mbedtls_sha256_starts(&h, 0);
-#else
-    EVP_MD_CTX *h = EVP_MD_CTX_new();
-    bool ok = h && EVP_DigestInit_ex(h, EVP_sha256(), NULL);
-#endif
-    for (unsigned k = 0; ok && k < PAGE; k += sizeof s->buffer) {
-        ok = s->io.read(s->io.ctx, (slot + 1) * PAGE + k, s->buffer,
-                        sizeof s->buffer);
-#if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
-        ok = ok &&
-             psa_hash_update(&h, s->buffer, sizeof s->buffer) == PSA_SUCCESS;
-#elif defined(ESP_PLATFORM)
-        ok = ok && !mbedtls_sha256_update(&h, s->buffer, sizeof s->buffer);
-#else
-        ok = ok && EVP_DigestUpdate(h, s->buffer, sizeof s->buffer);
-#endif
-    }
 #if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
     size_t written;
     ok = ok &&
-         psa_hash_finish(&h, hash, sizeof hash, &written) == PSA_SUCCESS &&
+         psa_hash_finish(h, hash, sizeof hash, &written) == PSA_SUCCESS &&
          written == sizeof hash;
-    psa_hash_abort(&h);
+    psa_hash_abort(h);
 #elif defined(ESP_PLATFORM)
-    ok = ok && !mbedtls_sha256_finish(&h, hash);
-    mbedtls_sha256_free(&h);
+    ok = ok && !mbedtls_sha256_finish(h, hash);
+    mbedtls_sha256_free(h);
 #else
-    ok = ok && EVP_DigestFinal_ex(h, hash, NULL);
-    EVP_MD_CTX_free(h);
+    ok = ok && EVP_DigestFinal_ex(*h, hash, NULL);
+    EVP_MD_CTX_free(*h);
 #endif
-    return ok && !memcmp(hash, expected, 32);
+    return ok && !memcmp(hash, expected, sizeof hash);
+}
+
+bool will_wcode_page_matches_digest(const will_code_page_t *p,
+                                    const void *bytes, size_t size) {
+    if (!p || !bytes || !size || size > PAGE || size != p->unit.byte_size)
+        return false;
+    static const uint8_t zeroes[1024];
+    page_digest_t hash;
+    bool ok = digest_begin(&hash) && digest_update(&hash, bytes, size);
+    while (ok && size < PAGE) {
+        size_t length = PAGE - size;
+        if (length > sizeof zeroes)
+            length = sizeof zeroes;
+        ok = digest_update(&hash, zeroes, length);
+        size += length;
+    }
+    return digest_matches(&hash, p->unit.sha256, ok);
+}
+
+static bool verify(will_code_space_t *s, unsigned slot,
+                   const uint8_t *expected) {
+    page_digest_t hash;
+    bool ok = digest_begin(&hash);
+    for (unsigned k = 0; ok && k < PAGE; k += sizeof s->buffer)
+        ok = s->io.read(s->io.ctx, (slot + 1) * PAGE + k, s->buffer,
+                        sizeof s->buffer) &&
+             digest_update(&hash, s->buffer, sizeof s->buffer);
+    return digest_matches(&hash, expected, ok);
 }
 static bool detach(will_code_space_t *s, unsigned i) {
     live_t *l = s->live + i;

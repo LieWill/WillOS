@@ -8,13 +8,15 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #include "willos/net/wcp_espnow.h"
+#include "willos/wcode/fault.h"
 #include <stdatomic.h>
 typedef struct {
     will_runtime_action_t run;
     void *ctx;
 } action_t;
-enum { EMPTY, CLAIMED, QUEUED, WAITING, DONE };
+enum { EMPTY, CLAIMED, QUEUED, WAITING, DONE, CLOSED };
 typedef struct {
     atomic_uint phase;
     const will_code_page_t *page;
@@ -25,6 +27,8 @@ typedef struct {
     StaticSemaphore_t storage;
     SemaphoreHandle_t signal;
 } page_request_t;
+
+enum { POST_CLOSED = 0x10000 };
 #endif
 
 enum { APPLY_SIZE = 37 };
@@ -42,6 +46,10 @@ struct will_runtime {
 #ifdef ESP_PLATFORM
     page_request_t request;
     QueueHandle_t actions;
+    atomic_uint posting;
+    atomic_bool stopping;
+#else
+    bool stopping;
 #endif
     will_wcp_t *net;
     will_txn_t *txn;
@@ -58,8 +66,25 @@ struct will_runtime {
     const will_code_manifest_t *pages;
     const will_runtime_code_t *images;
     size_t image_count;
-    bool stopping;
 };
+
+static bool peer_current(const will_runtime_t *r, uint8_t peer,
+                         const will_wcp_node_status_t *node) {
+    if (r->stopping || !node->online || !will_txn_view_ready(r->txn))
+        return false;
+    const will_member_view_t *view = will_txn_view(r->txn);
+    uint8_t local = will_wcp_local_id(r->net);
+    return (view->roster & will_member_bit(local)) &&
+           (view->roster & will_member_bit(peer)) &&
+           view->epoch[local] == will_wcp_epoch(r->net) &&
+           view->epoch[peer] == node->epoch;
+}
+
+static bool peer_ready(const will_runtime_t *r, uint8_t peer) {
+    will_wcp_node_status_t node;
+    return r && will_wcp_node_status(r->net, peer, &node) &&
+           peer_current(r, peer, &node);
+}
 
 static will_wcp_rpc_result_t
 apply_provider(void *ctx, will_wcp_type_t op, uint8_t peer, uint64_t address,
@@ -68,7 +93,7 @@ apply_provider(void *ctx, will_wcp_type_t op, uint8_t peer, uint64_t address,
     will_runtime_t *r = ctx;
     will_wcp_node_status_t node;
     if (op != WILL_WCP_APPLY || size != APPLY_SIZE || !peer ||
-        peer > WILL_WCP_MAX_NODES || !r->apply || r->stopping || in[0] > 1 ||
+        peer > WILL_WCP_MAX_NODES || !r->apply || in[0] > 1 || capacity < 5 ||
         !will_wcp_node_status(r->net, peer, &node) || !node.online ||
         will_wcp_read_le(in + 1, 8) != will_wcp_epoch(r->net))
         return WILL_WCP_RPC_DENIED;
@@ -86,6 +111,8 @@ apply_provider(void *ctx, will_wcp_type_t op, uint8_t peer, uint64_t address,
     }
     if (in[0] || (last->epoch == node.epoch && last->id > id))
         return WILL_WCP_RPC_MISSING;
+    if (!peer_current(r, peer, &node))
+        return WILL_WCP_RPC_DENIED;
     uint32_t ownership = will_wcp_read_le(in + 13, 4);
     uint32_t offset = will_wcp_read_le(in + 17, 4),
              n = will_wcp_read_le(in + 21, 4);
@@ -140,8 +167,10 @@ will_wcp_status_t will_runtime_apply(will_runtime_t *r,
         q->length > 4096)
         return WILL_WCP_INVALID;
     will_wcp_node_status_t node;
-    if (!will_wcp_node_status(r->net, q->owner, &node) || !node.online ||
-        node.epoch != q->owner_epoch)
+    if (r->stopping ||
+        !will_wcp_node_status(r->net, q->owner, &node) || !node.online ||
+        node.epoch != q->owner_epoch ||
+        (!query && !peer_current(r, q->owner, &node)))
         return WILL_WCP_OFFLINE;
     uint8_t in[APPLY_SIZE] = {query};
     will_wcp_write_le(in + 1, q->owner_epoch, 8);
@@ -175,11 +204,7 @@ static will_wcp_rpc_result_t fetch(void *ctx, will_wcp_type_t op, uint8_t peer,
                                    uint8_t *out, size_t capacity,
                                    size_t *length) {
     will_runtime_t *runtime = ctx;
-    const will_member_view_t *view = will_txn_view(runtime->txn);
-    will_wcp_node_status_t status;
-    if (runtime->stopping || !will_txn_view_ready(runtime->txn) ||
-        !will_wcp_node_status(runtime->net, peer, &status) || !status.online ||
-        status.epoch != view->epoch[peer] || op != WILL_WCP_CODE_REQ ||
+    if (!peer_ready(runtime, peer) || op != WILL_WCP_CODE_REQ ||
         object > UINT32_MAX || (size != 4 && size != 48))
         return WILL_WCP_RPC_DENIED;
     if (size == 48) {
@@ -235,10 +260,8 @@ static bool completed(will_wcp_t *net, const will_wcp_message_t *msg,
     will_local_thread_t thread;
     will_local_state_t state;
     uint32_t result;
-    if (will_runtime_state(runtime) != WILL_RUNTIME_ACTIVE ||
-        !will_member_bit(msg->peer) ||
-        !will_wcp_node_status(net, msg->peer, &node) || !node.online ||
-        node.epoch != will_txn_view(runtime->txn)->epoch[msg->peer] ||
+    if (!will_wcp_node_status(net, msg->peer, &node) ||
+        !peer_current(runtime, msg->peer, &node) ||
         !will_dthread_decode_completion(msg, &thread, &state, &result))
         return false;
     if (runtime->completed)
@@ -266,11 +289,42 @@ static bool validate_images(const will_runtime_config_t *config) {
     return true;
 }
 
+static bool validate_page_images(const will_runtime_config_t *config) {
+    const will_code_manifest_t *manifest = config->pages;
+    if (!manifest)
+        return !config->image_count;
+    if (will_wcode_manifest_validate(manifest) != WILL_OK ||
+        config->image_count > manifest->count ||
+        (config->image_count && !config->images))
+        return false;
+    uint32_t registered = 0;
+    for (size_t i = 0; i < config->image_count; ++i) {
+        const will_runtime_code_t *image = config->images + i;
+        unsigned slot = 0;
+        while (slot < manifest->count &&
+               manifest->pages[slot].unit.id != image->id)
+            ++slot;
+        if (slot == manifest->count)
+            return false;
+        const will_code_page_t *page = manifest->pages + slot;
+        uint32_t bit = UINT32_C(1) << slot;
+        if ((registered & bit) ||
+            page->unit.provider != config->network.local_id ||
+            !will_wcode_page_matches_digest(page, image->bytes, image->size))
+            return false;
+        registered |= bit;
+    }
+    return true;
+}
+
 will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     will_runtime_t *runtime = calloc(1, sizeof(*runtime));
     if (!runtime)
         return NULL;
 #ifdef ESP_PLATFORM
+    atomic_init(&runtime->stopping, false);
+    atomic_init(&runtime->posting, 0);
+    atomic_init(&runtime->request.phase, EMPTY);
     if (config) {
         runtime->actions=xQueueCreate(8,sizeof(action_t));
         if(!runtime->actions){free(runtime);return NULL;}
@@ -286,7 +340,7 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
         return runtime;
     will_wcp_config_t net = config->network;
     if (!will_member_configure_mesh(&net, config->master, config->roster) ||
-        !validate_images(config))
+        !validate_images(config) || !validate_page_images(config))
         goto rollback;
     runtime->net = will_wcp_create(&net);
     if (!runtime->net || will_wcp_start(runtime->net) != WILL_WCP_OK)
@@ -307,8 +361,6 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
         will_wdsm_memory_create(runtime->net, runtime->txn, runtime->addresses);
     if (!runtime->memory ||
         (config->fixed_window && !will_mem_enable_window(runtime->memory)))
-        goto rollback;
-    if (config->image_count && (!config->images || !config->pages))
         goto rollback;
     runtime->pages = config->pages;
     runtime->images = config->images;
@@ -361,24 +413,69 @@ rollback:
 }
 
 #ifdef ESP_PLATFORM
-will_status_t will_runtime_post(will_runtime_t *r,will_runtime_action_t fn,void *ctx) {
-    if(!r || !r->actions || !fn || xPortInIsrContext()) return WILL_ERR_INVALID;
-    action_t item={fn,ctx};
-    if(xQueueSend(r->actions,&item,0)!=pdTRUE) return WILL_ERR_BUSY;
-    will_wcp_espnow_wake();
-    return WILL_OK;
+will_status_t will_runtime_post(will_runtime_t *r, will_runtime_action_t fn,
+                                void *ctx) {
+    if (!r || !fn || xPortInIsrContext())
+        return WILL_ERR_INVALID;
+    /* Close seals admission before waiting for active queue submissions. */
+    unsigned posting = atomic_load(&r->posting);
+    do {
+        if (posting & POST_CLOSED)
+            return WILL_ERR_CANCELLED;
+        if (posting == POST_CLOSED - 1)
+            return WILL_ERR_BUSY;
+    } while (!atomic_compare_exchange_weak(&r->posting, &posting, posting + 1));
+    action_t item = {fn, ctx};
+    will_status_t status = WILL_ERR_INVALID;
+    if (r->actions)
+        status = xQueueSend(r->actions, &item, 0) == pdTRUE ? WILL_OK
+                                                           : WILL_ERR_BUSY;
+    if (status == WILL_OK)
+        will_wcp_espnow_wake();
+    atomic_fetch_sub(&r->posting, 1);
+    return status;
 }
+
+static void page_done(page_request_t *q, will_status_t status) {
+    q->status = status;
+    q->dest = NULL;
+    q->phase = DONE;
+    xSemaphoreGive(q->signal);
+}
+
 static void page_reply(will_wcp_rpc_result_t rc, const uint8_t *data,
                        size_t len, void *ctx) {
-    page_request_t *q = ctx;
-    q->status =
+    will_runtime_t *r = ctx;
+    page_request_t *q = &r->request;
+    if (r->stopping) {
+        page_done(q, WILL_ERR_CANCELLED);
+        return;
+    }
+    will_status_t status =
         rc == WILL_WCP_RPC_TIMEOUT ? WILL_ERR_TIMEOUT : WILL_ERR_REJECTED;
     if (rc == WILL_WCP_RPC_OK && len == q->length) {
         memcpy(q->dest, data, len);
-        q->status = WILL_OK;
+        status = WILL_OK;
     }
-    q->phase = DONE;
-    xSemaphoreGive(q->signal);
+    page_done(q, status);
+}
+
+static will_status_t stop_workers(will_runtime_t *r) {
+    page_request_t *q = &r->request;
+    unsigned phase = atomic_load(&q->phase);
+    /* RPC cancellation detaches the request and invokes page_reply. */
+    if (phase == QUEUED ||
+        (phase == WAITING && !will_wcp_rpc_cancel(r->rpc, page_reply, r)))
+        page_done(q, WILL_ERR_CANCELLED);
+    unsigned idle = EMPTY;
+    bool sealed = atomic_compare_exchange_strong(&q->phase, &idle, CLOSED) ||
+                  idle == CLOSED;
+    if (atomic_load(&r->posting) != POST_CLOSED)
+        return WILL_ERR_BUSY;
+    action_t item;
+    while (r->actions && xQueueReceive(r->actions, &item, 0) == pdTRUE)
+        item.run(NULL, item.ctx);
+    return sealed ? WILL_OK : WILL_ERR_BUSY;
 }
 static void pump_page(will_runtime_t *r) {
     page_request_t *q = &r->request;
@@ -386,12 +483,9 @@ static void pump_page(will_runtime_t *r) {
         return;
     q->phase = WAITING;
     will_wcp_status_t rc = will_runtime_page_request(
-        r, q->page, q->offset, q->length, 3000, page_reply, q);
-    if (rc != WILL_WCP_OK) {
-        q->status = rc == WILL_WCP_BUSY ? WILL_ERR_BUSY : WILL_ERR_OFFLINE;
-        q->phase = DONE;
-        xSemaphoreGive(q->signal);
-    }
+        r, q->page, q->offset, q->length, 3000, page_reply, r);
+    if (rc != WILL_WCP_OK)
+        page_done(q, rc == WILL_WCP_BUSY ? WILL_ERR_BUSY : WILL_ERR_OFFLINE);
 }
 will_status_t will_runtime_page_pull(void *ctx, const will_code_page_t *p,
                                      unsigned offset, void *out, unsigned n) {
@@ -400,18 +494,25 @@ will_status_t will_runtime_page_pull(void *ctx, const will_code_page_t *p,
         n > p->unit.byte_size - offset || xPortInIsrContext() ||
         xTaskGetCurrentTaskHandle() == r->request.owner)
         return WILL_ERR_INVALID;
+    if (r->stopping)
+        return WILL_ERR_CANCELLED;
+    page_request_t *q = &r->request;
+    unsigned idle = EMPTY;
+    if (!atomic_compare_exchange_strong(&q->phase, &idle, CLAIMED))
+        return idle == CLOSED ? WILL_ERR_CANCELLED : WILL_ERR_BUSY;
+    if (r->stopping) {
+        q->phase = EMPTY;
+        return WILL_ERR_CANCELLED;
+    }
     for (size_t i = 0; i < r->image_count; i++) {
         const will_runtime_code_t *im = r->images + i;
         if (im->id == p->unit.id && im->bytes &&
             im->size == p->unit.byte_size) {
             memcpy(out, im->bytes + offset, n);
+            q->phase = EMPTY;
             return WILL_OK;
         }
     }
-    page_request_t *q = &r->request;
-    unsigned idle = EMPTY;
-    if (!atomic_compare_exchange_strong(&q->phase, &idle, CLAIMED))
-        return WILL_ERR_BUSY;
     q->page = p;
     q->dest = out;
     q->offset = offset;
@@ -428,24 +529,12 @@ will_status_t will_runtime_page_pull(void *ctx, const will_code_page_t *p,
 will_status_t will_runtime_close(will_runtime_t *runtime) {
     if (!runtime)
         return WILL_ERR_INVALID;
-#ifdef ESP_PLATFORM
-    if (runtime->request.phase == QUEUED) {
-        runtime->request.status = WILL_ERR_CANCELLED;
-        runtime->request.phase = DONE;
-        xSemaphoreGive(runtime->request.signal);
-    }
-    if (runtime->request.phase != EMPTY)
-        return WILL_ERR_BUSY;
-#endif
     runtime->stopping = true;
 #ifdef ESP_PLATFORM
-    if(runtime->actions) {
-        QueueHandle_t actions=runtime->actions;
-        runtime->actions=NULL;
-        action_t item;
-        while(xQueueReceive(actions,&item,0)==pdTRUE) item.run(NULL,item.ctx);
-        vQueueDelete(actions);
-    }
+    atomic_fetch_or(&runtime->posting, POST_CLOSED);
+    will_status_t workers = stop_workers(runtime);
+    if (workers != WILL_OK)
+        return workers;
 #endif
     if (runtime->threads) {
         will_status_t status = will_dthread_service_destroy(runtime->threads);
@@ -459,12 +548,19 @@ will_status_t will_runtime_close(will_runtime_t *runtime) {
             return status;
         runtime->scheduler = NULL;
     }
+#if defined(ESP_PLATFORM) && defined(CONFIG_WILL_CODE_FAULT)
+    will_status_t code = will_wcode_stop(runtime);
+    if (code != WILL_OK)
+        return code;
+#endif
     will_wcp_rpc_destroy(runtime->rpc);
     will_wdsm_memory_destroy(runtime->memory);
     will_gaddr_destroy(runtime->addresses);
     will_txn_destroy(runtime->txn);
     will_wcp_destroy(runtime->net);
 #ifdef ESP_PLATFORM
+    if (runtime->actions)
+        vQueueDelete(runtime->actions);
     vSemaphoreDelete(runtime->request.signal);
 #endif
     free(runtime->apply);
@@ -499,13 +595,6 @@ will_wcp_t *will_runtime_transport(const will_runtime_t *r) {
 void will_runtime_update(will_runtime_t *runtime, uint64_t now) {
     if (!runtime)
         return;
-#ifdef ESP_PLATFORM
-    if (runtime->stopping && runtime->request.phase == QUEUED) {
-        runtime->request.status = WILL_ERR_CANCELLED;
-        runtime->request.phase = DONE;
-        xSemaphoreGive(runtime->request.signal);
-    }
-#endif
     if (runtime->stopping)
         return;
     will_txn_poll(runtime->txn, now);
@@ -528,7 +617,7 @@ will_runtime_thread(will_runtime_t *runtime, will_node_id_t peer,
                     will_request_id_t request, will_function_id_t entry,
                     will_version_t version, const void *args, size_t size,
                     uint32_t timeout, will_wcp_rpc_done_t done, void *ctx) {
-    if (will_runtime_state(runtime) != WILL_RUNTIME_ACTIVE)
+    if (!peer_ready(runtime, peer))
         return WILL_WCP_OFFLINE;
     return will_dthread_call(runtime->rpc, peer, target, op, request, entry,
                              version, args, size, timeout, done, ctx);
@@ -545,6 +634,8 @@ will_wcp_status_t will_runtime_code(will_runtime_t *runtime,
         return WILL_WCP_NOT_FOUND;
     if ((uint64_t)block * WILL_RUNTIME_CODE_BLOCK >= unit->byte_size)
         return WILL_WCP_INVALID;
+    if (!peer_ready(runtime, unit->provider))
+        return WILL_WCP_OFFLINE;
     return will_wcode_wcp_fetch(runtime->rpc, unit->provider, id, unit->version,
                                 block, timeout, done, ctx);
 }
@@ -568,6 +659,8 @@ will_runtime_page_request(will_runtime_t *r, const will_code_page_t *p,
         length > p->unit.byte_size - offset ||
         length > will_runtime_page_batch(r, p->unit.provider))
         return WILL_WCP_INVALID;
+    if (!peer_ready(r, p->unit.provider))
+        return WILL_WCP_OFFLINE;
     uint8_t body[48];
     will_wcp_write_le(body, p->unit.logical_address, 4);
     will_wcp_write_le(body + 4, offset, 4);

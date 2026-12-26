@@ -45,7 +45,7 @@ static will_port_store_t store;
 static will_code_space_t *space;
 static const will_code_manifest_t *directory;
 static will_code_pull_t pull;
-static void *source;
+static _Atomic(void *) source;
 #ifdef CONFIG_WILL_CODE_TRAP
 enum { LIMIT = WILL_CODE_SLOTS - 1 };
 static uintptr_t previous_entry;
@@ -185,6 +185,9 @@ will_status_t will_wcode_start(const will_code_manifest_t *m,
     return rc;
 }
 will_status_t will_wcode_stop(void *ctx) {
+    /* An unrelated loader must not block runtime rollback. */
+    if (source != ctx)
+        return WILL_OK;
     unsigned idle = IDLE;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;

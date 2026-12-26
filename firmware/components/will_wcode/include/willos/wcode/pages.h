@@ -19,6 +19,10 @@ typedef struct {
     const will_code_entry_t *entries;
     unsigned count, functions;
 } will_code_manifest_t;
+will_status_t will_wcode_manifest_validate(const will_code_manifest_t *);
+/* Hash the image's wire bytes followed by zeroes through the end of the page. */
+bool will_wcode_page_matches_digest(const will_code_page_t *, const void *,
+                                    size_t);
 typedef struct {
     void *ctx;
     bool (*read)(void *, unsigned, void *, size_t);

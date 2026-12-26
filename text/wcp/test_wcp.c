@@ -1994,6 +1994,9 @@ static void test_runtime(void) {
     config.page_size = 4096;
     will_code_page_t page={.unit=unit};
     page.unit.logical_address=WILL_CODE_BASE;
+    static uint8_t padded_page[WILL_CODE_SIZE];
+    memcpy(padded_page, data, sizeof(data));
+    assert(SHA256(padded_page, sizeof(padded_page), page.unit.sha256));
     const will_code_manifest_t pages={.pages=&page,.count=1};
     const will_apply_entry_t method={1,1,apply_increment};
     config.methods=&method;

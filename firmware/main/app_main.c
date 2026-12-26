@@ -96,8 +96,14 @@ static void run_wcp(void) {
                                  &loop, will_app_runtime_tick == will_default_tick
                                       ? will_runtime_deadline_ms(runtime) : 0))
         ;
-    while (will_runtime_close(runtime) == WILL_ERR_BUSY)
-        vTaskDelay(1);
+    will_status_t closed;
+    do {
+        closed = will_runtime_close(runtime);
+        if (closed == WILL_ERR_BUSY)
+            vTaskDelay(1);
+    } while (closed == WILL_ERR_BUSY);
+    if (closed != WILL_OK)
+        ESP_LOGE(TAG, "Cluster shutdown failed (%d)", (int)closed);
 #else
     will_wcp_t *wcp = will_wcp_create(&config);
     if (wcp && will_wcp_start(wcp) == WILL_WCP_OK)
