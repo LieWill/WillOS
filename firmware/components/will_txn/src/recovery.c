@@ -106,7 +106,8 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
     const will_txn_store_ops_t *store = &txn->store;
     will_resource_t entries[WILL_TXN_RESOURCES] = {0};
     uint64_t sequence = 0;
-    bool corrupt_snapshot = false;
+    unsigned bad_slots = 0;
+    bool first_snapshot_header = false;
     uint8_t record[SNAPSHOT_BYTES];
     for (unsigned slot = 0; slot < 2; ++slot) {
         size_t length = sizeof(record);
@@ -117,7 +118,13 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
         if (result != WILL_TXN_STORE_OK)
             return false;
         if (!valid_record(record, length, SNAPSHOT_BYTES)) {
-            corrupt_snapshot = true;
+            bad_slots |= 1u << slot;
+            /* A damaged snapshot cannot supply directory data, but a
+             * recognizable first B header constrains the bootstrap case. */
+            first_snapshot_header |= slot == 1 && length == SNAPSHOT_BYTES &&
+                record[0] == STORE_VERSION &&
+                !memcmp(record + 1, layout, WILL_MEMBER_LAYOUT_BYTES) &&
+                will_wcp_read_le(record + STORE_SEQUENCE, 8) == SNAPSHOT_PERIOD;
             continue;
         }
         uint64_t saved = will_wcp_read_le(record + STORE_SEQUENCE, 8);
@@ -132,7 +139,7 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
         }
     }
     if (!sequence) {
-        if (corrupt_snapshot)
+        if (bad_slots && (bad_slots != (1u << 1) || !first_snapshot_header))
             return false;
         size_t length = sizeof(record);
         will_txn_store_result_t result =
@@ -167,7 +174,12 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
         if (saved > latest)
             latest = saved;
     }
-    if (latest - sequence > WAL_SLOTS)
+    /* The first B snapshot is saved after record 8 and before record 9.
+     * Without A there can be no WAL rotation in a single-snapshot failure.
+     * Require the complete bootstrap history rather than treating the bad
+     * snapshot as absent. The replay below checks every sequence from 1. */
+    if ((bad_slots && !sequence && latest < SNAPSHOT_PERIOD) ||
+        latest - sequence > WAL_SLOTS)
         return false;
     while (sequence < latest) {
         unsigned slot = wal_index(++sequence);

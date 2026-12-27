@@ -41,7 +41,7 @@ static node_t nodes[9];
 static will_wcp_selftest_t board_tests[9];
 static bool board_mode, wide, mixed;
 static unsigned max_fragments, max_bytes, rpc_frames, busy_reports;
-static uint8_t master, isolated;
+static uint8_t master, isolated, block_view_to;
 static cluster_test_t cluster_tests[9];
 static packet_t packets[256], saved;
 static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
@@ -149,7 +149,8 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
                (h.flags & 3) == WILL_WCP_P0);
         ++ready_reports;
     }
-    if (isolated == h.src || isolated == h.dst)
+    if (isolated == h.src || isolated == h.dst ||
+        (h.type == WILL_WCP_VIEW && h.dst == block_view_to))
         return WILL_WCP_OK;
     if (board_mode)
         will_wcp_link_stats(node->wcp, 1, 0, 0);
@@ -336,7 +337,9 @@ static void test_codec(void) {
            data[11] == 0x90);
     will_wcp_header_t decoded;
     assert(will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    assert(data[2] == 4);
+    assert(data[2] == 5);
+    data[2] = 4;
+    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 3;
     assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 2;
@@ -2103,17 +2106,24 @@ void test_pma_transport(void);
 #include "txn_cases.inc"
 #include "wdsm_cases.inc"
 #include "profile_cases.inc"
+void test_radio_drain(void);
 int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(argv[1], "first_alloc"))
         test_pma_transport();
+    else if (!strcmp(argv[1], "radio_drain"))
+        test_radio_drain();
     else if (!strcmp(argv[1], "profile"))
         test_profile();
     else if (!strcmp(argv[1], "wdsm_parallel"))
         test_wdsm_parallel();
     else if (!strcmp(argv[1], "quorum"))
         test_quorum();
+    else if (!strcmp(argv[1], "quorum_view_confirmation"))
+        test_quorum_view_confirmation();
+    else if (!strcmp(argv[1], "quorum_majority_four"))
+        test_quorum_majority_four();
     else if (!strcmp(argv[1], "term"))
         test_term();
     else if (!strcmp(argv[1], "view_diff"))
@@ -2124,6 +2134,8 @@ int main(int argc, char **argv) {
         test_txn_store();
     else if (!strcmp(argv[1], "txn_store_fault"))
         test_txn_store_fault();
+    else if (!strcmp(argv[1], "txn_store_bootstrap"))
+        test_txn_store_bootstrap();
     else if (!strncmp(argv[1], "v2_", 3))
         test_v2(argv[1]);
     else if (!strcmp(argv[1], "wide_contention"))

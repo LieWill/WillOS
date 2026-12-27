@@ -77,3 +77,45 @@ static void test_view_diff(void) {
     will_txn_sync_stats(leader, &reboot);
     assert(reboot.full > reconnect.full);
 }
+
+static void test_quorum_view_confirmation(void) {
+    size = 3;
+    master = 1;
+    block_view_to = 3;
+    for (uint8_t id = 1; id <= size; ++id) {
+        address_node(id, 1);
+        assert(will_txn_set_policy(nodes[id].txn, WILL_MEMBER_QUORUM));
+    }
+    advance(1000);
+    will_wcp_node_status_t node;
+    assert(will_wcp_node_status(nodes[2].wcp, 3, &node));
+    assert(node.online && node.epoch == 1);
+    assert(will_txn_view(nodes[2].txn)->epoch[3] == 1);
+    assert(will_txn_participants(nodes[2].txn) == 3);
+    assert(!will_txn_ready(nodes[3].txn));
+    block_view_to = 0;
+    advance(1200);
+    assert(will_txn_participants(nodes[1].txn) == 7);
+    assert(will_txn_participants(nodes[2].txn) == 7);
+    assert(will_txn_participants(nodes[3].txn) == 7);
+}
+
+static void test_quorum_majority_four(void) {
+    size = 4;
+    master = 1;
+    block_view_to = 4;
+    for (uint8_t id = 1; id <= size; ++id) {
+        address_node(id, 1);
+        assert(will_txn_set_policy(nodes[id].txn, WILL_MEMBER_QUORUM));
+    }
+    advance(1100);
+    for (uint8_t id = 1; id < 4; ++id)
+        assert(will_txn_participants(nodes[id].txn) == 7);
+    assert(!will_txn_ready(nodes[4].txn));
+    assert(will_txn_begin(nodes[1].txn, 3, 2, 0, 250) == WILL_WCP_OK);
+    advance(300);
+    assert(will_txn_state(nodes[1].txn) == WILL_TXN_COMMITTED);
+    block_view_to = 0;
+    advance(1200);
+    check_cluster(2, 1);
+}

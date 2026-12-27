@@ -36,11 +36,13 @@ static int eligible(will_wcp_t *w, tx_t *tx) {
     return -1;
 }
 
-bool net_send_data(will_wcp_t *w) {
+static net_send_step_t send_application(will_wcp_t *w) {
     static const uint8_t weights[] = {0, 1, 0, 2, 0, 1, 0};
     bool open = slot_open(w);
     for (unsigned count = 0; count < sizeof(weights); ++count) {
-        unsigned lane = weights[w->turn++ % sizeof(weights)];
+        unsigned turn = w->turn;
+        unsigned lane = weights[turn];
+        w->turn = (turn + 1) % sizeof(weights);
         if (!w->stats.queue_depth[lane])
             continue;
         tx_t *best = NULL;
@@ -84,7 +86,7 @@ bool net_send_data(will_wcp_t *w) {
             (w->adaptive && tx->attempts[fragment] && w->now - tx->first_sent >= 1500) ||
             (!tx->sequence && w->peers[tx->dst].sequence[lane] == UINT32_MAX)) {
             net_finish(w, tx, WILL_WCP_TIMEOUT);
-            return true;
+            return NET_SEND_PROGRESS;
         }
         peer_t *p = &w->peers[tx->dst];
         /* A newer sequence only supersedes a partial assembly in its own
@@ -94,7 +96,10 @@ bool net_send_data(will_wcp_t *w) {
             net_control(w, tx->dst, WILL_WCP_CANCEL, p->status.epoch,
                         p->cancelled_sequence, &p->cancelled_lane, 1)) {
             p->cancelled_sequence = 0;
-            return net_send_control(w);
+            net_send_step_t step = net_send_control(w);
+            if (step == NET_SEND_BUSY)
+                w->turn = turn;
+            return step;
         }
         size_t offset = (size_t)fragment * tx->stride,
                length = tx->length - offset;
@@ -113,8 +118,12 @@ bool net_send_data(will_wcp_t *w) {
         };
         will_wcp_status_t status =
             net_emit(w, p, &h, length ? tx->data + offset : NULL);
-        if (status == WILL_WCP_BUSY)
-            return false;
+        if (status == WILL_WCP_BUSY) {
+            /* Preserve the weighted turn across completions. Otherwise a
+             * different lane can refill ESP-NOW before the PHY can switch. */
+            w->turn = turn;
+            return NET_SEND_BUSY;
+        }
         tx->busy_until = 0;
         if (!tx->sequence) {
             tx->sequence = ++p->sequence[lane];
@@ -139,9 +148,9 @@ bool net_send_data(will_wcp_t *w) {
         tx->sent |= bit(fragment);
         if (!tx->reliable)
             net_finish(w, tx, status);
-        return true;
+        return NET_SEND_PROGRESS;
     }
-    return false;
+    return NET_SEND_NONE;
 }
 
 void will_wcp_flush(will_wcp_t *w) {
@@ -152,13 +161,18 @@ void will_wcp_flush(will_wcp_t *w) {
     for (unsigned i = 0; i < 8; ++i) {
         if (transport->can_send && !transport->can_send(transport->ctx))
             break;
-        if (w->control_burst >= 4 && net_send_data(w))
-            w->control_burst = 0;
-        else if (net_send_control(w))
-            ++w->control_burst;
-        else if (net_send_data(w))
-            w->control_burst = 0;
-        else
+        bool application_first = w->control_burst >= 4;
+        net_send_step_t step = application_first ? send_application(w)
+                                                 : net_send_control(w);
+        if (step == NET_SEND_NONE) {
+            application_first = !application_first;
+            step = application_first ? send_application(w) : net_send_control(w);
+        }
+        if (step != NET_SEND_PROGRESS)
             break;
+        if (application_first)
+            w->control_burst = 0;
+        else if (w->control_burst < 4)
+            ++w->control_burst;
     }
 }

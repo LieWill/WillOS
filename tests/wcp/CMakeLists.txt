@@ -12,7 +12,7 @@ foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rp
     list(APPEND core_sources ${sources})
 endforeach()
 list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
-add_executable(test_wcp test_wcp.c ../../text/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
+add_executable(test_wcp test_wcp.c radio_cases.c ../../text/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
@@ -32,9 +32,9 @@ if(WCP_SANITIZE)
 endif()
 enable_testing()
 foreach(scenario
-        profile
+        profile radio_drain
         wdsm_parallel
-        quorum term view_diff runtime_replay_ready txn_store txn_store_fault
+        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready txn_store txn_store_fault txn_store_bootstrap
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full

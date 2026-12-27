@@ -378,8 +378,12 @@ void will_wcp_espnow_wake(void) {
 
 bool will_wcp_espnow_step(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
                           void *ctx) {
-    /* Legacy periodic application hooks have no deadline contract. */
-    return will_wcp_espnow_until(wcp,tick,ctx,tick ? 0 : UINT64_MAX);
+    /* Legacy hooks need an idle tick, not an always-ready busy loop.
+     * A network deadline or received frame can still wake the owner sooner. */
+    uint64_t deadline = tick ? (uint64_t)esp_timer_get_time() / 1000 +
+                                 will_kernel_tick_period_ms(configTICK_RATE_HZ)
+                             : UINT64_MAX;
+    return will_wcp_espnow_until(wcp, tick, ctx, deadline);
 }
 bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
                            void *ctx, uint64_t service_deadline) {

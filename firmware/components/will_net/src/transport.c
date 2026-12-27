@@ -83,7 +83,7 @@ void will_wcp_stop(will_wcp_t *w) {
         if (p->status.online)
             net_control(w, id, WILL_WCP_LEAVE, p->status.epoch, 0, NULL, 0);
     }
-    while (net_send_control(w))
+    while (net_send_control(w) == NET_SEND_PROGRESS)
         ;
     w->running = false;
     w->config.transport.close(w->config.transport.ctx);

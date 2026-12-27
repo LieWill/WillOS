@@ -26,12 +26,16 @@ void will_default_tick(will_runtime_t *runtime) {
 bool will_wcp_load_profile(will_wcp_config_t *, will_wcp_espnow_config_t *);
 
 #if CONFIG_WILL_CLUSTER_ENABLE
+#include "cluster_deadlines.h"
+#include "esp_timer.h"
+#include "willos/kernel/deadline.h"
 #include "willos/txn/nvs.h"
 #include "willos/telemetry/snapshot.h"
 
 typedef struct {
     will_runtime_t *runtime;
     will_runtime_state_t previous;
+    will_cluster_deadlines_t periodic;
 } cluster_loop_t;
 
 static void cluster_tick(will_wcp_t *net, uint64_t now, void *ctx) {
@@ -45,8 +49,7 @@ static void cluster_tick(will_wcp_t *net, uint64_t now, void *ctx) {
         loop->previous = state;
     }
 #if CONFIG_WILL_TELEMETRY_PERIOD_MS > 0
-    static uint64_t next_sample;
-    if (now >= next_sample) {
+    if (will_cluster_due(loop->periodic.telemetry, now)) {
         char csv[384];
         will_telemetry_snapshot_t sample;
         if (will_telemetry_sample(loop->runtime, &sample)) {
@@ -54,10 +57,17 @@ static void cluster_tick(will_wcp_t *net, uint64_t now, void *ctx) {
             if (n > 0 && (size_t)n < sizeof(csv))
                 ESP_LOGI(TAG, "%s", csv);
         }
-        next_sample = now + CONFIG_WILL_TELEMETRY_PERIOD_MS;
+        loop->periodic.telemetry = will_cluster_after(
+            esp_timer_get_time() / 1000, CONFIG_WILL_TELEMETRY_PERIOD_MS);
     }
 #endif
-    will_app_runtime_tick(loop->runtime);
+    if (will_cluster_due(loop->periodic.app, now)) {
+        will_app_runtime_tick(loop->runtime);
+        /* Leave time for lower-priority tasks even after a slow app hook. */
+        uint64_t end = esp_timer_get_time() / 1000;
+        loop->periodic.app = will_cluster_after(
+            end, will_kernel_tick_period_ms(configTICK_RATE_HZ));
+    }
 }
 #endif
 
@@ -106,12 +116,16 @@ static void run_wcp(void) {
         ESP_LOGE(TAG, "Cluster service initialization failed");
         return;
     }
-    cluster_loop_t loop = {runtime, WILL_RUNTIME_SYNCHRONIZING};
+    cluster_loop_t loop = {
+        .runtime = runtime,
+        .previous = WILL_RUNTIME_SYNCHRONIZING,
+        .periodic = will_cluster_deadlines_init(will_app_runtime_tick != will_default_tick,
+                                               CONFIG_WILL_TELEMETRY_PERIOD_MS > 0),
+    };
     ESP_LOGI(TAG, "SYNCHRONIZING");
-    /* Preserve the cadence of applications with an existing periodic hook. */
     while (will_wcp_espnow_until(will_runtime_transport(runtime), cluster_tick,
-                                 &loop, will_app_runtime_tick == will_default_tick
-                                      ? will_runtime_deadline_ms(runtime) : 0))
+                                 &loop, will_cluster_deadline(
+                                     loop.periodic, will_runtime_deadline_ms(runtime))))
         ;
     will_status_t closed;
     do {

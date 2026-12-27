@@ -72,9 +72,9 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
     return true;
 }
 
-bool net_send_control(will_wcp_t *w) {
+net_send_step_t net_send_control(will_wcp_t *w) {
     if (!w->control_count)
-        return false;
+        return NET_SEND_NONE;
     control_t *c = &w->control[w->control_cursor];
     peer_t *peer = &w->peers[c->dst];
     will_wcp_header_t h = {.target_epoch = c->target,
@@ -87,12 +87,12 @@ bool net_send_control(will_wcp_t *w) {
         will_wcp_write_le(c->data + (c->data[0] ? 17 : 1), w->now, 8);
     will_wcp_status_t status = net_emit(w, peer, &h, c->data);
     if (status == WILL_WCP_BUSY)
-        return false;
+        return NET_SEND_BUSY;
     if (status == WILL_WCP_OK && c->type == WILL_WCP_TIME && !c->data[0])
         peer->time_sent = w->now;
     w->control_cursor = (w->control_cursor + 1) % CONTROL_SLOTS;
     --w->control_count;
-    return true;
+    return NET_SEND_PROGRESS;
 }
 
 void will_wcp_receive(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,

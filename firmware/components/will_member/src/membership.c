@@ -37,8 +37,10 @@ void will_member_destroy(will_member_t *members) {
     if (!members)
         return;
     will_wcp_register(members->net, WILL_WCP_VIEW, NULL, NULL);
-    for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
+    for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         will_wcp_cancel(members->net, members->links[id].ticket);
+        will_wcp_cancel(members->net, members->links[id].admission_ticket);
+    }
     free(members);
 }
 void will_member_poll(will_member_t *members, uint64_t now) {

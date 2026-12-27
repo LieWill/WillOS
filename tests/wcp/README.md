@@ -14,7 +14,7 @@ ctest --test-dir /tmp/willos-wcp-host --output-on-failure
 
 默认开启 ASan 和 UBSan。用 `ctest --test-dir /tmp/willos-wcp-host -R wcp_pair -V` 单独运行双节点用例。模拟总线按虚拟时钟推进，所有丢包、重复和延迟都由测试指定。
 
-在 PATH 中提供 riscv32-esp-elf-gcc 可启用 wcode_elf。新增用例覆盖 quorum、term、view_diff、wdsm_parallel、runtime_replay_ready、txn_store、txn_store_fault 和 profile。runtime 与 wide_runtime 同时校验[遥测快照与串口格式](../../firmware/components/will_telemetry/README.md)。
+在 PATH 中提供 riscv32-esp-elf-gcc 可启用 wcode_elf。回归用例覆盖 quorum、term、view_diff、wdsm_parallel、runtime_replay_ready、txn_store、txn_store_fault 和 profile。新增的 `wcp_radio_drain` 模拟共享 MAC 信用与异速切换，验证控制面与持续数据面的进度；`wcp_quorum_view_confirmation` 保留心跳但阻断 VIEW，`wcp_quorum_majority_four` 验证四节点多数派提交；`wcp_txn_store_bootstrap` 验证首份快照损坏及连续 WAL 边界。profile 同时检验旧周期钩子的调度截止时间。runtime 与 wide_runtime 同时校验[遥测快照与串口格式](../../firmware/components/will_telemetry/README.md)。
 
 | 例程 | 预期行为 |
 | --- | --- |

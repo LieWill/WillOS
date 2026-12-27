@@ -89,7 +89,11 @@ will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
                            const uint8_t *data);
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                  uint32_t transaction, const uint8_t *data, uint8_t length);
-bool net_send_control(will_wcp_t *w);
+/* BUSY means a selected frame cannot yet use the transport. Keep its
+ * scheduling choice until capacity is available; do not refill the radio
+ * through a fallback lane. */
+typedef enum { NET_SEND_NONE, NET_SEND_PROGRESS, NET_SEND_BUSY } net_send_step_t;
+net_send_step_t net_send_control(will_wcp_t *w);
 void net_finish(will_wcp_t *w, tx_t *tx, will_wcp_status_t result);
 void net_release(will_wcp_t *w, assembly_t *a);
 void net_lose_peer(will_wcp_t *w, peer_t *p);
@@ -103,5 +107,4 @@ void net_handle_reply(will_wcp_t *w, const will_wcp_header_t *h,
                       const uint8_t *data);
 void net_sync_clock(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
                     const uint8_t *data);
-bool net_send_data(will_wcp_t *w);
 void net_probe(will_wcp_t *, uint64_t now, uint64_t interval);

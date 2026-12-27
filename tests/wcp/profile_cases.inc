@@ -1,7 +1,42 @@
 #include "willos/kernel/deadline.h"
 #include "willos/net/profile.h"
+#include "../../firmware/main/cluster_deadlines.h"
+
+static void test_legacy_cluster_ticks(void) {
+    const uint32_t hz = 100;
+    const uint32_t period = will_kernel_tick_period_ms(hz);
+    will_cluster_deadlines_t periodic = will_cluster_deadlines_init(true, false);
+    uint64_t now = 100;
+    unsigned app_calls = 0, worker_ticks = 0;
+    /* Idle, single-core model: the low-priority worker can run only while
+     * the high-priority owner blocks on an empty receive queue. */
+    for (unsigned i = 0; i < 10; ++i) {
+        uint64_t deadline = will_cluster_deadline(periodic, UINT64_MAX);
+        uint32_t wait = will_kernel_wait_ticks(now, deadline, hz);
+        worker_ticks += wait;
+        now += ((uint64_t)wait * 1000) / hz;
+        if (will_cluster_due(periodic.app, now)) {
+            ++app_calls;
+            periodic.app = will_cluster_after(now, period);
+        }
+    }
+    assert(app_calls == 10 && worker_ticks == 9);
+    assert(will_kernel_wait_ticks(now, 0, hz) == 0); /* prior legacy path */
+
+    /* Genuine runtime readiness still wins without running the early hook. */
+    ++now;
+    assert(!will_cluster_due(periodic.app, now));
+    assert(will_kernel_wait_ticks(now, will_cluster_deadline(periodic, 0), hz) == 0);
+    periodic = will_cluster_deadlines_init(false, true);
+    assert(!will_cluster_due(periodic.app, now));
+    assert(will_cluster_due(periodic.telemetry, now));
+    periodic.telemetry = will_cluster_after(now, 1000);
+    assert(will_cluster_deadline(periodic, UINT64_MAX) == now + 1000);
+    assert(will_cluster_after(UINT64_MAX - 1, 2) == UINT64_MAX);
+}
 
 static void test_profile(void) {
+    test_legacy_cluster_ticks();
     will_net_profile_t requested = {0}, resolved;
     assert(will_net_profile_resolve(&requested, &resolved));
     assert(resolved.control.phy == WILL_NET_11G_6M && resolved.control.window == 2);

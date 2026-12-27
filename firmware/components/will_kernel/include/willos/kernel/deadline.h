@@ -3,6 +3,13 @@
 
 #include <stdint.h>
 
+/* One scheduler tick expressed on an integer-millisecond clock. */
+static inline uint32_t will_kernel_tick_period_ms(uint32_t ticks_per_second) {
+    return ticks_per_second && ticks_per_second <= 1000
+               ? 1000 / ticks_per_second
+               : 1;
+}
+
 /* Convert an absolute monotonic deadline to ceiling-rounded scheduler ticks.
  * UINT64_MAX denotes no deadline. Finite results saturate at UINT32_MAX. */
 static inline uint32_t will_kernel_wait_ticks(uint64_t now_ms,

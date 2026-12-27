@@ -137,6 +137,58 @@ static void test_txn_store(void) {
     assert(will_txn_storage_failed(leader) && !will_txn_ready(leader));
 }
 
+static void test_txn_store_bootstrap(void) {
+    static txn_test_store_t store, damaged;
+    size = master = 2;
+    assert(txn_test_bind(txn_test_create(1, 1, NULL), 1));
+    will_txn_t *leader = txn_test_create(master, 1, &store);
+    assert(txn_test_bind(leader, master));
+    advance(750);
+    for (uint32_t generation = 0; generation < 9; ++generation) {
+        txn_test_change(leader, generation);
+        assert(will_txn_state(leader) == WILL_TXN_COMMITTED);
+    }
+    txn_test_record_t *first = txn_test_record(&store, "snap_b", false);
+    assert(first && !txn_test_record(&store, "snap_a", false));
+    first->data[first->size - 1] ^= 1;
+    leader = txn_test_create(master, 2, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    check_cluster(1, 9);
+
+    /* A hole must fail even when later WAL entries survive. */
+    damaged = store;
+    txn_test_record_t *wal = txn_test_record(&damaged, "wal_03", false);
+    assert(wal);
+    memset(wal, 0, sizeof(*wal));
+    leader = txn_test_create(master, 3, &damaged);
+    assert(!txn_test_bind(leader, master) && will_txn_storage_failed(leader));
+
+    /* A contiguous but too-short prefix cannot explain snapshot B. */
+    damaged = store;
+    wal = txn_test_record(&damaged, "wal_07", false);
+    assert(wal);
+    memset(wal, 0, sizeof(*wal));
+    wal = txn_test_record(&damaged, "wal_08", false);
+    assert(wal);
+    memset(wal, 0, sizeof(*wal));
+    leader = txn_test_create(master, 4, &damaged);
+    assert(!txn_test_bind(leader, master) && will_txn_storage_failed(leader));
+
+    leader = txn_test_create(master, 5, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    for (uint32_t generation = 9; generation < 17; ++generation) {
+        txn_test_change(leader, generation);
+        assert(will_txn_state(leader) == WILL_TXN_COMMITTED);
+    }
+    txn_test_record_t *second = txn_test_record(&store, "snap_a", false);
+    assert(second);
+    memset(second, 0, sizeof(*second));
+    leader = txn_test_create(master, 6, &store);
+    assert(!txn_test_bind(leader, master) && will_txn_storage_failed(leader));
+}
+
 static void test_txn_store_fault(void) {
     static txn_test_store_t store;
     size = master = 2;
