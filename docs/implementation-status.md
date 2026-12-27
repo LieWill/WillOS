@@ -70,10 +70,33 @@ GCC 14.2 主机 ASan/UBSan 全量 101/101（含 ELF），重点七场景各重�
 
 独立检查确认 203 个源码、构建、测试、配置及工具文件无一缺失，201 个字节相同，另外两个只变更引用路径。主机 GCC 14.2 ASan/UBSan 全量 110/110（含官方 RV32 ELF，容器不支持 LSan），单信道模拟 96 KiB 混合负载仍为 369 ms 完成、371 ms 排空、246 帧。实际分页打包脚本执行成功，仓内 Markdown 相对链接及锚点检查无断链。官方原版 ESP-IDF v5.5.4（固定子模块）ESP32-C61 两套全新交叉构建均通过：默认本地 BIN 232784 B，启用 WCP、集群、Quorum、100 ms 遥测 BIN 816336 B，均与整理前大小一致。未烧录，不将构建或模拟当作实际无线、掉电恢复或实验硬件验证。
 
+## 2026-12-27 ESP-IDF v6.1.1 迁移
+
+普通固件从 v5.5.4 更新到 [官方正式 v6.1.1](https://github.com/espressif/esp-idf/releases/tag/v6.1.1)（HEAD `051e4c4eb20346e043cdd47bc388fde75ff8af63`，28 个递归子模块与发布版本一致；未使用预发行）。工具链为官方 Espressif GCC 15.2.0 `esp-15.2.0_20251204`，安装包 SHA-256 按 SDK tools.json 核验。CMake 最低 3.22.1。依据官方 SDK 随附 5.x 至 6.x 迁移文档，检查 ESP-NOW 新回调与速率接口、PSA Crypto、FreeRTOS、NVS、MMU/PSRAM 和构建依赖。
+
+- 已存在的 ESP-NOW 新接口及 IDF 6.x PSA 封装继续使用；明确 HMAC 临时 key 为 volatile，避免持久化对端密钥。板级例程新增 SHA-256/HMAC 已知答案自检，未实板执行。
+- 调度资源采样使用正式 `CONFIG_FREERTOS_NUMBER_OF_CORES`，替代已弃用的 `portNUM_PROCESSORS`；保留事件调度和事务恢复逻辑。普通 v6 固件无需 SDK 补丁，未降低异常或内存保护，也未全局屏蔽新编译器告警。
+- `firmware/sdkconfig.cluster` 为本次 WCP + 集群 + Quorum + 100 ms 遥测回归的独立配置。两套普通固件实际生成分区表与旧版一致：8 MB Flash，NVS 0x9000/0x6000、factory 0x10000/2 MiB、will_trap 0x2f0000/64 KiB、will_code 0x300000/1 MiB；WCP v6 线格式、目录 WAL 与快照格式未改变。旧 NVS 加密配置见[升级说明](../firmware/components/will_txn/README.md)。
+
+| ESP32-C61 交叉构建 | v5.5.4 参考 BIN | v6.1.1 BIN | 结果 |
+| --- | ---: | ---: | --- |
+| 默认本地固件（原版 SDK） | 232784 B | 225984 B | 通过，2 MiB 分区剩约 89% |
+| WCP 集群 + Quorum + 100 ms 遥测（原版 SDK） | 816336 B | 841216 B | 通过，2 MiB 分区剩约 60% |
+| 独立 WCP 板级例程（原版 SDK） | 974944 B | 999232 B | 通过，1 MiB 分区剩约 5%，后续新增功能需留意容量 |
+| 平台 Port 探针（原版 SDK，显式 main 依赖闭包） | — | 144144 B | 通过 |
+| XIP/WCODE trap 实验（独立补丁版 SDK） | — | 186048 B | 通过 |
+| PMA + WCODE dual 实验（独立补丁版 SDK） | — | 330960 B | 通过 |
+
+现有 `firmware/patches/esp-idf-v6.1.1-c61.patch` 对官方版本 `git apply --check` 和独立副本反向检查均通过。两个实验完整链接均确认 Bootloader 实际编译 `WILL_BOOT_PMA_LAYOUT=1`，64 KiB MMU 页和 MEMPROT/PMP 保留，分区校验通过。dual ELF 的 `_rodata_reserved_end=0x4204d2a4` 小于示例 PSRAM 基址 `0x42080000`，从链接布局看无重叠；实际分配、缓存、权限和指令恢复必须板测。旧版 5.5.4 补丁仍仅供历史实验，不叠加到新版。普通固件原版 SDK 保持干净。SDK 自身有 Wi-Fi 私有头路径、可选 ROM 调试文件、Kconfig 旧语法和板级固件容量警告，不是应用编译失败。
+
+独立主机 GCC 14.2 ASan/UBSan 回归 **110/110**（真实 RV32 ELF 由新版官方 GCC 15.2 生成；容器限制关闭 LSan），24 项重点场景 ×20 轮 **480/480**。四项单信道模型结果保持一致：混合 96 KiB 完成 369 ms、排空 371 ms、246 帧，非无线实测。真实分页脚本重新打包成功，两个样例页地址与 SHA-256 和旧工具链相同，不证明所有旧业务镜像或缓存可直接复用。
+
+本轮未烧录，未复测实际无线、物理掉电、PSRAM 地址、加密自检、PMA 或 XIP 执行。完整正式构建及上述专用实验依赖已验证；S3 代码提供者和其他实验模式没有本轮独立构建或实板结果。
+
 ## 复现
 
 - 主机逻辑和故障注入使用 `cmake -S tests/wcp -B ~/will-host -DCMAKE_BUILD_TYPE=Debug`、`cmake --build ~/will-host -j6` 和 `ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ctest --test-dir ~/will-host --output-on-failure`。
-- ESP-IDF v5.5.4 交叉构建验证使用 `idf.py -C firmware -B ~/will-cluster-build build`、`idf.py -C tests/wcp/esp32c61 -B ~/will-board-build build` 和 `idf.py -C tests/wcp/port -B ~/will-port-sched build`。主固件验证了本地默认配置和启用 WCP 集群的配置。
+- 当前 ESP-IDF v6.1.1 的默认和集群主固件使用 [README 的独立构建目录及集群配置](../README.md#快速开始)；独立 WCP 板级例程使用 `idf.py -C tests/wcp/esp32c61 -B ~/will-board-idf611-build build`，平台探针使用 `idf.py -C tests/wcp/port -B ~/will-port-idf611-build build`。专用 PMA/XIP 实验复现见各自文档，不在普通 SDK 上打补丁。
 - 板级探针说明见 [T01 探针](../tests/wcp/port/README.md)。无线与故障记录见 [板级例程](../tests/wcp/esp32c61/README.md)。实机测试待设备到位。
 
 - 主机在 ESP-IDF 工具链已激活时一并编译 RV32 样本并执行 `wcode_elf`。也可在配置 CMake 时传入 `-DWCODE_RISCV_CC=/path/to/riscv32-esp-elf-gcc`。2026-12-12 复测包含 42 项 CTest，GCC 13 调试构建连续运行三次，Clang 16 优化构建运行一次，均通过 ASan 和 UBSan。新增用例覆盖轮询延迟、过期响应、跨优先级分片、去重窗口和页面重新绑定，见 [WCP 主机测试](../tests/wcp/README.md)。

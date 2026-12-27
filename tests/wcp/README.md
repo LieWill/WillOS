@@ -53,7 +53,7 @@ v6 单信道模型：`ctest --test-dir /tmp/willos-wcp-host -R 'wcp_serial_(sing
 在 WSL 加载 SDK 后执行：
 
 ```bash
-. ~/esp/esp-idf-v5.5.4/export.sh
+. ~/esp/esp-idf-v6.1.1/export.sh
 idf.py -C tests/wcp/esp32c61 build
 idf.py -C tests/wcp/esp32c61 -p /dev/ttyACM0 flash monitor
 ```

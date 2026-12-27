@@ -5,10 +5,37 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "runtime_probe.h"
+#include "willos/idf_crypto.h"
 #include "selftest.h"
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+
+/* Exercise the same ESP-IDF crypto wrapper as the deployed network before
+ * the selftest joins the radio network. A failed provider or algorithm
+ * configuration must not silently degrade authenticated operation. */
+static bool crypto_known_answers(void) {
+    static const uint8_t sha_expected[32] = {
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea,
+        0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c,
+        0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    };
+    /* RFC 4231 HMAC-SHA-256 test case 1. */
+    static const uint8_t hmac_expected[32] = {
+        0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53,
+        0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b, 0xf1, 0x2b,
+        0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7,
+        0x26, 0xe9, 0x37, 0x6c, 0x2e, 0x32, 0xcf, 0xf7,
+    };
+    uint8_t digest[32], key[20];
+    memset(key, 0x0b, sizeof(key));
+    return will_sha256("abc", 3, digest) &&
+           !memcmp(digest, sha_expected, sizeof(digest)) &&
+           will_hmac_sha256(key, sizeof(key), (const uint8_t *)"Hi There", 8,
+                            digest) &&
+           !memcmp(digest, hmac_expected, sizeof(digest));
+}
 
 static const unsigned compute_iterations = 100000;
 static volatile uint32_t compute_result;
@@ -119,7 +146,14 @@ void app_main(void) {
     uint8_t mac[6];
     if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK)
         printf("sta_mac," MACSTR "\n", MAC2STR(mac));
-    if (!bench_profile(&profile)) {
+    bool configured = bench_profile(&profile);
+    if (!configured || profile.mode == BENCH_SELFTEST) {
+        bool crypto_ok = crypto_known_answers();
+        printf("selftest,crypto,%s\n", crypto_ok ? "PASS" : "FAIL");
+        if (!crypto_ok)
+            return;
+    }
+    if (!configured) {
         puts(
             "Copy and edit wcp_local_profile.h.example; no radio was started.");
         return;

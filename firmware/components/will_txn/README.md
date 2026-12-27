@@ -25,3 +25,15 @@ PREPARE_BATCH、VOTE_BATCH、DECISION_BATCH；没有凑批等待，单事务仍�
 独立于事务槽；批次决议的通知义务未结束时不得回收相应槽位。解析拒绝或通知失败
 由原事务的撤销、冻结和 VIEW 恢复机制处理，已持久化决议不得反转。聚合不能取代
 源/目标迁移确认或 WAL 提交。
+
+
+### ESP-IDF 6.1.1 升级注意
+
+NVS 目录命名、WAL、快照格式以及打开/提交/关闭语义保持不变。ESP-IDF 6.0
+在具备 HMAC 外设并开启 Flash 加密的目标上更改了 NVS 加密方案的默认选择；
+当前 ESP32-C61 的 SDK 未声明 HMAC 外设支持，因此该默认变化不适用于 C61。
+若已有部署启用了基于 Flash 加密的 NVS 密钥保护，升级时应明确保持
+`CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC=y`（参见
+[ESP-IDF 6.0 安全迁移说明](https://docs.espressif.com/projects/esp-idf/en/v6.0/esp32c61/migration-guides/release-6.x/6.0/security.html)），
+不要通过清除 NVS 或切换密钥保护方式来处理打开失败。默认未开启 NVS 加密的
+配置无需调整；目录与启动代次均应按原部署方式保留。

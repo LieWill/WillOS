@@ -5,4 +5,4 @@
 - `probe` 把两页 RV32 代码都嵌入 C61。
 - `radio` 仅在 C61 嵌入第一页，S3 提供第二页。两个程序使用相同的持久化分区，先运行 probe 会影响无线冷启动结果。
 - `pair.h` 仅存构建目录，禁止纳入日志或提交。
-- WCODE 和 WDSM 的 PMA 实验配置互斥。禁止在共用 SDK 上直接应用补丁。
+- 旧式 WCODE PMA 模式与 WDSM PMA 互斥；使用共享 trap 页时可运行独立的 [PMA 双异常实验](agent-trap.md)。实验需在官方 ESP-IDF v6.1.1 独立副本应用 `firmware/patches/esp-idf-v6.1.1-c61.patch`，并用 `git apply --reverse --check` 核验；普通固件保持 SDK 原版，不在共用 SDK 上直接应用实验补丁。

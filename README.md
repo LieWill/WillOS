@@ -54,7 +54,8 @@ WillOS/
 │   ├── main/              # app_main、节点部署配置和应用钩子
 │   ├── components/        # 分层 ESP-IDF 组件
 │   ├── patches/           # 独立实验所需 SDK 补丁
-│   └── sdkconfig.defaults # C61 默认配置
+│   ├── sdkconfig.defaults # C61 默认本地配置
+│   └── sdkconfig.cluster  # 集群 + Quorum + 100ms 遥测回归配置
 ├── tests/
 │   ├── wcp/               # 主机 CTest、故障注入、板级例程、基准、ELF 样本
 │   ├── code/              # XIP / WCODE 取指与分页独立实验
@@ -71,19 +72,21 @@ WillOS/
 
 ### 1. 准备环境
 
-建议使用 Linux 或 Windows WSL2（Ubuntu），安装 ESP-IDF **v5.5.4** 及 ESP32-C61 目标工具链。主机测试另外需要 GCC、CMake、Python 3、OpenSSL 开发库和构建工具。Ubuntu 示例：
+建议使用 Linux 或 Windows WSL2（Ubuntu），以官方稳定版 **ESP-IDF v6.1.1**（tag 对应提交 `051e4c4eb20346e043cdd47bc388fde75ff8af63`）及其 ESP32-C61 目标工具链 GCC 15.2.0（Espressif esp-15.2.0_20251204）为当前构建基线。固件工程要求 CMake ≥ 3.22.1；建议 Python 3.12。主机测试另外需要 GCC、OpenSSL 开发库和构建工具。Ubuntu 示例：
 
 ```bash
 sudo apt install git build-essential cmake python3 libssl-dev
 git clone --branch willos-network-update https://github.com/LieWill/WillOS.git
 cd WillOS
 # 按实际 SDK 安装位置修改路径
-. ~/esp/esp-idf-v5.5.4/export.sh
+. ~/esp/esp-idf-v6.1.1/export.sh
+idf.py --version
+riscv32-esp-elf-gcc --version
 ```
 
-SDK 安装参考 [ESP-IDF v5.5.4 官方入门指南](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32c61/get-started/index.html)。
+SDK 安装参考 [v6.1.1 官方发布](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) 和 [ESP32-C61 官方入门指南](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c61/get-started/index.html)。安装完整发布包（含子模块）和匹配工具链；普通固件不需要修改 SDK。
 
-以下命令均在仓库根目录执行。构建目录放在仓库外，避免提交本地配置和固件产物。
+以下命令均在仓库根目录执行。构建目录放在仓库外，避免提交本地配置和固件产物。从 v5.5.4 迁移时使用新的构建目录和 sdkconfig，不要复用旧版 CMakeCache 或生成文件。
 
 ### 2. 运行主机回归
 
@@ -98,19 +101,29 @@ ctest --test-dir /tmp/willos-host --output-on-failure
 ### 3. 构建并运行默认本地固件
 
 ```bash
-idf.py -C firmware -B /tmp/willos-local -D SDKCONFIG=/tmp/willos-local/sdkconfig build
+idf.py -C firmware -B /tmp/willos-local-idf611 -D SDKCONFIG=/tmp/willos-local-idf611/sdkconfig build
 # 下述为实板操作；替换实际串口设备
-idf.py -C firmware -B /tmp/willos-local -D SDKCONFIG=/tmp/willos-local/sdkconfig -p /dev/ttyACM0 flash monitor
+idf.py -C firmware -B /tmp/willos-local-idf611 -D SDKCONFIG=/tmp/willos-local-idf611/sdkconfig -p /dev/ttyACM0 flash monitor
 ```
 
 默认目标为 ESP32-C61、8 MB Flash；WCP 默认关闭。正常启动日志包含平台信息和 `LOCAL`。
+
+若只需复现集群交叉编译（不烧录、不需要实际无线密钥），可使用独立的 [sdkconfig.cluster](firmware/sdkconfig.cluster)：
+
+```bash
+idf.py -C firmware -B /tmp/willos-cluster-check-idf611 \
+    -D SDKCONFIG=/tmp/willos-cluster-check-idf611/sdkconfig \
+    -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.cluster' build
+```
+
+该配置启用 WCP、集群、Quorum 和 100 ms 遥测，不改变普通固件的默认配置。完整官方 SDK 已安装且不使用外部组件时，若组件 Registry 网络检查阻塞，可临时设置 `IDF_COMPONENT_MANAGER=0` 后构建。
 
 ### 4. 配置集群（2–8 节点）
 
 ```bash
 # 保留已有本地配置
 test -f firmware/main/wcp_local_profile.h || cp firmware/main/wcp_local_profile.h.example firmware/main/wcp_local_profile.h
-idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkconfig menuconfig
+idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluster-idf611/sdkconfig menuconfig
 ```
 
 在 **WillOS WCP** 菜单中：
@@ -131,8 +144,8 @@ idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkco
 - 每块板的配置不同，逐板重新构建、烧录，保留 NVS。私有配置头由 Git 忽略，不提交密钥。
 
 ```bash
-idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkconfig build
-idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkconfig -p /dev/ttyACM0 flash monitor
+idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluster-idf611/sdkconfig build
+idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluster-idf611/sdkconfig -p /dev/ttyACM0 flash monitor
 ```
 
 对应日志从 `SYNCHRONIZING` 进入 `ACTIVE`；成员状态失效会重新同步。启用遥测后出现 `will_v1,...` CSV 行（迁移、存储提交、清零、重传、RPC 等）。详见 [遥测字段](firmware/components/will_telemetry/README.md)。先用 [硬件功能自测](tests/wcp/esp32c61/README.md) 获取每板 STA MAC、核对安全配置、PASS/FAIL 及 `BENCH_CLUSTER` / `BENCH_RUNTIME` 流程，再部署应用。
@@ -169,6 +182,8 @@ ctest --test-dir /tmp/willos-host -R 'wcp_serial_(single_fetch|single_move|press
 协议批处理保留必要的冻结、投票、授权、READY、WAL 提交及最终决议。更多数据和假设见 [实施状态](docs/implementation-status.md) 与 [主机测试说明](tests/wcp/README.md)。
 
 ## 升级和文档
+
+普通固件工具链已由 ESP-IDF v5.5.4 迁至 v6.1.1。此次 SDK 迁移保留 WillOS WCP v6 线格式和目录 WAL 格式；带有旧 NVS 加密部署的设备应核对并保留原密钥保护方案（IDF v6 对部分支持 HMAC 的 SoC 修改了默认 NVS 加密方案）。大版本升级时应重新构建完整的引导程序、分区表和应用，实际升级前备份应用数据和配置，不跨版本直接复用旧构建产物。
 
 WCP v6 与 v5 线格式不兼容，**全集群须协调升级**。本版不改变上一版 WAL 持久化格式；历史目录升级及恢复限制见 [事务存储说明](firmware/components/will_txn/README.md)。升级前备份应用数据，保留配置与 NVS 启动代次，不直接清空 NVS 或单独混用旧固件。
 

@@ -50,31 +50,33 @@ will_status_t request_add(will_wdsm_memory_t *memory, will_mem_ref_t ref) {
 
 ## ESP32-C61 实验配置
 
-使用 ESP-IDF 5.5.4，从仓库根目录使用独立构建目录。先配置与原集群相同的 Peer、密钥和成员名册。
+使用当前普通固件基线 ESP-IDF v6.1.1（不应用实验补丁），从仓库根目录使用独立构建目录。先配置与原集群相同的 Peer、密钥和成员名册。
 
 ```sh
-idf.py -C firmware -B /tmp/will-psram -D IDF_TARGET=esp32c61 \
-    -D SDKCONFIG=/tmp/will-psram/sdkconfig \
+idf.py -C firmware -B /tmp/will-psram-idf611 -D IDF_TARGET=esp32c61 \
+    -D SDKCONFIG=/tmp/will-psram-idf611/sdkconfig \
     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.psram' build
 ```
 
 [实验配置](../firmware/sdkconfig.psram) 启用 SPIRAM_USE_CAPS_ALLOC 和 WILL_PSRAM_WINDOW。初始 WILL_PSRAM_BASE 仅用于探测。首次启动查找 will_mmu 的 PSRAM window 日志。只有各板均得到相同且对齐的地址，才将其设为全组 WILL_PSRAM_BASE 并重新构建。检查所有板的页大小、基址和固件一致，当前协议不会自动协商这些参数。地址不同、内存不足或物理页校验失败时停止集群初始化。不能将不同布局的旧目录直接带入实验组。
 
-[IDF MMU API](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32c61/api-reference/system/mm.html) 由驱动选择映射地址。WillOS 检查已有 PSRAM 映射，每页通过 esp_mmu_vaddr_to_paddr 验证目标和对齐。源投票前与目标报告就绪前执行缓存同步。SDK 的 soc/esp32c61/include/soc/ext_mem_defs.h 定义 512 个共享表项，包含 Flash 等已有占用。当前构建页长为 64 KiB。
+[IDF MMU API](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c61/api-reference/system/mm.html) 由驱动选择映射地址。WillOS 检查已有 PSRAM 映射，每页通过 esp_mmu_vaddr_to_paddr 验证目标和对齐。源投票前与目标报告就绪前执行缓存同步。SDK 的 soc/esp32c61/include/soc/ext_mem_defs.h 定义 512 个共享表项，包含 Flash 等已有占用。当前构建页长为 64 KiB。
 
 普通 sdkconfig.psram 保留 IDF 映射，will_mem_faultable 返回 false。普通模式只允许服务回调内使用指针。单独撤销 MMU 映射不能可靠拿到精确、可重试的读写异常。
 
 ## C61 PMA 实验模式
 
-[配置](../firmware/sdkconfig.pma) 使用四个独立的目录项，每个对象独占一个自然对齐的 256 KiB 区域，覆盖 4 个 64 KiB MMU 页。完整固件的预期窗口为 [0x420C0000, 0x421C0000)。本次构建的 Flash 只读段结束于 0x420A9524。固件大小和分配顺序会改变实际基址，集群部署前需核对各板日志。每块板都预留 1 MiB PSRAM，传输长度仅为对象声明长度。也可统一选用 64 或 128 KiB 区域，重新核对基址。PMA 按 CPU 可见地址匹配，底层 MMU 页无需物理相邻。栈、私有堆和内核元数据留在本机。小对象也独占区域，若聚合多个字段，必须接受一同迁移。
+[配置](../firmware/sdkconfig.pma) 使用四个独立的目录项，每个对象独占一个自然对齐的 256 KiB 区域，覆盖 4 个 64 KiB MMU 页。旧 v5.5.4 实验的完整固件预期窗口为 [0x420C0000, 0x421C0000)，当时 Flash 只读段结束于 0x420A9524；这是历史构建值，并非 v6.1.1 固定布局保证。固件大小、SDK 与分配顺序都会改变实际基址，必须使用本次 ELF/map 及各板启动日志重新核对。每块板都预留 1 MiB PSRAM，传输长度仅为对象声明长度。也可统一选用 64 或 128 KiB 区域，重新核对基址。PMA 按 CPU 可见地址匹配，底层 MMU 页无需物理相邻。栈、私有堆和内核元数据留在本机。小对象也独占区域，若聚合多个字段，必须接受一同迁移。
 
-普通配置有 16 项，PMA 配置有 4 项，快照和 NVS 目录长度不同。部署在独立测试集群，所有成员使用同一配置和新目录。禁止混用，切换模式前先备份已有数据。默认 SDK 将 MSPI 锁在 PMA7，低优先级规则无法覆盖。使用独立的 ESP-IDF 5.5.4 副本，在仓库根目录执行以下命令，应用补丁后同时重建和部署引导程序与应用。
+普通配置有 16 项，PMA 配置有 4 项，快照和 NVS 目录长度不同。部署在独立测试集群，所有成员使用同一配置和新目录。禁止混用，切换模式前先备份已有数据。原版 SDK 将 MSPI 锁在 PMA7，低优先级规则无法覆盖。当前实验使用官方 ESP-IDF v6.1.1 的**独立副本**和已有专用补丁（[分页实验](code-paging.md) 共用该补丁）。不要对普通固件 SDK 应用补丁，不要叠加旧 v5.5.4 实验补丁。应用前检查版本和补丁，随后在同一 SDK 下全新构建引导程序和应用。
 
 ```sh
-sdk="$HOME/esp/esp-idf-v5.5.4-pma-lab"
-git -C "$sdk" apply "$PWD/firmware/patches/esp-idf-v5.5.4-c61-pma.patch"
+sdk="$HOME/esp/esp-idf-v6.1.1-pma-lab"
+# 确认独立副本 HEAD 为官方 v6.1.1，且尚未应用补丁
+git -C "$sdk" apply --check "$PWD/firmware/patches/esp-idf-v6.1.1-c61.patch"
+git -C "$sdk" apply "$PWD/firmware/patches/esp-idf-v6.1.1-c61.patch"
 . "$sdk/export.sh"
-b="$HOME/wp-firmware-build"
+b="$HOME/wp-firmware-idf611-build"
 idf.py -C firmware -B "$b" -D IDF_TARGET=esp32c61 -D SDKCONFIG="$b/sdkconfig" \
     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.pma' build
 ```
@@ -112,12 +114,22 @@ will_status_t update(will_wdsm_memory_t *memory, will_mem_ref_t ref) {
 使用已打补丁的 SDK，在仓库根目录构建[单板测试](../tests/pma/main/main.c)。
 
 ```sh
-b="$HOME/wp-board-build"
+b="$HOME/wp-board-idf611-build"
 idf.py -C tests/pma -B "$b" -D IDF_TARGET=esp32c61 -D SDKCONFIG="$b/sdkconfig" \
     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults' build
 ```
 
-较小的测试固件独立使用基址 0x42040000。ESP32-C61 v1.0 实测四个区域共 16 页。每页首尾字分别触发读、写，64 次精确地址检查和原指令重试通过。另有 4 次超时和 4 次过期引用拒绝，串口结束标记为 `WillOS PMA PASS hits=68`。目录和远端响应由测试替身提供，真实运行异常向量、跨任务阻塞唤醒、PMA、缓存同步及数据读回。无线多板迁移仍需联调。主机 wcp_vmem_group 使用三节点模拟网络，检查完整 256 KiB 对象往返、相邻区域、重新分配清零和代次检查。
+独立单板配置的原示例基址为 0x42040000；切换 SDK 或固件时须重新核对。历史 ESP32-C61 v1.0 实测四个区域共 16 页。每页首尾字分别触发读、写，64 次精确地址检查和原指令重试通过。另有 4 次超时和 4 次过期引用拒绝，串口结束标记为 `WillOS PMA PASS hits=68`。目录和远端响应由测试替身提供，真实运行异常向量、跨任务阻塞唤醒、PMA、缓存同步及数据读回。无线多板迁移仍需联调。主机 wcp_vmem_group 使用三节点模拟网络，检查完整 256 KiB 对象往返、相邻区域、重新分配清零和代次检查。
+
+当前 v6.1.1 独立补丁版的 PMA+WCODE dual 构建已验证（不是实板运行）：
+
+```sh
+b="$HOME/wp-dual-idf611-build"
+idf.py -C tests/pma -B "$b" -D IDF_TARGET=esp32c61 -D SDKCONFIG="$b/sdkconfig" \
+    -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.dual' build
+```
+
+该次生成 330960 B 固件，ELF 的 _rodata_reserved_end 为 0x4204d2a4，低于 dual 的 0x42080000（向 256 KiB 对齐）示例基址。不能据此推断完整固件、纯 PMA 探针或其他板的实际可用 PSRAM 地址；启动校验和板级复测仍不可省略。详见 [迁移记录](implementation-status.md#2026-12-27-esp-idf-v611-迁移)。
 
 ## Linux 缺页实验
 

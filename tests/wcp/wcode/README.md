@@ -3,7 +3,7 @@
 主机的 `wcode_catalog` 测试编译两个 ELF 对象，由 willpack 生成目录后验证依赖闭包。也可用 C61 工具链生成同一结构的目标样本。
 
 ```bash
-. ~/esp/esp-idf-v5.5.4/export.sh
+. ~/esp/esp-idf-v6.1.1/export.sh
 mkdir -p ~/will-wcode-samples
 cp tests/wcp/wcode/manifest.json ~/will-wcode-samples/
 riscv32-esp-elf-gcc -c -Os -fno-pic -mno-relax -mabi=ilp32 -march=rv32imac_zicsr_zifencei -o ~/will-wcode-samples/entry.o tests/wcp/wcode/entry.c

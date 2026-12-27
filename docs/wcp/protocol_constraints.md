@@ -1,7 +1,7 @@
 # SDK、缓冲与密钥约束
 
-- 目标为 ESP32-C61 和 ESP-IDF v5.5.4。默认固定信道示例用 6，所有节点需统一使用当地允许且板上驱动支持的信道。frame_limit=0 时使用后端帧预算（最多 1470 B）；可以显式限制为 250 B。通过 JOIN 协商选取两端支持的较小帧预算。启用大帧前逐板核对 ESP-NOW 版本。
-- ESP-NOW v1/v2 的 SDK 帧上限分别为 250/1470 字节。C61 目标的 SDK 配置显式分配 7 个加密 Peer，启动时检查实际安装数量。C61 指南标注部分内容尚未更新，板上容量与 PHY 速率结论待验证。[ESP-IDF 指南](https://docs.espressif.com/projects/esp-idf/en/v5.5.4/esp32c61/api-reference/network/esp_now.html) · [ESP-IDF Wi-Fi Kconfig](https://github.com/espressif/esp-idf/blob/v5.5.4/components/esp_wifi/Kconfig#L560-L571)
+- 目标为 ESP32-C61 和 ESP-IDF v6.1.1。默认固定信道示例用 6，所有节点需统一使用当地允许且板上驱动支持的信道。frame_limit=0 时使用后端帧预算（最多 1470 B）；可以显式限制为 250 B。通过 JOIN 协商选取两端支持的较小帧预算。启用大帧前逐板核对 ESP-NOW 版本。
+- ESP-NOW v1/v2 的 SDK 帧上限分别为 250/1470 字节。C61 目标的 SDK 配置显式分配 7 个加密 Peer，启动时检查实际安装数量。官方 Kconfig 对 C61 的可配置范围为 0–17，当前保留 7 个加密 Peer 的项目设置；实际板上容量与 PHY 速率仍待验证。[ESP-IDF 指南](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c61/api-reference/network/esp_now.html) · [ESP-IDF Wi-Fi Kconfig](https://github.com/espressif/esp-idf/blob/v6.1.1/components/esp_wifi/Kconfig)
 - RX 入口默认使用 16 个帧槽（CONFIG_WILL_NET_RX_DEPTH 可配置 2–64），每槽至多 1470 字节和少量元数据。回调非阻塞地搬运数据与来源 MAC，池满时丢弃新包；WCP 工作循环解析、验证并分发。
 - 三个优先级各有 8 个发送描述符，内部控制另有 16 个槽。大于 256 字节的待发送载荷全局最多 4 条，其中 1 条为 P0 保留。消息上限 8192 字节，最多 64 片。接收全局允许 2 条重组，每对端至多 1 条。RPC 等待表最多 8 项。
 - 安全模式要求显式 PMK 和每对节点独立的 16 字节 LMK，配对端须使用相同 LMK。核心额外验证按 LMK 派生的 WCP 认证标签。测试明文模式只接纳节点控制和非敏感状态、回显，业务请求和结果必须使用安全模式。

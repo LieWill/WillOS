@@ -70,8 +70,8 @@ static will_sched_resources_t sample(will_sched_t *scheduler,
     if (!scheduler->sample_us || elapsed >= 100000) {
         const configRUN_TIME_COUNTER_TYPE idle = ulTaskGetIdleRunTimeCounter();
         if (scheduler->sample_us &&
-            elapsed <= UINT32_MAX / portNUM_PROCESSORS) {
-            const uint64_t capacity = elapsed * portNUM_PROCESSORS;
+            elapsed <= UINT32_MAX / CONFIG_FREERTOS_NUMBER_OF_CORES) {
+            const uint64_t capacity = elapsed * CONFIG_FREERTOS_NUMBER_OF_CORES;
             const configRUN_TIME_COUNTER_TYPE delta =
                 idle - scheduler->idle_at_sample;
             scheduler->last_load =
