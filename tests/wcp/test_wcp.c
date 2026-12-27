@@ -47,6 +47,10 @@ static packet_t packets[256], saved;
 static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
     drop_src, blocked;
 static uint64_t now;
+static bool serial_model;
+static uint64_t air_until, air_busy, air_frames, air_bytes;
+static uint64_t air_types[WILL_WCP_TYPE_COUNT], air_type_bytes[WILL_WCP_TYPE_COUNT];
+static uint64_t air_first[WILL_WCP_TYPE_COUNT], air_last[WILL_WCP_TYPE_COUNT];
 static bool trace_move;
 static unsigned traffic, data_frames, failure_messages;
 static bool fail_sync, fail_reopen;
@@ -105,6 +109,19 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     will_wcp_header_t h;
     size_t header;
     assert(will_wcp_inspect(data, length, &h, &header));
+    if (serial_model) {
+        if (now < air_until)
+            return WILL_WCP_BUSY;
+        uint64_t ticks = (length * 8 + 1200 + 5999) / 6000;
+        air_until = now + ticks;
+        air_busy += ticks;
+        ++air_frames;
+        air_bytes += length;
+        if (!air_types[h.type]++)
+            air_first[h.type] = now;
+        air_last[h.type] = now;
+        air_type_bytes[h.type] += length;
+    }
     if (h.type == WILL_WCP_MOVE_DATA) {
         data_frames++;
         if (missing_fragment == h.fragment) {
@@ -168,7 +185,7 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     assert(count + 2 < sizeof(packets) / sizeof(packets[0]));
     packet_t *p = &packets[count++];
     *p = (packet_t){
-        .src = h.src, .dst = h.dst, .length = length, .due = now + 3};
+        .src = h.src, .dst = h.dst, .length = length, .due = serial_model ? air_until : now + 3};
     memcpy(p->data, data, length);
     if (h.count > 1 && h.fragment == delay_fragment)
         p->due += 27;
@@ -189,7 +206,8 @@ static uint64_t clock_ms(const node_t *n) {
 static void advance(unsigned duration) {
     for (unsigned t = 0; t < duration; ++t) {
         ++now;
-        for (unsigned id = 1; id <= size; ++id) {
+        for (unsigned turn = 0; turn < size; ++turn) {
+            unsigned id = (serial_model ? (now + turn) % size : turn) + 1;
             node_t *n = &nodes[id];
             if (!n->wcp)
                 continue;
@@ -246,10 +264,10 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
     will_wcp_config_t c = {.local_id = id,
                            .epoch = epoch,
                            .secure = true,
-                           .heartbeat_ms = 120,
+                           .heartbeat_ms = serial_model ? 1000 : 120,
                            .retry_ms = wide ? 0 : 45,
                            .time_reference = 1,
-                           .timeslots = size >= 4,
+                           .timeslots = !serial_model && size >= 4,
                            .slot_count = size,
                            .transport = {.open = open_link,
                                          .close = close_link,
@@ -337,7 +355,9 @@ static void test_codec(void) {
            data[11] == 0x90);
     will_wcp_header_t decoded;
     assert(will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    assert(data[2] == 5);
+    assert(data[2] == 6);
+    data[2] = 5;
+    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 4;
     assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 3;
@@ -2110,7 +2130,12 @@ void test_pma_transport(void);
 #include "fanout_cases.inc"
 #include "gaddr_pressure_cases.inc"
 #include "wdsm_pressure_cases.inc"
+#include "serial_channel_cases.inc"
+#include "txn_batch_cases.inc"
+#include "fetch_batch_cases.inc"
+#include "rpc_round_cases.inc"
 void test_radio_drain(void);
+void test_ack_batch(void);
 int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2118,10 +2143,25 @@ int main(int argc, char **argv) {
         test_pma_transport();
     else if (!strcmp(argv[1], "radio_drain"))
         test_radio_drain();
+    else if (!strcmp(argv[1], "ack_batch"))
+        test_ack_batch();
+    else if (!strcmp(argv[1], "txn_batch"))
+        test_txn_batch();
+    else if (!strcmp(argv[1], "txn_batch_fault"))
+        test_txn_batch_fault();
+    else if (!strcmp(argv[1], "fetch_batch"))
+        test_fetch_batch();
+    else if (!strcmp(argv[1], "rpc_rounds"))
+        test_rpc_rounds();
     else if (!strcmp(argv[1], "profile"))
         test_profile();
     else if (!strcmp(argv[1], "wdsm_parallel"))
         test_wdsm_parallel();
+    else if (!strcmp(argv[1], "serial_single_fetch") ||
+             !strcmp(argv[1], "serial_single_move") ||
+             !strcmp(argv[1], "serial_pressure") ||
+             !strcmp(argv[1], "serial_runtime_pressure"))
+        test_serial_channel(argv[1], !strcmp(argv[1], "serial_runtime_pressure"));
     else if (!strcmp(argv[1], "wdsm_pressure"))
         test_wdsm_pressure();
     else if (!strcmp(argv[1], "wdsm_runtime_pressure"))

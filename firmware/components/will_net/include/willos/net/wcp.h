@@ -59,7 +59,7 @@ typedef struct {
 typedef struct {
     uint64_t tx_frames, rx_frames, tx_bytes, rx_bytes, invalid, auth_failed,
         duplicates;
-    uint64_t fast_retries, compact_tx, compact_rx, windows_merged;
+    uint64_t fast_retries, compact_tx, compact_rx, windows_merged, acks_merged, fragment_acks;
     uint64_t retries, timeouts, rejected, tx_errors, mac_ok, mac_failed,
         rx_dropped;
     uint64_t reassembly_expired, slot_deferred, queue_wait_ms[3],
@@ -136,7 +136,10 @@ will_wcp_send_prefixed_until(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
                              const void *data, size_t data_size,
                              const will_wcp_options_t *options, uint64_t expires,
                              will_wcp_complete_t done, void *ctx, uint32_t *ticket);
-/* Handler only, after queuing a reliable single-frame RPC response. */
+/* Handler only, after queuing an immediate reliable response. Fragmented
+ * responses may suppress a single-frame request ACK only for authenticated
+ * compact typed RPC/fetch replies. Typed initiators must not reuse request
+ * transaction IDs within the same peer/boot session. */
 void will_wcp_response_queued(will_wcp_t *);
 /* Complete a request only after validating its matching RPC response. */
 bool will_wcp_confirm(will_wcp_t *, uint32_t ticket);

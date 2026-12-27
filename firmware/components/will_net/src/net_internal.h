@@ -102,7 +102,7 @@ void net_record(replay_t *r, uint32_t sequence, bool accepted);
 void net_respond(will_wcp_t *w, const will_wcp_header_t *h, uint8_t type,
                  uint64_t received);
 void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
-                     const uint8_t *data);
+                     const uint8_t *data, bool compact);
 void net_handle_reply(will_wcp_t *w, const will_wcp_header_t *h,
                       const uint8_t *data);
 void net_sync_clock(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,

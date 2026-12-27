@@ -95,7 +95,7 @@ will_wcp_status_t txn_send_vote(txn_slot_t *slot) {
         NULL, NULL, NULL);
 }
 
-bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
+static bool prepare(will_txn_t *txn, const will_wcp_message_t *msg, bool defer) {
     if (msg->length != 27 || msg->transaction <= txn->snapshot_sequence)
         return false;
     uint8_t page = msg->data[8], owner = msg->data[9];
@@ -139,6 +139,11 @@ bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
             return false;
         }
     }
+    if (defer) {
+        slot->vote_pending = true;
+        txn->fanout_retry = 0;
+        return true;
+    }
     will_wcp_status_t status = txn_send_vote(slot);
     if (status == WILL_WCP_BUSY) {
         slot->vote_pending = true;
@@ -150,6 +155,14 @@ bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
         will_wcp_response_queued(txn->net);
     }
     return true;
+}
+
+bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
+    return prepare(txn, msg, false);
+}
+
+bool txn_prepare_deferred(will_txn_t *txn, const will_wcp_message_t *msg) {
+    return prepare(txn, msg, true);
 }
 
 bool txn_vote(will_txn_t *txn, const will_wcp_message_t *msg) {

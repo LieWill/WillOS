@@ -12,7 +12,7 @@ foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rp
     list(APPEND core_sources ${sources})
 endforeach()
 list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
-add_executable(test_wcp test_wcp.c radio_cases.c ../../text/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
+add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../text/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
@@ -32,7 +32,8 @@ if(WCP_SANITIZE)
 endif()
 enable_testing()
 foreach(scenario
-        profile radio_drain
+        profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
+        serial_single_fetch serial_single_move serial_pressure serial_runtime_pressure
         wdsm_parallel wdsm_pressure wdsm_runtime_pressure fetch_pressure fetch_backpressure txn_fanout gaddr_pressure
         quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready txn_store txn_store_fault txn_store_bootstrap txn_store_group
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt

@@ -4,6 +4,14 @@
 #include <string.h>
 
 typedef struct txn_slot txn_slot_t;
+enum { TXN_BATCH_CONTEXTS = 8 };
+typedef struct {
+    will_txn_t *txn;
+    uint32_t ticket, version;
+    uint32_t sequences[WILL_TXN_MAX_IN_FLIGHT];
+    uint8_t count, peer;
+    bool decision;
+} txn_batch_link_t;
 typedef struct {
     txn_slot_t *slot;
     uint32_t ticket;
@@ -27,7 +35,7 @@ struct txn_slot {
     txn_record_t record;
     uint64_t deadline;
     uint64_t notify_deadline;
-    uint8_t page, voters, votes, prepare_pending, notify_pending, peer_cursor;
+    uint8_t page, voters, votes, prepare_pending, notify_pending, peer_cursor, batch_decisions;
     bool vote_pending;
     uint8_t prepare_body[27];
     bool staged, failed;
@@ -44,6 +52,7 @@ struct will_txn {
     will_resource_t entries[WILL_TXN_RESOURCES];
     txn_record_t records[WILL_TXN_RESOURCES];
     txn_slot_t slots[WILL_TXN_MAX_IN_FLIGHT];
+    txn_batch_link_t batch_links[TXN_BATCH_CONTEXTS];
     will_txn_state_t state;
     uint64_t now, master_epoch, saves;
     uint32_t sequence, snapshot_sequence;
@@ -60,6 +69,7 @@ txn_slot_t *txn_slot(will_txn_t *, uint8_t);
 bool txn_stage(txn_slot_t *);
 void txn_finish(txn_slot_t *);
 bool txn_prepare(will_txn_t *, const will_wcp_message_t *);
+bool txn_prepare_deferred(will_txn_t *, const will_wcp_message_t *);
 bool txn_vote(will_txn_t *, const will_wcp_message_t *);
 void txn_decide(txn_slot_t *, bool);
 void txn_decide_batch(txn_slot_t **, unsigned);

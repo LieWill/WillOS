@@ -26,14 +26,54 @@ static void deliver(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
                     w->handlers[h->type].fn(w, &msg, w->handlers[h->type].ctx);
     if (h->flags & WILL_WCP_RELIABLE) {
         net_record(&p->replay[h->flags & 3], h->sequence, accepted);
-        if (accepted && w->implicit_ack)
+        if (accepted && w->implicit_ack && h->count == 1)
             return;
         net_respond(w, h, accepted ? WILL_WCP_ACK : WILL_WCP_NACK, 0);
     }
 }
 
+/* A verified first fragment of an immediate typed reply proves only that
+ * the request reached the peer. Leave the RPC/fetch deadline and business
+ * result handling with the application until the reply is complete. */
+static will_wcp_type_t request_for(will_wcp_type_t reply) {
+    switch (reply) {
+    case WILL_WCP_PAGE_DATA: return WILL_WCP_PAGE_REQ;
+    case WILL_WCP_PAGE_RESULT: return WILL_WCP_PAGE_COMMIT;
+    case WILL_WCP_CODE_DATA: return WILL_WCP_CODE_REQ;
+    case WILL_WCP_TASK_RESULT: return WILL_WCP_TASK_CREATE;
+    case WILL_WCP_APPLY_RESULT: return WILL_WCP_APPLY;
+    case WILL_WCP_MEM_FETCH_RESULT: return WILL_WCP_MEM_FETCH;
+    default: return 0;
+    }
+}
+
+static void confirm_reply_fragment(will_wcp_t *w, peer_t *p,
+                                   const will_wcp_header_t *h) {
+    if (!w->config.secure || !p->status.compact || !h->transaction ||
+        h->fragment || !(h->flags & WILL_WCP_RELIABLE))
+        return;
+    will_wcp_type_t type = request_for(h->type);
+    if (!type || !w->handlers[h->type].fn)
+        return;
+    tx_t *match = NULL;
+    for (unsigned i = 0; i < TX_SLOTS; ++i) {
+        tx_t *tx = &w->tx[i];
+        if (tx->dst != h->src || tx->type != type ||
+            tx->transaction != h->transaction || !tx->reliable ||
+            tx->reserved || tx->count != 1 || tx->sent != 1 || !tx->sequence)
+            continue;
+        if (match)
+            return; /* ambiguous application transaction ID */
+        match = tx;
+    }
+    if (match) {
+        ++w->stats.fragment_acks;
+        net_finish(w, match, WILL_WCP_OK);
+    }
+}
+
 void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
-                     const uint8_t *data) {
+                     const uint8_t *data, bool compact) {
     if (!w->config.secure && h->type >= WILL_WCP_PAGE_REQ &&
         (h->type <= WILL_WCP_TASK_RESULT || h->type >= WILL_WCP_VIEW)) {
         ++w->stats.auth_failed;
@@ -95,7 +135,8 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         net_release(w, a);
         return;
     }
-    if (!(a->received & bit(h->fragment))) {
+    bool fresh = !(a->received & bit(h->fragment));
+    if (fresh) {
         a->updated = w->now;
         p->status.seen_ms = w->now;
     }
@@ -105,14 +146,27 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
     a->received |= bit(h->fragment);
     if (h->fragment + 1 == h->count)
         a->length = offset + h->length;
+    if (fresh && compact)
+        confirm_reply_fragment(w, p, h);
     if (a->received == full(h->count)) {
         deliver(w, p, h, a->data, a->length);
         net_release(w, a);
     } else if (p->status.compact) {
-        /* Allow reordered fragments in the same RX batch to close gaps. */
-        uint64_t due = w->now + (h->fragment + 1 == h->count ? 1 : 4);
-        if (!a->report_due || due < a->report_due)
-            a->report_due = due;
+        /* An adaptive compact sender can send all <= 6 fragments without
+         * a WINDOW. Give clean contiguous progress a short quiet interval
+         * before reporting, to avoid sending a bitmap between its fragments.
+         * Every extension consumes a previously unseen fragment, so a
+         * duplicate flood cannot postpone the report. Gaps and multi-window
+         * messages retain fast feedback; fixed retry budgets are unchanged. */
+        bool contiguous = fresh && a->received == full(h->fragment + 1);
+        if (compact && w->config.secure && w->adaptive && h->count <= 6 &&
+            contiguous) {
+            a->report_due = w->now + 8;
+        } else {
+            uint64_t due = w->now + (h->fragment + 1 == h->count ? 1 : 4);
+            if (!a->report_due || due < a->report_due)
+                a->report_due = due;
+        }
     } else {
         a->report_due = 0;
         net_respond(w, h, WILL_WCP_WINDOW, a->received);

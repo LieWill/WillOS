@@ -1,7 +1,7 @@
 #include "txn_internal.h"
 
 static bool busy(const txn_slot_t *slot) {
-    if (slot->notify_pending || slot->record.state == WILL_TXN_PREPARING)
+    if (slot->notify_pending || slot->batch_decisions || slot->record.state == WILL_TXN_PREPARING)
         return true;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
         if (slot->links[id].ticket)

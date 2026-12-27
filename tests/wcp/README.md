@@ -23,6 +23,8 @@ ctest --test-dir /tmp/willos-wcp-host --output-on-failure
 - `txn_fanout` / `gaddr_pressure`：八节点并发控制面及两条地址调用在 P0 满载后等待和复核；`txn_store_group` 验证原子组提交、旧 WAL 升级、故障前后恢复与快照轮换。
 - 时间输出为虚拟总线模拟时间，并非实际 C61 无线时延。
 
+v6 单信道模型：`ctest --test-dir /tmp/willos-wcp-host -R 'wcp_serial_(single_fetch|single_move|pressure|runtime_pressure)$' -V`。全局固定 6 Mbps，按帧长度计占用，加每帧假定 0.2 ms、按 1 ms 上取整；一次仅一帧在途，节点轮转获信道，关闭碰撞与逻辑时隙。记录业务完成和 ACK 排空、总物理帧、线字节、重传、有效数据、逐消息类型计数。它是理想化模拟，不能替代真机 MAC/射频/Flash 测试。新增 `ack_batch`、`txn_batch`、`txn_batch_fault`、`fetch_batch`、`rpc_rounds` 回归减帧及故障恢复边界。
+
 | 例程 | 预期行为 |
 | --- | --- |
 | `wcp_star2`、`wcp_star4`、`wcp_star8` | 在全连接网络上运行板级主从自测，所有节点依次看到资源分配、释放和 PASS |

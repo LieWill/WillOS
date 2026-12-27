@@ -81,8 +81,8 @@ static void sample_rtt(peer_t *p, uint32_t ms) {
     p->status.rto_ms = p->rto;
 }
 
-void net_handle_reply(will_wcp_t *w, const will_wcp_header_t *h,
-                      const uint8_t *data) {
+static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
+                       const uint8_t *data) {
     if (h->length != (h->type == WILL_WCP_WINDOW ? 9 : 1) ||
         data[0] > WILL_WCP_P2)
         return;
@@ -138,5 +138,38 @@ void net_handle_reply(will_wcp_t *w, const will_wcp_header_t *h,
             net_finish(w, tx, WILL_WCP_OK);
         }
         break;
+    }
+}
+
+void net_handle_reply(will_wcp_t *w, const will_wcp_header_t *h,
+                      const uint8_t *data) {
+    if (h->type == WILL_WCP_WINDOW || h->length == 1) {
+        handle_one(w, h, data);
+        return;
+    }
+    /* Batch format exists only within a secure compact session. Validate
+     * the whole format before running callbacks or changing any send slot. */
+    if (!w->config.secure || !w->peers[h->src].status.compact ||
+        h->length < 10 || h->length > 25 || h->length % 5 ||
+        h->transaction != will_wcp_read_le(data + 1, 4)) {
+        ++w->stats.invalid;
+        return;
+    }
+    for (unsigned i = 0; i < h->length; i += 5) {
+        if (data[i] > WILL_WCP_P2 || !will_wcp_read_le(data + i + 1, 4)) {
+            ++w->stats.invalid;
+            return;
+        }
+        for (unsigned j = 0; j < i; j += 5)
+            if (!memcmp(data + j, data + i, 5)) {
+                ++w->stats.invalid;
+                return;
+            }
+    }
+    will_wcp_header_t item = *h;
+    item.length = 1;
+    for (unsigned i = 0; i < h->length; i += 5) {
+        item.transaction = will_wcp_read_le(data + i + 1, 4);
+        handle_one(w, &item, data + i);
     }
 }

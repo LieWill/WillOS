@@ -1,7 +1,10 @@
 #include "txn_internal.h"
 
 static const will_wcp_type_t types[] = {WILL_WCP_PREPARE, WILL_WCP_VOTE,
-                                        WILL_WCP_COMMIT, WILL_WCP_ABORT};
+                                        WILL_WCP_COMMIT, WILL_WCP_ABORT,
+                                        WILL_WCP_PREPARE_BATCH, WILL_WCP_VOTE_BATCH,
+                                        WILL_WCP_DECISION_BATCH};
+enum { BATCH_HEADER = 5, PREPARE_ENTRY = 27, VOTE_ENTRY = 4, DECISION_ENTRY = 11 };
 static bool decision(will_txn_t *txn, const will_wcp_message_t *msg,
                      uint32_t version) {
     bool commit = msg->type == WILL_WCP_COMMIT;
@@ -44,6 +47,72 @@ static bool decision(will_txn_t *txn, const will_wcp_message_t *msg,
     return true;
 }
 
+/* Validate the entire envelope before touching any transaction. A semantic
+ * failure in one entry NACKs the container, but independent valid entries
+ * are still processed, and the leader reconciles failed decisions by VIEW. */
+static bool receive_batch(will_txn_t *txn, const will_wcp_message_t *msg,
+                          uint32_t version) {
+    bool votes = msg->type == WILL_WCP_VOTE_BATCH;
+    bool prepares = msg->type == WILL_WCP_PREPARE_BATCH;
+    size_t stride = votes ? VOTE_ENTRY : prepares ? PREPARE_ENTRY : DECISION_ENTRY;
+    if (msg->length < BATCH_HEADER)
+        return false;
+    unsigned count = msg->data[4];
+    if (count < 2 || count > WILL_TXN_MAX_IN_FLIGHT ||
+        msg->length != BATCH_HEADER + count * stride)
+        return false;
+    unsigned pages = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *entry = msg->data + BATCH_HEADER + i * stride;
+        uint32_t seq = will_wcp_read_le(entry, 4);
+        if (!seq || (!i && seq != msg->transaction))
+            return false;
+        for (unsigned j = 0; j < i; ++j)
+            if (seq == will_wcp_read_le(msg->data + BATCH_HEADER + j * stride, 4))
+                return false;
+        if (!votes) {
+            uint8_t page = entry[prepares ? 8 : 5];
+            if (page >= WILL_TXN_RESOURCES || (pages & (1u << page)))
+                return false;
+            pages |= 1u << page;
+        }
+        if (!votes && !prepares &&
+            (entry[4] > 1 || (!entry[4] &&
+               (entry[6] || will_wcp_read_le(entry + 7, 4)))))
+            return false;
+    }
+    bool ok = true;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *entry = msg->data + BATCH_HEADER + i * stride;
+        will_wcp_message_t single = *msg;
+        uint8_t data[27] = {0};
+        will_wcp_write_le(data, version, 4);
+        single.data = data;
+        single.transaction = will_wcp_read_le(entry, 4);
+        if (votes) {
+            single.type = WILL_WCP_VOTE;
+            single.length = 4;
+            ok = txn_vote(txn, &single) && ok;
+        } else if (prepares) {
+            single.type = WILL_WCP_PREPARE;
+            single.length = sizeof(data);
+            memcpy(data + 4, entry + 4, sizeof(data) - 4);
+            ok = txn_prepare_deferred(txn, &single) && ok;
+        } else {
+            bool commit = entry[4];
+            single.type = commit ? WILL_WCP_COMMIT : WILL_WCP_ABORT;
+            single.length = commit ? 10 : 5;
+            if (commit) {
+                memcpy(data + 4, entry + 6, 5);
+                data[9] = entry[5];
+            } else
+                data[4] = entry[5];
+            ok = decision(txn, &single, version) && ok;
+        }
+    }
+    return ok;
+}
+
 static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     (void)net;
     will_txn_t *txn = ctx;
@@ -54,9 +123,12 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     if (!will_member_matches(txn->members, msg->peer, version))
         return false;
     if (txn->local == txn->config.master)
-        return msg->type == WILL_WCP_VOTE && txn_vote(txn, msg);
+        return msg->type == WILL_WCP_VOTE_BATCH ? receive_batch(txn, msg, version)
+            : msg->type == WILL_WCP_VOTE && txn_vote(txn, msg);
     if (msg->peer != txn->config.master || !will_member_ready(txn->members))
         return false;
+    if (msg->type == WILL_WCP_PREPARE_BATCH || msg->type == WILL_WCP_DECISION_BATCH)
+        return receive_batch(txn, msg, version);
     if (msg->type == WILL_WCP_PREPARE)
         return txn_prepare(txn, msg);
     return decision(txn, msg, version);
@@ -138,6 +210,8 @@ void will_txn_destroy(will_txn_t *txn) {
     for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
         if (txn->slots[i].txn)
             txn_cancel_links(&txn->slots[i]);
+    for (unsigned i = 0; i < TXN_BATCH_CONTEXTS; ++i)
+        will_wcp_cancel(txn->net, txn->batch_links[i].ticket);
     for (size_t index = 0; index < sizeof(types) / sizeof(types[0]); ++index)
         will_wcp_register(txn->net, types[index], NULL, NULL);
     will_member_destroy(txn->members);
@@ -151,6 +225,9 @@ const will_member_view_t *will_txn_view(const will_txn_t *txn) {
 static bool quiescent(const will_txn_t *txn) {
     if (will_txn_has_pending(txn))
         return false;
+    for (unsigned i = 0; i < TXN_BATCH_CONTEXTS; ++i)
+        if (txn->batch_links[i].ticket)
+            return false;
     for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
         if (txn->slots[i].notify_pending)
             return false;
@@ -238,6 +315,124 @@ void txn_recover_slots(will_txn_t *txn, uint64_t epoch, uint32_t sequence) {
     txn->snapshot_sequence = sequence;
 }
 
+/* The physical ticket belongs to this bounded context, never to one slot.
+ * Sequence + version protect against callbacks for a recycled transaction. */
+static void batch_sent(will_wcp_status_t status, void *ctx) {
+    txn_batch_link_t *batch = ctx;
+    will_txn_t *txn = batch->txn;
+    uint8_t bit = will_member_bit(batch->peer);
+    for (unsigned i = 0; i < batch->count; ++i) {
+        txn_slot_t *slot = txn_by_sequence(txn, batch->sequences[i]);
+        if (!slot || slot->record.version != batch->version)
+            continue;
+        if (batch->decision)
+            slot->batch_decisions &= ~bit;
+        else if (status != WILL_WCP_OK && status != WILL_WCP_CANCELLED &&
+                 slot->record.state == WILL_TXN_PREPARING && !(slot->votes & bit))
+            slot->failed = true;
+    }
+    if (batch->decision && status != WILL_WCP_OK && status != WILL_WCP_CANCELLED)
+        will_member_resync(txn->members, batch->peer);
+    *batch = (txn_batch_link_t){0};
+}
+
+static will_wcp_status_t enqueue_batch(will_txn_t *txn, txn_slot_t **slots,
+    unsigned count, uint8_t peer, will_wcp_type_t type) {
+    bool votes = type == WILL_WCP_VOTE_BATCH;
+    bool prepares = type == WILL_WCP_PREPARE_BATCH;
+    size_t stride = votes ? VOTE_ENTRY : prepares ? PREPARE_ENTRY : DECISION_ENTRY;
+    txn_batch_link_t *batch = NULL;
+    if (!votes) {
+        for (unsigned i = 0; i < TXN_BATCH_CONTEXTS; ++i)
+            if (!txn->batch_links[i].ticket) {
+                batch = &txn->batch_links[i];
+                break;
+            }
+        if (!batch)
+            return WILL_WCP_BUSY;
+    }
+    uint64_t expires = UINT64_MAX;
+    uint8_t data[BATCH_HEADER + WILL_TXN_MAX_IN_FLIGHT * PREPARE_ENTRY] = {0};
+    uint32_t version = slots[0]->record.version;
+    will_wcp_write_le(data, version, 4);
+    data[4] = count;
+    if (batch)
+        *batch = (txn_batch_link_t){.txn = txn, .version = version,
+            .peer = peer, .count = count, .decision = !prepares};
+    for (unsigned i = 0; i < count; ++i) {
+        txn_slot_t *slot = slots[i];
+        uint8_t *entry = data + BATCH_HEADER + i * stride;
+        uint64_t deadline = votes || prepares ? slot->deadline : slot->notify_deadline;
+        if (deadline < expires)
+            expires = deadline;
+        will_wcp_write_le(entry, slot->record.sequence, 4);
+        if (batch)
+            batch->sequences[i] = slot->record.sequence;
+        if (prepares) {
+            memcpy(entry + 4, slot->prepare_body + 4, PREPARE_ENTRY - 4);
+            will_wcp_write_le(entry + 18, slot->deadline - txn->now, 4);
+        } else if (!votes) {
+            bool committed = slot->record.state == WILL_TXN_COMMITTED;
+            entry[4] = committed;
+            entry[5] = slot->page;
+            if (committed) {
+                entry[6] = slot->record.requester;
+                will_wcp_write_le(entry + 7, slot->record.request_id, 4);
+            }
+        }
+    }
+    const will_wcp_options_t options = {WILL_WCP_P0, true, slots[0]->record.sequence};
+    will_wcp_status_t rc = will_wcp_send_prefixed_until(txn->net, peer, type,
+        NULL, 0, data, BATCH_HEADER + count * stride, &options, expires,
+        batch ? batch_sent : NULL, batch, batch ? &batch->ticket : NULL);
+    if (rc != WILL_WCP_OK && batch)
+        *batch = (txn_batch_link_t){0};
+    if (rc == WILL_WCP_OK) {
+        uint8_t bit = will_member_bit(peer);
+        for (unsigned i = 0; i < count; ++i) {
+            txn_slot_t *slot = slots[i];
+            if (votes)
+                slot->vote_pending = false;
+            else if (prepares)
+                slot->prepare_pending &= ~bit;
+            else {
+                slot->notify_pending &= ~bit;
+                slot->batch_decisions |= bit;
+            }
+        }
+    }
+    return rc;
+}
+
+/* Only gather independently ready entries of the same view to the same
+ * peer, using the same expiry budget. Never wait to fill a container. */
+static unsigned gather(will_txn_t *txn, txn_slot_t *first, uint8_t peer,
+                        will_wcp_type_t type, txn_slot_t **out) {
+    bool votes = type == WILL_WCP_VOTE_BATCH;
+    bool prepares = type == WILL_WCP_PREPARE_BATCH;
+    uint8_t bit = will_member_bit(peer);
+    unsigned count = 1;
+    out[0] = first;
+    uint64_t expiry = votes || prepares ? first->deadline : first->notify_deadline;
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i) {
+        txn_slot_t *slot = &txn->slots[i];
+        if (slot == first || slot->record.version != first->record.version)
+            continue;
+        uint64_t other = votes || prepares ? slot->deadline : slot->notify_deadline;
+        /* A short-lived transaction must not expire another long-lived
+         * decision; keep considerably different deadlines separate. */
+        uint64_t delta = expiry > other ? expiry - other : other - expiry;
+        if (delta > 20 || txn->now >= other)
+            continue;
+        if (votes ? slot->vote_pending
+                  : prepares ? slot->record.state == WILL_TXN_PREPARING &&
+                               !slot->failed && (slot->prepare_pending & bit)
+                             : slot->notify_pending & bit)
+            out[count++] = slot;
+    }
+    return count;
+}
+
 enum { FANOUT_BACKOFF_MS = 10 };
 
 static bool fanout_pending(const txn_slot_t *slot) {
@@ -278,6 +473,15 @@ static void fanout(will_txn_t *txn, uint64_t now) {
         txn->fanout_cursor = (i + 1) % WILL_TXN_MAX_IN_FLIGHT;
         txn_slot_t *slot = &txn->slots[i];
         if (slot->vote_pending) {
+            txn_slot_t *batch[WILL_TXN_MAX_IN_FLIGHT];
+            unsigned count = gather(txn, slot, txn->config.master, WILL_WCP_VOTE_BATCH, batch);
+            if (count > 1) {
+                will_wcp_status_t rc = enqueue_batch(txn, batch, count, txn->config.master, WILL_WCP_VOTE_BATCH);
+                if (rc == WILL_WCP_OK)
+                    continue;
+                if (rc == WILL_WCP_BUSY)
+                    break;
+            }
             if (now >= slot->deadline ||
                 !will_member_matches(txn->members, txn->config.master, slot->record.version) ||
                 !will_member_ready(txn->members) ||
@@ -300,8 +504,21 @@ static void fanout(will_txn_t *txn, uint64_t now) {
                 rc = WILL_WCP_OFFLINE;
             else if (!notify && slot->failed)
                 break;
-            else
+            else {
+                will_wcp_type_t type = notify ? WILL_WCP_DECISION_BATCH : WILL_WCP_PREPARE_BATCH;
+                txn_slot_t *batch[WILL_TXN_MAX_IN_FLIGHT];
+                unsigned count = gather(txn, slot, peer, type, batch);
+                if (count > 1) {
+                    rc = enqueue_batch(txn, batch, count, peer, type);
+                    if (rc == WILL_WCP_OK)
+                        break;
+                    if (rc == WILL_WCP_BUSY) {
+                        blocked = true;
+                        break;
+                    }
+                }
                 rc = notify ? txn_send_notification(slot, peer) : txn_send_prepare(slot, peer);
+            }
             if (rc == WILL_WCP_BUSY) {
                 blocked = true;
                 break;

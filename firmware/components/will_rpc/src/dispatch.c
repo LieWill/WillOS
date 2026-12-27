@@ -188,9 +188,11 @@ static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
      */
     will_wcp_status_t queued = will_wcp_send(wcp, msg->peer, response, rpc->buffer,
                                               header + length, &options, NULL, NULL, NULL);
-    if (queued == WILL_WCP_OK && node.compact &&
-        known &&
-        header + length <= limits.single_payload)
+    /* Compact WCP can also confirm a matching request from the accepted
+     * first fragment of a queued reply. The transport owns eligibility
+     * (including authentication and request shape); the RPC result still
+     * requires complete reassembly and business-level validation. */
+    if (queued == WILL_WCP_OK && node.compact && known && will_wcp_secure(wcp))
         will_wcp_response_queued(wcp);
     return true;
 }

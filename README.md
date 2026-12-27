@@ -30,7 +30,7 @@ WillOS 是面向 ESP32-C61 N8R2 的嵌入式分布式系统项目，使用 ESP-I
 
 每台设备的线程栈和预留堆始终归本机使用。默认保留 16 KiB 内部 SRAM 作为私有堆。参见[地址分区、PSRAM 与缺页实验](docs/vmem.md)。
 
-集群使用 WCP v5，所有节点须同步更新固件。新版 VIEW 和 NVS 目录带地址布局信息，升级前请先阅读[目录迁移说明](firmware/components/will_txn/README.md)。新应用使用 `will_mem_alloc/acquire/read/write/free`，持有者可直接修改和回收对象。生产主节点持久化归属目录，RAM 中的业务数据需另行备份。
+集群使用 WCP v6，所有节点须同步更新固件。新版 VIEW 和 NVS 目录带地址布局信息，升级前请先阅读[目录迁移说明](firmware/components/will_txn/README.md)。新应用使用 `will_mem_alloc/acquire/read/write/free`，持有者可直接修改和回收对象。生产主节点持久化归属目录，RAM 中的业务数据需另行备份。
 
 ## WSL 构建
 

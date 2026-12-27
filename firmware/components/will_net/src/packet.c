@@ -46,15 +46,59 @@ will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
 
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                  uint32_t transaction, const uint8_t *data, uint8_t length) {
-    if (type == WILL_WCP_WINDOW && length == 9) {
+    bool terminal = (type == WILL_WCP_ACK || type == WILL_WCP_NACK) &&
+                    length == 1 && transaction && data[0] <= WILL_WCP_P2;
+    bool aggregate = terminal && w->config.secure && w->peers[dst].status.compact;
+    if ((type == WILL_WCP_WINDOW && length == 9) || terminal) {
+        control_t *batch = NULL;
         for (unsigned i = 0; i < w->control_count; ++i) {
             control_t *old = &w->control[(w->control_cursor + i) % CONTROL_SLOTS];
-            if (old->type == type && old->dst == dst && old->target == target &&
-                old->transaction == transaction && old->data[0] == data[0]) {
-                memcpy(old->data, data, length);
+            if (old->dst != dst || old->target != target)
+                continue;
+            if (old->type == WILL_WCP_WINDOW && old->transaction == transaction &&
+                old->data[0] == data[0]) {
+                if (terminal) {
+                    /* A terminal result supersedes the queued progress for
+                     * this message. A lost terminal ACK is still repaired
+                     * by retransmitting the final missing fragment. */
+                    old->type = type;
+                    old->length = 1;
+                } else {
+                    uint64_t merged = will_wcp_read_le(old->data + 1, 8) |
+                                      will_wcp_read_le(data + 1, 8);
+                    will_wcp_write_le(old->data + 1, merged, 8);
+                }
                 ++w->stats.windows_merged;
                 return true;
             }
+            if (!aggregate || old->type != type)
+                continue;
+            if (old->length == 1) {
+                if (old->transaction == transaction && old->data[0] == data[0]) {
+                    ++w->stats.acks_merged;
+                    return true;
+                }
+            } else {
+                for (unsigned pos = 0; pos < old->length; pos += 5)
+                    if (old->data[pos] == data[0] &&
+                        will_wcp_read_le(old->data + pos + 1, 4) == transaction) {
+                        ++w->stats.acks_merged;
+                        return true;
+                    }
+            }
+            if ((size_t)old->length + 5 <= sizeof(old->data) && !batch)
+                batch = old;
+        }
+        if (batch) {
+            if (batch->length == 1) {
+                will_wcp_write_le(batch->data + 1, batch->transaction, 4);
+                batch->length = 5;
+            }
+            batch->data[batch->length] = data[0];
+            will_wcp_write_le(batch->data + batch->length + 1, transaction, 4);
+            batch->length += 5;
+            ++w->stats.acks_merged;
+            return true;
         }
     }
     if (w->control_count == CONTROL_SLOTS || w->control_sequence == UINT32_MAX)
@@ -231,7 +275,7 @@ void will_wcp_receive(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,
         net_sync_clock(w, p, &h, data);
         break;
     default:
-        net_application(w, p, &h, data);
+        net_application(w, p, &h, data, compact);
         break;
     }
 }
