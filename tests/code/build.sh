@@ -52,5 +52,5 @@ case "$generator" in
 esac
 command -v "$tool" >/dev/null || { echo "Missing $tool. Use a new WCODE_BUILD_ROOT and an installed generator." >&2; exit 2; }
 echo "WCODE build=$b generator=$generator"
-idf.py -G "$generator" -C text/code -B "$b" -D IDF_TARGET="$target" -D SDKCONFIG="$b/sdkconfig" \
+idf.py -G "$generator" -C tests/code -B "$b" -D IDF_TARGET="$target" -D SDKCONFIG="$b/sdkconfig" \
    -D SDKCONFIG_DEFAULTS="$defaults" -D PACK="$pack" -D WCODE_MODE="$mode" -D RADIO="$radio" -D OFFLINE_MISS="$miss" build

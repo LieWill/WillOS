@@ -1,17 +1,18 @@
 # WillOS WCODE 共享异常页实验与测试交付
 
-本轮使用 Ubuntu-24.04 的 /home/lw/code/WillOS 当前工作树。执行者只测试和记录，勿改 SDK 或源码。按同目录 agent-test.md 的设备身份、烧录范围、密钥和日志要求操作。沿用 agent-output.md 的报告格式，增加本文 T 组。旧版 mcause=1 的结果仅供 PMA 对照。没有真板证据的测试保留 BLOCKED 或 NOT_RUN。
+这是独立 ESP-IDF v6.1.1 共享异常页实验规程；在 Ubuntu 24.04 或 WSL 的仓库根目录运行并记录实际版本。执行者只测试和记录，勿改 SDK 或源码。按同目录 agent-test.md 的设备身份、烧录范围、密钥和日志要求操作。沿用 agent-output.md 的报告格式，增加本文 T 组。旧版 mcause=1 的结果仅供 PMA 对照。没有真板证据的测试保留 BLOCKED 或 NOT_RUN。
 
 ## 构建和刷写边界
 
 先执行 agent-test.md 中 V01、主机测试和重新打包步骤，保留 RUN、PACK、WCODE_BUILD_ROOT。需使用含共享页补丁的本地 ESP-IDF 6.1.1。反向检查仅用 --check。确认主机 wcode_pages 输出包含 warm scope pins 14 pages。使用新建构建目录。
 
 ```bash
-cd /home/lw/code/WillOS
+export REPO="$(git rev-parse --show-toplevel)"
+cd "$REPO"
 set -eo pipefail
 (cd "$PACK" && sha256sum --check trap.sha256)
 for m in trap trap-sweep; do
-  bash text/code/build.sh esp32c61 "$m" | tee "$RUN/$m.log"
+  bash tests/code/build.sh esp32c61 "$m" | tee "$RUN/$m.log"
   b="$WCODE_BUILD_ROOT/will-code-esp32c61-$m"
   grep -Fx CONFIG_WILL_CODE_TRAP=y "$b/sdkconfig"
   grep -Fx CONFIG_WILL_CODE_TRAP_PROBE=y "$b/sdkconfig"
@@ -50,9 +51,9 @@ grep -Fx CONFIG_WILL_CODE_TRAP_SWEEP=y "$b/sdkconfig"
 此阶段使用独立测试目录，正常的缓存安装与淘汰会替换 C61 上的旧样例副本，禁止手工擦除。先完成 T06 并保存日志。若需要保留原缓存内容，跳过 T07 并注明原因。
 
 ```bash
-python3 text/code/chain_pack.py "$RUN/chain"
-PACK="$RUN/chain" bash text/code/build.sh esp32c61 trap-chain
-PACK="$RUN/chain" bash text/code/build.sh esp32c61 trap-illegal
+python3 tests/code/chain_pack.py "$RUN/chain"
+PACK="$RUN/chain" bash tests/code/build.sh esp32c61 trap-chain
+PACK="$RUN/chain" bash tests/code/build.sh esp32c61 trap-illegal
 grep -Fx CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y "$WCODE_BUILD_ROOT/will-code-esp32c61-trap-illegal/sdkconfig"
 ```
 
@@ -66,11 +67,11 @@ grep -Fx CONFIG_ESP_SYSTEM_PANIC_PRINT_HALT=y "$WCODE_BUILD_ROOT/will-code-esp32
 
 先启动 S3，再运行 C61 trap-radio。T07 已自然更换目录时，无需清缓存即可尝试无线冷加载。要求 cache_only 离线、双方 active、C61 记录 source,node=2 的成功拉取、结果 43、后续热调用无新增异常。单独记录重启后 cache_only 成功且无下载。已有副本时无线冷加载标 BLOCKED，不影响重启验证。最终保留 C61 trap-radio 与 S3 radio。
 
-报告保存为 D:\document\Obsidian\分布式操作系统\WillOS-WCODE-测试结果-YYYYMMDD-HHmm.md。附 T01 至 T07 状态、命令及退出码、固件哈希、板卡身份、日志路径、实际及预期的异常次数、首个错误 PC、结果和缓存计数。报告应独立可复核，不以单行 PASS 代替数据。
+报告保存到仓库外的实验记录目录，建议文件名 WillOS-WCODE-测试结果-YYYYMMDD-HHmm.md。附 T01 至 T07 状态、命令及退出码、固件哈希、板卡身份、日志路径、实际及预期的异常次数、首个错误 PC、结果和缓存计数。报告应独立可复核，不以单行 PASS 代替数据。
 
 ## 本次增量验收 T08 至 T11
 
-沿用上述测试环境和保密要求。先构建所有镜像，T08 紧跟 T07b，T09 在 T05 无线冷加载之前。最终运行 T10 和 T11。当前删除了 9 项租约相关测试，启用 RV32 工具链后主机基线为 82 项（含新增的 wcp_first_alloc）。不要用之前的 90 项作为分母。
+沿用上述测试环境和保密要求。先构建所有镜像，T08 紧跟 T07b，T09 在 T05 无线冷加载之前。最终运行 T10 和 T11。历史 T08–T11 测次的主机基线为 82 项（该测次删除 9 项旧租约测试并新增 wcp_first_alloc）；本次复测应以 CTest -N 列出的实际用例数为分母，不沿用历史数量。
 
 ### T08 执行期间替换与返回取指
 
@@ -88,7 +89,7 @@ done
 
 ```bash
 b="$RUN/dual-1201-recheck"
-idf.py -C text/pma -B "$b" -DIDF_TARGET=esp32c61 -DSDKCONFIG="$RUN/dual-1201-recheck.config" \
+idf.py -C tests/pma -B "$b" -DIDF_TARGET=esp32c61 -DSDKCONFIG="$RUN/dual-1201-recheck.config" \
   '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.dual' build
 grep -E '^CONFIG_WILL_(PMA_WINDOW|CODE_FAULT|CODE_TRAP|PSRAM_BASE)=' "$RUN/dual-1201-recheck.config"
 riscv32-esp-elf-nm "$b/will_pma_test.elf" | grep -E '__wrap_xt_unhandled_exception|will_data_exception|will_code_wait|will_fault_wait'

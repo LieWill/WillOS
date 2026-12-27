@@ -1,5 +1,7 @@
 # WillOS WCODE Agent 测试说明 · ESP-IDF v6.1.1
 
+> 本文为独立 v6.1.1 SDK 实验的复测流程，主固件普通构建仍见根 README 的 v5.5.4 配置。历史测次编号只用于对照。
+>
 > 共享异常页实验优先执行 [Trap Page 专项说明](agent-trap.md) 的 T 组。以下 mcause=1 和每轮重新缺页的判据仅适用于原 PMA 配置。
 
 ## 交给 Agent 的执行任务
@@ -14,7 +16,7 @@
 
 ## 任务和边界
 
-在 Ubuntu 24.04 的 /home/lw/code/WillOS 执行，Windows 工程路径为 `\\wsl.localhost\Ubuntu-24.04\home\lw\code\WillOS`。工作树有未提交改动。禁止 reset、clean、替换分支或把现有测试结果当成本次实测。交付一个自包含的 Markdown 文件，使用配套输出模板。若遇到失败，保留首个失败现场，继续互不依赖的项目。
+在 Ubuntu 24.04 或 WSL 的仓库根目录执行，记录实际工作树和 SDK 状态。禁止 reset、clean、替换分支或把现有测试结果当成本次实测。交付一个自包含的 Markdown 文件，使用配套输出模板。若遇到失败，保留首个失败现场，继续互不依赖的项目。
 
 单板和双板程序都会改写 Flash，代码缓存位于 0x300000 至 0x3FFFFF。仅操作已授权的两块测试板。核对芯片、STA MAC、容量、现有分区归属。不得整片擦除、恢复旧固件或盲用上次 COM 号。未获测试板写入授权或板卡不匹配时只做主机与构建测试。固件未支持加密缓存分区。不要关闭安全启动、Flash 加密或内存保护。不得输出任何密钥、pair.h、完整二进制或原始 Flash。
 
@@ -23,7 +25,8 @@
 运行下列命令并保留退出码。使用同一 Bash 会话。每次测试使用新目录，防止覆盖此前结果。
 
 ```bash
-cd /home/lw/code/WillOS
+export REPO="$(git rev-parse --show-toplevel)"
+cd "$REPO"
 set -eo pipefail
 export RUN=$(mktemp -d "$HOME/wcode-report.XXXXXX")
 export WCODE_BUILD_ROOT="$RUN/build"
@@ -48,7 +51,7 @@ bash tests/wcp/wcode/pack.sh "$PACK"
 sha256sum "$PACK"/page-*.bin "$PACK"/pages.c "$PACK"/layout.json
 ```
 
-V01 要求 v6.1.1 基线、补丁反向只读检查成功、记录两套 GCC 版本。反向检查只使用 --check，严禁实际撤销补丁。使用 v6.1.1 和 firmware/patches/esp-idf-v6.1.1-c61.patch。本机副本已修改。新环境在官方同版本 SDK 根目录用 git apply 应用该补丁一次，安装 esp32c61、esp32s3 工具链。不要叠加 5.5.4 补丁。务必用新目录重新生成 Bootloader、分区表和应用。C61 实验构建需核实 bootloader/CMakeCache.txt 中 WILL_PMA_LAYOUT 为 ON，启动加载器 esp_hw_support 的编译参数含 WILL_BOOT_PMA_LAYOUT=1，应用配置启用 WILL_CODE_FAULT、WILL_CODE_FAULT_TRACE 和 ESP_SYSTEM_MEMPROT_PMP。若不一致请停止刷写。
+V01 要求 v6.1.1 基线、补丁反向只读检查成功、记录两套 GCC 版本。反向检查只使用 --check，严禁实际撤销补丁。使用 v6.1.1 和 firmware/patches/esp-idf-v6.1.1-c61.patch。仅在独立实验 SDK 副本中确认补丁状态；新副本在官方同版本 SDK 根目录用 git apply 应用该补丁一次，安装 esp32c61、esp32s3 工具链。不要叠加 5.5.4 补丁。务必用新目录重新生成 Bootloader、分区表和应用。C61 实验构建需核实 bootloader/CMakeCache.txt 中 WILL_PMA_LAYOUT 为 ON，启动加载器 esp_hw_support 的编译参数含 WILL_BOOT_PMA_LAYOUT=1，应用配置启用 WILL_CODE_FAULT、WILL_CODE_FAULT_TRACE 和 ESP_SYSTEM_MEMPROT_PMP。若不一致请停止刷写。
 
 | ID | 操作和判据 |
 |---|---|
@@ -68,12 +71,11 @@ V01 要求 v6.1.1 基线、补丁反向只读检查成功、记录两套 GCC 版
 Windows 主机上，即使 WSL 没有 ttyACM、CIM 报错，也可以在 Windows PowerShell 使用以下只读枚举。此操作不会打开串口。
 
 ```powershell
-Set-Location 'D:\code\嵌入式分布式操作系统'
-$env:PYTHONPATH = Join-Path $PWD '.c61-tools'
+Set-Location 'C:\path\to\WillOS' # 替换为实际工程目录；Windows Python 需安装 pyserial
 python -c "import serial.tools.list_ports as p; print([(x.device,x.hwid) for x in p.comports() if x.vid])"
 ```
 
-VID:PID 303A:1001 可用于筛选候选设备。USB 序列号可与历史记录交叉比对。烧录前仍要按第 3 节核验设备。仅做 B01/B02 交叉编译时，若设备不在线，可用下面的历史地址生成独立构建用配对文件，在报告中注明地址来源。不得将编译通过算作无线测试通过。
+VID:PID 303A:1001 可用于筛选候选设备。USB 序列号可与历史记录交叉比对。烧录前仍要按第 3 节核验设备。仅做 B01/B02 交叉编译时，若设备不在线，可用明确注明为虚构占位的 MAC 生成独立构建用配对文件，在报告中注明地址来源。占位配置不得用于实板。不得将编译通过算作无线测试通过。
 
 H03 还包含两组独立冷热扫描。首个页面分别访问 1 次和 2 次，逐次释放，再顺序访问其余 19 页。重新打开后离线检查首个页面，预期 retained 为 0、1，均有 20 次模拟代码槽擦除和 6 次淘汰。这只覆盖 X05 的单节点算法部分。
 
@@ -81,11 +83,12 @@ H03 还包含两组独立冷热扫描。首个页面分别访问 1 次和 2 次�
 确认 PACK 为本次生成且路径不含空格。使用读取到的 Wi-Fi STA 地址替换下方两个示例值。pair.py 仅运行一次，两个工程共享同一个私密头文件。每次重新配对使用新的 PACK。构建脚本使用WCODE_BUILD_ROOT 下按芯片与模式隔离的目录。未指定根目录时沿用用户主目录。已有缓存自动复用其生成器。若指定 WCODE_GENERATOR 与缓存冲突，请换新的根目录，重复构建会更新构建产物。
 
 ```bash
-python3 text/code/pair.py "$PACK" d8:85:ac:61:88:8c 58:e6:c5:73:0d:cc
-bash text/code/build.sh esp32c61 radio
-bash text/code/build.sh esp32s3 radio
-bash text/code/build.sh esp32c61 probe
-bash text/code/build.sh esp32c61 miss
+: "${C61_MAC:?Set verified C61 STA MAC}" "${S3_MAC:?Set verified S3 STA MAC}"
+python3 tests/code/pair.py "$PACK" "$C61_MAC" "$S3_MAC"
+bash tests/code/build.sh esp32c61 radio
+bash tests/code/build.sh esp32s3 radio
+bash tests/code/build.sh esp32c61 probe
+bash tests/code/build.sh esp32c61 miss
 for b in "$WCODE_BUILD_ROOT"/will-code-{esp32c61-radio,esp32s3-radio,esp32c61-probe,esp32c61-miss}; do
   sha256sum "$b/will_code_probe.bin" "$b/partition_table/partition-table.bin"
   grep -E 'CONFIG_(IDF_TARGET=|MMU_PAGE_SIZE=|WILL_CODE_FAULT=|WILL_PMA_WINDOW=|PARTITION_TABLE_CUSTOM=|SPIRAM=)' "$b/sdkconfig"
@@ -101,7 +104,7 @@ B01、B02、B03 分别记录三次构建。确认 C61 代码配置开启、数�
 B04 为 C61 miss 构建。以下命令在仓库根目录执行。保持 set -eo pipefail，任何失败均需记录具体目录和首条错误。V01 至 V04 未通过时禁止刷写相关固件。可以在新会话继续独立的主机项目。
 
 ```bash
-cd /home/lw/code/WillOS
+cd "$REPO"
 for mode in radio probe miss; do
   b="$WCODE_BUILD_ROOT/will-code-esp32c61-$mode"
   echo "$b"
@@ -163,7 +166,6 @@ done
 使用 esptool 的 chip_id、read_mac 和 flash_id 核对端口。Linux 串口已转发时，在各自构建目录执行以下命令，将 PORT 替换为核对后的设备路径。Windows 占用串口时，在 Windows Python 环境用同一构建目录的 flash_args 和对应相对文件执行，使用匹配的 esptool 版本。一次只允许一个程序打开同一串口。
 
 ```bash
-export REPO=/home/lw/code/WillOS
 cd "$WCODE_BUILD_ROOT"/will-code-esp32s3-radio
 python -m esptool --chip esp32s3 -p "$PORT_S3" -b 460800 write-flash @flash_args
 cd "$WCODE_BUILD_ROOT"/will-code-esp32c61-radio
@@ -190,7 +192,7 @@ cd "$REPO"
 先完成 R02，确认第一页已缓存。保持同一份 PACK，运行以下命令。此固件不包含任何可执行页源。
 
 ```bash
-cd /home/lw/code/WillOS
+cd "$REPO"
 cd "$WCODE_BUILD_ROOT/will-code-esp32c61-miss"
 ```
 

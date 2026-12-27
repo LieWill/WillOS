@@ -9,7 +9,7 @@ C61 使用补丁版 ESP-IDF 6.1.1。开启 WILL_CODE_FAULT 和 WILL_CODE_TRAP �
 
 使用新版 willpack 重新生成目录及 trap.sha256。重新打包时先移除旧标记，写完页文件、目录及 layout.json 后最后发布校验清单。构建失败后必须重新打包成功才能使用该目录。每页末尾至少保留一个全零半字，跨页导入限于已声明的零加数控制转移。私有常量与函数同页。工具只能检查链接重定位，无法证明运行时拼接地址、间接指针或内联汇编安全。禁止跨页直接读取常量或向调用方泄漏私有常量地址。仅部署受信任的镜像。
 
-构建模式为 trap、trap-sweep、trap-radio、trap-miss。详见 [Agent 专项说明](../text/code/agent-trap.md)。实验开关默认关闭。代码与数据 PMA 联用、运行中换出返回地址、真实硬件多重映射及热调用结果均未验证。
+构建模式为 trap、trap-sweep、trap-radio、trap-miss。详见 [Agent 专项说明](../tests/code/agent-trap.md)。实验开关默认关闭。代码与数据 PMA 联用、运行中换出返回地址、真实硬件多重映射及热调用结果均未验证。
 
 ## 原 PMA 后端与通用存储机制
 

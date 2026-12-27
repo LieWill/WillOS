@@ -109,11 +109,11 @@ will_status_t update(will_wdsm_memory_t *memory, will_mem_ref_t ref) {
 
 ### 单板回归
 
-使用已打补丁的 SDK，在仓库根目录构建[单板测试](../text/pma/main/main.c)。
+使用已打补丁的 SDK，在仓库根目录构建[单板测试](../tests/pma/main/main.c)。
 
 ```sh
 b="$HOME/wp-board-build"
-idf.py -C text/pma -B "$b" -D IDF_TARGET=esp32c61 -D SDKCONFIG="$b/sdkconfig" \
+idf.py -C tests/pma -B "$b" -D IDF_TARGET=esp32c61 -D SDKCONFIG="$b/sdkconfig" \
     -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults' build
 ```
 
@@ -129,4 +129,4 @@ wcp_vmem_fault 只在一个模拟节点安装固定应用窗口。memfd 的内�
 
 will_vmem_run_pinned 在进入业务回调前取得本地所有权。每实例只允许一个固定作用域，期间拒绝迁出与释放。will_vmem_run 的按需缺页语义保持不变。业务任务退出后再销毁服务。
 
-在 menuconfig 中选择每次临界区复制上限（256、512 或 1024 B）。CONFIG_WILL_PMA_COPY_CHUNK 由该选项生成，默认 256 B。原先直接指定非默认值的配置需要重新选择。迁出直接分段写入 WCP 池。释放后每轮最多擦除 4096 B，完成整页同步前不能重用。保护恢复失败且能确认撤权时隔离该页，无法保证撤权时保留系统故障保护。text/pma 的双端回环用于验证内存和协议路径，不能测量无线中断延迟。
+在 menuconfig 中选择每次临界区复制上限（256、512 或 1024 B）。CONFIG_WILL_PMA_COPY_CHUNK 由该选项生成，默认 256 B。原先直接指定非默认值的配置需要重新选择。迁出直接分段写入 WCP 池。释放后每轮最多擦除 4096 B，完成整页同步前不能重用。保护恢复失败且能确认撤权时隔离该页，无法保证撤权时保留系统故障保护。tests/pma 的双端回环用于验证内存和协议路径，不能测量无线中断延迟。

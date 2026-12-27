@@ -5,3 +5,6 @@ managed_components/
 __pycache__/
 *.pyc
 wcp_local_profile.h
+
+# Local per-board experiment pairing data
+pair.h

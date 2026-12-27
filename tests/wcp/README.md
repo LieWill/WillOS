@@ -83,4 +83,4 @@ Linux 主机运行 `ctest --test-dir /tmp/willos-wcp-host -R 'local_heap|vmem_' 
 
 ## WDSM V2 专项回归
 
-沿用上面的主机构建目录，保持 WCP_SANITIZE=ON。使用 ctest --test-dir /tmp/willos-wcp-host -R '^wcp_v2_' --output-on-failure 运行专项测试，再去掉过滤器运行全套。覆盖发送池、分片缺失、重复数据、损坏数据、快照、排队超时、提交恢复、固定作用域和 256 KiB 迁移。PMA 真实撤权与缺页重试另在 text/pma 上板验证。
+沿用上面的主机构建目录，保持 WCP_SANITIZE=ON。使用 ctest --test-dir /tmp/willos-wcp-host -R '^wcp_v2_' --output-on-failure 运行专项测试，再去掉过滤器运行全套。覆盖发送池、分片缺失、重复数据、损坏数据、快照、排队超时、提交恢复、固定作用域和 256 KiB 迁移。PMA 真实撤权与缺页重试另在 tests/pma 上板验证。

@@ -12,7 +12,7 @@ foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rp
     list(APPEND core_sources ${sources})
 endforeach()
 list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
-add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../text/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
+add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../tests/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"

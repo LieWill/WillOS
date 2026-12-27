@@ -1,6 +1,6 @@
 # WillOS 实施状态
 
-任务编号以工作区的 main_plan.md 为准。仓库内早期 plans/ 文件保留历史编号。组件继续使用 firmware/components/ 布局。计划中的 will_comm 对应 will_net、will_protocol 和 will_rpc。will_cluster 对应 will_member 及其 WCP 会话和 will_txn 事务支持。
+下表是早期开发验收记录，任务编号和旧权证/写回术语仅用于历史追踪，不代表现行 API 或目录。详细早期规划已归档至 [历史设计与开发计划](archive/planning/README.md)。当前实现以 [项目说明](../README.md)、后续回归记录和 [内存模型](memory-model.md) 为准。
 
 | 任务 | 状态 | 证据或依赖 |
 | --- | --- | --- |
@@ -63,6 +63,12 @@ GCC 14.2 主机 ASan/UBSan 全量 101/101（含 ELF），重点七场景各重�
 混合场景排空总帧数降低 28.9%，业务完成时间降低 21.0%；单次无争用操作的业务路径阶段和完成时间未缩短。所有数字是模拟时钟与模型的有效数据吞吐，不是实际 ESP-NOW 性能。复现用例为 `serial_single_fetch`、`serial_single_move`、`serial_pressure`、`serial_runtime_pressure`。
 
 独立 GCC 主机 ASan/UBSan 回归 110/110（含官方 RV32 ELF），9 项重点场景各重复 20 次全部通过。覆盖聚合确认、单帧请求与分片响应、批量事务/读取、丢包、乱序、重复、超时及旧有持久化故障恢复；云环境因 ptrace 限制关闭 LSan。ESP-IDF v5.5.4 C61 默认固件和 WCP+集群+Quorum+100 ms 遥测配置均交叉编译；未烧录，真实射频与断电恢复仍待验证。
+
+## 2026-12-27 仓库整理
+
+本次不改变协议、架构、固件 API 或测试逻辑。去除重复任务索引、没有配置项的 Kconfig 和空目录占位，保留详细历史方案在 [历史规划](archive/planning/README.md)。原 `text/code`、`text/pma` 独立实验完整移入 `tests/code`、`tests/pma`，同步主机 CMake、实验构建脚本和文档路径。实机实验规程统一为可移植路径，仍保留 SDK 版本、历史判据与原始设计资料。
+
+独立检查确认 203 个源码、构建、测试、配置及工具文件无一缺失，201 个字节相同，另外两个只变更引用路径。主机 GCC 14.2 ASan/UBSan 全量 110/110（含官方 RV32 ELF，容器不支持 LSan），单信道模拟 96 KiB 混合负载仍为 369 ms 完成、371 ms 排空、246 帧。实际分页打包脚本执行成功，仓内 Markdown 相对链接及锚点检查无断链。官方原版 ESP-IDF v5.5.4（固定子模块）ESP32-C61 两套全新交叉构建均通过：默认本地 BIN 232784 B，启用 WCP、集群、Quorum、100 ms 遥测 BIN 816336 B，均与整理前大小一致。未烧录，不将构建或模拟当作实际无线、掉电恢复或实验硬件验证。
 
 ## 复现
 

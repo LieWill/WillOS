@@ -2,7 +2,7 @@
 
 > 共享异常页实验优先执行 [Trap Page 专项说明](agent-trap.md) 的 T 组。以下 mcause=1 和每轮重新缺页的判据仅适用于原 PMA 配置。
 
-请复制下方模板，填写为一份可独立阅读的 Markdown 报告。默认保存到 D:\document\Obsidian\分布式操作系统\WillOS-WCODE-测试结果-YYYYMMDD-HHmm.md。最后把完整报告交给用户，用户会将它原样发给开发 Agent 复核。
+请复制下方模板，填写为一份可独立阅读的 Markdown 报告。保存到仓库外的实验记录目录，建议文件名 WillOS-WCODE-测试结果-YYYYMMDD-HHmm.md。保留完整报告供复核。
 
 - 每个用例只能填写 PASS、FAIL、BLOCKED、NOT_RUN 之一。PASS 必须有实测值和证据，FAIL 必须有实际与预期差异，BLOCKED 必须给出阻塞原因，NOT_RUN 说明未执行原因。不得省略失败和未测项。
 - 主机模拟、交叉编译、C61 单板、双板无线、双 C61 分开判断。出现 panic、错误代码执行、损坏副本通过验证或未授权写入时立即标记对应项目 FAIL。
