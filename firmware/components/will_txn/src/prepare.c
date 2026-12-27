@@ -49,6 +49,9 @@ will_wcp_status_t will_txn_request(will_txn_t *txn, will_page_id_t page,
                          .next = next,
                          .record = {++txn->sequence, view->version, request_id,
                                     requester, WILL_TXN_PREPARING},
+                         .direct = txn->direct_capable && bytes && owner &&
+                                   txn->entries[page].owner &&
+                                   txn->entries[page].owner != txn->local,
                          .voters = voters,
                          .votes = will_member_bit(txn->local),
                          .deadline = now + timeout};
@@ -61,7 +64,7 @@ will_wcp_status_t will_txn_request(will_txn_t *txn, will_page_id_t page,
     will_wcp_write_le(data, view->version, 4);
     will_wcp_write_le(data + 4, expected, 4);
     data[8] = page;
-    data[9] = owner;
+    data[9] = owner | (slot->direct ? TXN_DIRECT : 0);
     will_wcp_write_le(data + 10, ownership, 4);
     will_wcp_write_le(data + 14, bytes, 4);
     will_wcp_write_le(data + 18, timeout, 4);
@@ -98,7 +101,8 @@ will_wcp_status_t txn_send_vote(txn_slot_t *slot) {
 static bool prepare(will_txn_t *txn, const will_wcp_message_t *msg, bool defer) {
     if (msg->length != 27 || msg->transaction <= txn->snapshot_sequence)
         return false;
-    uint8_t page = msg->data[8], owner = msg->data[9];
+    uint8_t page = msg->data[8], owner = msg->data[9] & ~TXN_DIRECT;
+    bool direct = (msg->data[9] & TXN_DIRECT) != 0;
     if (!will_txn_page_valid(page) ||
         msg->transaction <= txn->records[page].sequence)
         return false;
@@ -110,12 +114,15 @@ static bool prepare(will_txn_t *txn, const will_wcp_message_t *msg, bool defer) 
         !txn_plan(txn, page, owner, expected, will_wcp_read_le(msg->data + 10, 4),
                   will_wcp_read_le(msg->data + 14, 4), &next))
         return false;
+    if (direct && (!txn->direct_capable || !owner || !next.bytes ||
+                   !txn->entries[page].owner || txn->entries[page].owner == txn->config.master))
+        return false;
     uint8_t requester = msg->data[22];
     uint32_t request_id = will_wcp_read_le(msg->data + 23, 4);
     uint32_t version = will_txn_view(txn)->version;
     txn_slot_t *slot = txn_by_sequence(txn, msg->transaction);
     if (slot) {
-        if (slot->page != page || slot->record.state != WILL_TXN_PREPARING ||
+        if (slot->direct != direct || slot->page != page || slot->record.state != WILL_TXN_PREPARING ||
             slot->record.version != version || slot->record.requester != requester ||
             slot->record.request_id != request_id || slot->next.owner != next.owner ||
             slot->next.bytes != next.bytes || slot->next.generation != next.generation ||
@@ -129,6 +136,7 @@ static bool prepare(will_txn_t *txn, const will_wcp_message_t *msg, bool defer) 
             txn->sequence = msg->transaction;
         *slot = (txn_slot_t){.txn = txn,
                              .page = page,
+                             .direct = direct,
                              .next = next,
                              .record = {msg->transaction, version, request_id, requester,
                                         WILL_TXN_PREPARING},
@@ -172,6 +180,8 @@ bool txn_vote(will_txn_t *txn, const will_wcp_message_t *msg) {
         slot->record.version != will_txn_view(txn)->version || !(slot->voters & peer) ||
         (slot->prepare_pending & peer))
         return false;
+    if (slot->direct && slot->next.owner == msg->peer)
+        txn->fanout_retry = 0; /* Open the prepared-source gate immediately. */
     slot->votes |= peer;
     will_wcp_confirm(txn->net, slot->links[msg->peer].ticket);
     return true;

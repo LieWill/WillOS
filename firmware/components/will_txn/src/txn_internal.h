@@ -4,7 +4,7 @@
 #include <string.h>
 
 typedef struct txn_slot txn_slot_t;
-enum { TXN_BATCH_CONTEXTS = 8 };
+enum { TXN_BATCH_CONTEXTS = 8, TXN_DIRECT = 0x80 };
 typedef struct {
     will_txn_t *txn;
     uint32_t ticket, version;
@@ -38,7 +38,7 @@ struct txn_slot {
     uint8_t page, voters, votes, prepare_pending, notify_pending, peer_cursor, batch_decisions;
     bool vote_pending;
     uint8_t prepare_body[27];
-    bool staged, failed;
+    bool staged, failed, direct;
 };
 struct will_txn {
     will_wcp_t *net;
@@ -47,6 +47,7 @@ struct will_txn {
     will_txn_store_ops_t store;
     will_txn_participant_t participant;
     uint8_t layout[WILL_MEMBER_LAYOUT_BYTES];
+    bool direct_capable;
     bool layout_bound, store_ready, store_attempted, use_store, storage_failed;
     uint64_t store_sequence, commit_us;
     will_resource_t entries[WILL_TXN_RESOURCES];

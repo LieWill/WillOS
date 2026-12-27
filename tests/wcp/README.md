@@ -23,12 +23,15 @@ ctest --test-dir /tmp/willos-wcp-host --output-on-failure
 - `txn_fanout` / `gaddr_pressure`：八节点并发控制面及两条地址调用在 P0 满载后等待和复核；`txn_store_group` 验证原子组提交、旧 WAL 升级、故障前后恢复与快照轮换。
 - 时间输出为虚拟总线模拟时间，并非实际 C61 无线时延。
 
-v6 单信道模型：`ctest --test-dir /tmp/willos-wcp-host -R 'wcp_serial_(single_fetch|single_move|pressure|runtime_pressure)$' -V`。全局固定 6 Mbps，按帧长度计占用，加每帧假定 0.2 ms、按 1 ms 上取整；一次仅一帧在途，节点轮转获信道，关闭碰撞与逻辑时隙。记录业务完成和 ACK 排空、总物理帧、线字节、重传、有效数据、逐消息类型计数。它是理想化模拟，不能替代真机 MAC/射频/Flash 测试。新增 `ack_batch`、`txn_batch`、`txn_batch_fault`、`fetch_batch`、`rpc_rounds` 回归减帧及故障恢复边界。
+单信道模型：`ctest --test-dir /tmp/willos-wcp-host -R 'wcp_serial_(single_fetch|single_move|pressure|runtime_pressure)$' -V`。全局固定 6 Mbps，按帧长度计占用，加每帧假定 0.2 ms、按 1 ms 上取整；一次仅一帧在途，节点轮转获信道，关闭碰撞与逻辑时隙。记录业务完成和 ACK 排空、总物理帧、线字节、重传、有效数据、逐消息类型计数。它是理想化模拟，不能替代真机 MAC/射频/Flash 测试。新增 `ack_batch`、`txn_batch`、`txn_batch_fault`、`fetch_batch`、`rpc_rounds` 回归减帧及故障恢复边界。
 
 | 例程 | 预期行为 |
 | --- | --- |
 | `wcp_star2`、`wcp_star4`、`wcp_star8` | 在全连接网络上运行板级主从自测，所有节点依次看到资源分配、释放和 PASS |
 | `wcp_cluster`、`wcp_cluster8` | 2 号为主节点，分别带 2 和 7 个从节点，验证冲突、缺票、撤销、写入失败、分区、重启、旧视图拒绝与快照追赶 |
+| `wcp_distributed_alloc`、`wcp_pool256` | 不同节点优先选不同页；256 页满后释放低地址，其他节点能回绕选页 |
+| `wcp_direct_fence`、`wcp_direct_batch_gate` | 目标业务票缺失时不发给源复制授权；不同页即使合批也分别受限 |
+| `wcp_direct_reorder`、`wcp_direct_vote` | 延迟/重复准备不重复生效；即使已收到 READY 也不可以少票提交 |
 | `wcp_codec` | 还原线格式字段；拒绝短帧、错版本和非法字段 |
 | `wcp_pair` | 丢两个确认仍只执行一次；离线/重入网拒绝旧报文；全丢明确超时；队列满可检测并可取消 |
 | `wcp_four` | 4 节点，worker 之间直连；8192 字节乱序、重复和缺片恢复，P0 先完成 |

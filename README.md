@@ -2,7 +2,7 @@
 
 **面向资源受限嵌入式设备的轻量级分布式计算与控制系统**
 
-WillOS 基于 ESP-IDF / FreeRTOS，为 ESP32-C61（目标模组 N8R2）提供统一的全局逻辑地址、可迁移所有权的分布式共享内存（WDSM）、代码目录和远程线程服务。节点通过自定义的 **WillOS Communication Protocol (WCP v6)** 在 ESP-NOW 上直接通信，不依赖 IP 路由器。
+WillOS 基于 ESP-IDF / FreeRTOS，为 ESP32-C61（目标模组 N8R2）提供统一的全局逻辑地址、可迁移所有权的分布式共享内存（WDSM）、代码目录和远程线程服务。节点通过自定义的 **WillOS Communication Protocol (WCP v7)** 在 ESP-NOW 上直接通信，不依赖 IP 路由器。
 
 当前集群采用配置指定的单领导者协调、节点间直连的数据面。支持 1 个本地节点或最多 8 个集群节点（含领导者），所有节点使用同一套源代码，分别配置角色、节点 ID、MAC 地址和密钥。
 
@@ -37,7 +37,7 @@ flowchart TD
     DSM --> RPC["will_rpc · 请求 / 重放"]
     CODE --> RPC
     TH --> RPC
-    RPC --> NET["will_net / will_protocol · WCP v6"]
+    RPC --> NET["will_net / will_protocol · WCP v7"]
     MEM --> NET
     NET --> RADIO["ESP-NOW · 单共享无线信道"]
 ```
@@ -163,7 +163,9 @@ idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluste
 
 ## 单无线信道模拟结果
 
-相同 8 节点模型、3 次 4 KiB 迁移及 21 次 4 KiB Fetch 两版均验证 96 KiB 数据正确。WCP v6 相比基线 `a4610a1`：
+当前 WCP v7：普通页池先由目标预留，领导者再以源的 PREPARE 一并授权复制。所有参与者仍需投票，目标 READY 和成功持久化后才转权。与 `e957774` 在相同模拟器比较，第三方 4 KiB 迁移完成时间从 45 降至 40 ms（排空帧 45→43），混合 96 KiB 从 369 降至 362 ms（246→240 帧）。不是无线实测。[分配、迁移与测量细节](docs/memory-model.md#页选择与迁移开销)。
+
+以下为历史 v6 对比：相同 8 节点模型、3 次 4 KiB 迁移及 21 次 4 KiB Fetch 两版均验证 96 KiB 数据正确。WCP v6 相比基线 `a4610a1`：
 
 | 指标 | v5 基线 | v6 |
 | --- | ---: | ---: |
@@ -185,7 +187,7 @@ ctest --test-dir /tmp/willos-host -R 'wcp_serial_(single_fetch|single_move|press
 
 普通固件工具链已由 ESP-IDF v5.5.4 迁至 v6.1.1。此次 SDK 迁移保留 WillOS WCP v6 线格式和目录 WAL 格式；带有旧 NVS 加密部署的设备应核对并保留原密钥保护方案（IDF v6 对部分支持 HMAC 的 SoC 修改了默认 NVS 加密方案）。大版本升级时应重新构建完整的引导程序、分区表和应用，实际升级前备份应用数据和配置，不跨版本直接复用旧构建产物。
 
-WCP v6 与 v5 线格式不兼容，**全集群须协调升级**。本版不改变上一版 WAL 持久化格式；历史目录升级及恢复限制见 [事务存储说明](firmware/components/will_txn/README.md)。升级前备份应用数据，保留配置与 NVS 启动代次，不直接清空 NVS 或单独混用旧固件。
+当前 WCP v7 与 v6 线格式不兼容，**全集群须协调升级**。本版不改变上一版 WAL 持久化格式；历史目录升级及恢复限制见 [事务存储说明](firmware/components/will_txn/README.md)。升级前备份应用数据，保留配置与 NVS 启动代次，不直接清空 NVS 或单独混用旧固件。
 
 | 主题 | 文档 |
 | --- | --- |

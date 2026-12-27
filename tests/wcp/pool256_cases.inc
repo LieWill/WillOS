@@ -99,6 +99,18 @@ static void test_pool256(void) {
     assert(will_mem_read(a, refs[255], 0, dest, 1) == WILL_ERR_STALE);
     assert(will_mem_read(a, excess, 0, dest, sizeof(dest)) == WILL_OK);
     for (unsigned j = 0; j < sizeof(dest); ++j) assert(!dest[j]);
+    /* Node 2 normally starts at 32: with only page 0 free, it must wrap. */
+    done = (address_result_t){0};
+    assert(will_mem_free(a, refs[0], 2000, pool_done, &done) == WILL_OK);
+    advance(300);
+    assert(done.calls == 1 && done.status == WILL_OK);
+    done = (address_result_t){0};
+    assert(will_mem_alloc(b, 4096, &excess, 2000, pool_done, &done) == WILL_OK);
+    advance(300);
+    assert(done.calls == 1 && done.status == WILL_OK &&
+           excess.address == refs[0].address && excess.generation != refs[0].generation);
+    assert(will_mem_read(b, excess, 0, dest, sizeof(dest)) == WILL_OK);
+    for (unsigned j = 0; j < sizeof(dest); ++j) assert(!dest[j]);
     printf("pool256: backing_bytes=%u allocated_pages=%u resident_pages=%u dirty_pages=%u local_pass_misses=%llu local_pass_hits=%llu local_tx_frames=0\n",
         256*4096u, after.allocated_pages, after.resident_pages, after.dirty_pages,
         (unsigned long long)(after.segment_misses-before.segment_misses),

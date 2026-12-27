@@ -111,7 +111,21 @@ bool will_txn_participant(will_txn_t *txn, const will_txn_participant_t *hooks) 
         }
         txn->participant = (will_txn_participant_t){0};
     }
+    txn->direct_capable = false;
     return true;
+}
+
+bool will_txn_direct_participant(will_txn_t *txn, const will_txn_participant_t *hooks) {
+    if (!hooks || !will_txn_participant(txn, hooks))
+        return false;
+    txn->direct_capable = true;
+    return true;
+}
+
+bool will_txn_direct_move(const will_txn_t *txn, uint32_t sequence, will_page_id_t page) {
+    const txn_slot_t *s = txn && will_txn_page_valid(page) ? txn_by_page(txn, page) : NULL;
+    return s && s->direct && s->record.state == WILL_TXN_PREPARING &&
+           s->record.sequence == sequence;
 }
 
 bool txn_stage(txn_slot_t *slot) {

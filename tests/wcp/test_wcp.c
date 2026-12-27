@@ -51,7 +51,8 @@ static bool serial_model;
 static uint64_t air_until, air_busy, air_frames, air_bytes;
 static uint64_t air_types[WILL_WCP_TYPE_COUNT], air_type_bytes[WILL_WCP_TYPE_COUNT];
 static uint64_t air_first[WILL_WCP_TYPE_COUNT], air_last[WILL_WCP_TYPE_COUNT];
-static bool trace_move;
+static bool trace_move, delay_source_prepare, hold_third_vote;
+static unsigned target_votes, source_votes, source_prepares;
 static unsigned traffic, data_frames, failure_messages;
 static bool fail_sync, fail_reopen;
 static int missing_fragment = -1;
@@ -150,12 +151,19 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     if (length > max_bytes)
         max_bytes = length;
     assert(h.src == node->id && h.dst == address[5]);
+    if (trace_move && h.type == WILL_WCP_PREPARE && h.dst == 1)
+        ++source_prepares;
     if (trace_move && h.type == WILL_WCP_MOVE_TRANSFER) {
-        assert(h.src == master && h.dst == 1 && (h.flags & 3) == WILL_WCP_P0);
+        assert(h.src == master && h.dst == 1 &&
+               (h.flags & 3) == WILL_WCP_P0);
         ++transfers;
     }
+    if (trace_move && h.type == WILL_WCP_VOTE) {
+        target_votes += h.src == 3;
+        source_votes += h.src == 1;
+    }
     if (trace_move && h.type == WILL_WCP_MOVE_DATA) {
-        assert(transfers && h.src == 1 && h.dst == 3 &&
+        assert((managed_page == 4096 ? source_prepares : transfers) && h.src == 1 && h.dst == 3 &&
                (h.flags & 3) == (managed_page > 4096 ? WILL_WCP_P2 : WILL_WCP_P1));
         batches += h.fragment == 0;
         ++fragments[h.fragment];
@@ -166,6 +174,9 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
                (h.flags & 3) == WILL_WCP_P0);
         ++ready_reports;
     }
+    if (hold_third_vote && h.src == 3 &&
+        (h.type == WILL_WCP_VOTE || h.type == WILL_WCP_VOTE_BATCH))
+        return WILL_WCP_OK;
     if (isolated == h.src || isolated == h.dst ||
         (h.type == WILL_WCP_VIEW && h.dst == block_view_to))
         return WILL_WCP_OK;
@@ -189,6 +200,8 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     memcpy(p->data, data, length);
     if (h.count > 1 && h.fragment == delay_fragment)
         p->due += 27;
+    if (delay_source_prepare && h.type == WILL_WCP_PREPARE && h.dst == 1)
+        p->due += 23;
     if (h.type == WILL_WCP_ECHO && h.count == 1)
         saved = *p;
     if (h.type == duplicate_type && h.fragment == 0) {
@@ -355,7 +368,9 @@ static void test_codec(void) {
            data[11] == 0x90);
     will_wcp_header_t decoded;
     assert(will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    assert(data[2] == 6);
+    assert(data[2] == 7);
+    data[2] = 6;
+    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 5;
     assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 4;
@@ -1038,6 +1053,10 @@ static void managed_done(will_status_t status, will_page_id_t page, void *ctx) {
     assert(page == 0);
     memory_done(status, ctx);
 }
+static void node_two_done(will_status_t status, will_page_id_t page, void *ctx) {
+    assert(page == 32);
+    memory_done(status, ctx);
+}
 static void managed_node(uint8_t id, uint64_t epoch) {
     cluster_node(id, epoch);
     node_t *node = &nodes[id];
@@ -1563,8 +1582,8 @@ static void test_vmem(const char *name) {
 static void test_managed(const char *scenario) {
     bool direct = !strcmp(scenario, "move_direct");
     bool retry = !strcmp(scenario, "move_retry");
-    if (direct)
-        managed_page = 8192;
+    if (direct || !strcmp(scenario, "move_transfer_loss"))
+        managed_page = 8192; /* Non-pool path still uses MOVE_TRANSFER. */
     master = 2;
     size = 4;
     for (uint8_t id = 1; id <= size; id++)
@@ -1643,7 +1662,11 @@ static void test_managed(const char *scenario) {
     address_result_t other = {0};
     if (race)
         assert(will_mem_acquire(c, ref, 3500, managed_done, &other) == WILL_OK);
-    advance(12);
+    /* Do not expect source fencing before its PREPARE. The target may
+     * already have reserved RAM while the source is still the sole writer. */
+    for (unsigned elapsed = 0; elapsed < 100 &&
+         will_txn_page_state(nodes[1].txn, 0) != WILL_TXN_PREPARING; ++elapsed)
+        advance(1);
     will_page_entry_t e;
     assert(will_gaddr_query(nodes[1].addresses, 0, &e) == WILL_OK &&
            e.state == WILL_PAGE_MIGRATING);
@@ -1678,7 +1701,7 @@ static void test_managed(const char *scenario) {
         assert(payload == length + 2 * 20);
     }
     if (retry) {
-        assert(!drops && transfers == 1 && ready_reports == 1 &&
+        assert(!drops && transfers == 0 && ready_reports == 1 &&
                fragments[0] == 2);
         for (unsigned i = 1; i < 22; i++)
             assert(fragments[i] == 1);
@@ -1720,12 +1743,13 @@ static void test_managed(const char *scenario) {
     assert(will_gaddr_query(nodes[1].addresses, 0, &e) == WILL_OK &&
            e.state == WILL_PAGE_FREE && e.generation == 2);
     will_mem_ref_t newer;
-    assert(will_mem_alloc(c, 1, &newer, 1000, managed_done, &result) ==
+    /* Node 1 starts at page zero. Force reuse to exercise stale references. */
+    assert(will_mem_alloc(a, 1, &newer, 1000, managed_done, &result) ==
            WILL_OK);
     advance(200);
     assert(newer.address == ref.address && newer.generation == 3);
     assert(will_mem_read(c, ref, 0, &v, 1) == WILL_ERR_STALE);
-    assert(will_mem_read(c, newer, 0, &v, 1) == WILL_OK && v == 0);
+    assert(will_mem_read(a, newer, 0, &v, 1) == WILL_OK && v == 0);
 }
 
 static void test_request_clock(bool pause_master) {
@@ -2056,7 +2080,7 @@ static void test_runtime(void) {
     will_wdsm_memory_t *owner=will_runtime_memory(nodes[2].runtime);
     address_result_t allocated={0};
     will_mem_ref_t ref;
-    assert(!will_mem_alloc(owner,4096,&ref,1000,managed_done,&allocated));
+    assert(!will_mem_alloc(owner,4096,&ref,1000,node_two_done,&allocated));
     advance(300);
     assert(allocated.calls==1 && allocated.status==WILL_OK);
     unsigned calls=0;
@@ -2130,6 +2154,8 @@ void test_pma_transport(void);
 #include "directory256_cases.inc"
 #include "pool256_cases.inc"
 #include "wdsm_cases.inc"
+
+#include "ownership_gate_cases.inc"
 #include "profile_cases.inc"
 #include "fetch_pressure_cases.inc"
 #include "fanout_cases.inc"
@@ -2160,6 +2186,14 @@ int main(int argc, char **argv) {
         test_rpc_rounds();
     else if (!strcmp(argv[1], "profile"))
         test_profile();
+    else if (!strcmp(argv[1], "direct_batch_gate"))
+        test_direct_batch_gate();
+    else if (!strcmp(argv[1], "direct_fence"))
+        test_direct_fence();
+    else if (!strcmp(argv[1], "distributed_alloc"))
+        test_distributed_alloc();
+    else if (!strcmp(argv[1], "direct_vote") || !strcmp(argv[1], "direct_reorder"))
+        test_direct_vote(!strcmp(argv[1], "direct_reorder"));
     else if (!strcmp(argv[1], "wdsm_parallel"))
         test_wdsm_parallel();
     else if (!strcmp(argv[1], "serial_single_fetch") ||

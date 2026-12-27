@@ -53,7 +53,7 @@ static void test_runtime_replay_ready(void) {
     }
     address_result_t allocated = {0};
     will_mem_ref_t ref;
-    assert(will_mem_alloc(owner, 4096, &ref, 1000, managed_done, &allocated) ==
+    assert(will_mem_alloc(owner, 4096, &ref, 1000, node_two_done, &allocated) ==
            WILL_OK);
     advance(300);
     assert(allocated.calls == 1 && allocated.status == WILL_OK);

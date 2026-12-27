@@ -38,7 +38,7 @@ typedef struct {
     uint8_t page, source, session[SESSION];
     will_resource_t next;
     will_mm_extent_t staging;
-    bool authorized, ready, reported, told;
+    bool authorized, ready, reported, told, direct;
     uint8_t failed, backoff;
     uint32_t batch;
     uint64_t start, deadline, retry;
@@ -325,6 +325,10 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
                   .source = old.owner,
                   .next = next,
                   .staging = staging};
+    /* A flagged source PREPARE is sent only after staging at the new owner.
+     * It grants a copy to that owner, never a change of write authority. */
+    x->direct = will_txn_direct_move(m->txn, sequence, page);
+    x->authorized = x->direct;
     /* A worker-to-worker WCP frame carries both worker epochs. Bind it
      * to the coordinator boot and view as well, since sequences can restart. */
     will_write_le(x->session, view->epoch[memory_leader(m)], 8);
@@ -473,6 +477,8 @@ static will_wcp_status_t progress(void *ctx, uint32_t sequence, uint8_t page) {
         return WILL_WCP_OK;
     if (x->failed)
         return WILL_WCP_REJECTED;
+    if (x->direct)
+        return x->ready ? WILL_WCP_OK : WILL_WCP_BUSY;
     if (!x->authorized) {
         if (x->source != m->local) {
             will_wcp_status_t status = control(m, x, x->source, WILL_WCP_MOVE_TRANSFER);
@@ -685,7 +691,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         msg->length < SESSION || memcmp(msg->data, x->session, SESSION))
         return false;
     if (msg->type == WILL_WCP_MOVE_TRANSFER) {
-        if (msg->length != SESSION + 4 || msg->peer != memory_leader(m) || m->local != x->source)
+        if (x->direct || msg->length != SESSION + 4 || msg->peer != memory_leader(m) || m->local != x->source)
             return false;
         uint64_t end = memory_now(m) + will_read_le(msg->data + SESSION, 4);
         if (end < x->deadline)
@@ -825,7 +831,8 @@ bool ownership_start(will_wdsm_memory_t *m) {
     }
 #endif
     const will_txn_participant_t hooks = {m, prepare, progress, finish};
-    if (!will_txn_participant(m->txn, &hooks))
+    if (!(m->managed->pooled ? will_txn_direct_participant(m->txn, &hooks)
+                             : will_txn_participant(m->txn, &hooks)))
         goto fail;
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
         if (!will_wcp_register(m->net, types[i], receive, m)) {
@@ -904,7 +911,12 @@ will_status_t will_mem_alloc(will_wdsm_memory_t *m, uint32_t size, will_mem_ref_
 #ifdef CONFIG_WILL_PMA_BUDDY
     unsigned available = 0;
 #endif
-    for (unsigned i = 0; i < WILL_TXN_RESOURCES; i++) {
+    /* The 256-page pool has 16 software groups. Prefer a different pair
+     * per node, then wrap across the entire directory without a hard quota. */
+    unsigned start = m->managed->pooled
+        ? (m->local - 1u) * (WILL_TXN_RESOURCES / WILL_WCP_MAX_NODES) : 0;
+    for (unsigned step = 0; step < WILL_TXN_RESOURCES; step++) {
+        unsigned i = (start + step) % WILL_TXN_RESOURCES;
         will_page_entry_t entry;
         will_status_t status = will_gaddr_query(m->directory, i, &entry);
         if (status != WILL_OK)

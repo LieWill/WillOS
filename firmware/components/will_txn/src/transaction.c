@@ -412,6 +412,17 @@ static will_wcp_status_t enqueue_batch(will_txn_t *txn, txn_slot_t **slots,
     return rc;
 }
 
+/* Staging must exist before the source is allowed to copy. Count an
+ * actual participant vote (or the leader's local reservation), not an ACK.
+ * Gate both the single and batched paths, and leave all other votes free
+ * to overlap on the same radio. */
+static uint8_t prepare_eligible(const txn_slot_t *slot) {
+    uint8_t mask = slot->prepare_pending;
+    if (mask && slot->direct && !(slot->votes & will_member_bit(slot->next.owner)))
+        mask &= ~will_member_bit(slot->txn->entries[slot->page].owner);
+    return mask;
+}
+
 /* Only gather independently ready entries of the same view to the same
  * peer, using the same expiry budget. Never wait to fill a container. */
 static unsigned gather(will_txn_t *txn, txn_slot_t *first, uint8_t peer,
@@ -434,7 +445,7 @@ static unsigned gather(will_txn_t *txn, txn_slot_t *first, uint8_t peer,
             continue;
         if (votes ? slot->vote_pending
                   : prepares ? slot->record.state == WILL_TXN_PREPARING &&
-                               !slot->failed && (slot->prepare_pending & bit)
+                               !slot->failed && (prepare_eligible(slot) & bit)
                              : slot->notify_pending & bit)
             out[count++] = slot;
     }
@@ -499,7 +510,7 @@ static void fanout(will_txn_t *txn, uint64_t now) {
                 break;
             continue;
         }
-        uint8_t mask = slot->notify_pending ? slot->notify_pending : slot->prepare_pending;
+        uint8_t mask = slot->notify_pending ? slot->notify_pending : prepare_eligible(slot);
         for (unsigned p = 0; p < WILL_WCP_MAX_NODES && mask; ++p) {
             uint8_t peer = slot->peer_cursor++ % WILL_WCP_MAX_NODES + 1;
             uint8_t bit = will_member_bit(peer);

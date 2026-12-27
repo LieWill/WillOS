@@ -34,6 +34,10 @@ typedef struct {
     void (*finish)(void *, uint32_t sequence, uint8_t page, will_resource_t committed);
 } will_txn_participant_t;
 bool will_txn_participant(will_txn_t *, const will_txn_participant_t *);
+/* Opt in only for WDSM participants that implement the direct transfer
+ * protocol. The source PREPARE also carries a copy grant. */
+bool will_txn_direct_participant(will_txn_t *, const will_txn_participant_t *);
+bool will_txn_direct_move(const will_txn_t *, uint32_t sequence, will_page_id_t page);
 will_wcp_status_t will_txn_change(will_txn_t *, will_page_id_t page, uint8_t owner,
                                   uint32_t generation, uint32_t ownership,
                                   uint32_t bytes, uint32_t timeout_ms);
