@@ -6,14 +6,22 @@ _Static_assert(12 + WILL_TXN_STORE_SIZE <= WILL_MEMBER_SNAPSHOT_MAX,
 enum {
     ENTRY_BYTES = 13,
     STORE_VERSION = 1,
+    WAL_GROUP_VERSION = 2,
+    WAL_GROUP_MAX = 3,
     STORE_SEQUENCE = 1 + WILL_MEMBER_LAYOUT_BYTES,
     STORE_HEADER = STORE_SEQUENCE + 8,
     STORE_CHECKSUM = 4,
     SNAPSHOT_PERIOD = 8,
     WAL_SLOTS = 2 * SNAPSHOT_PERIOD,
-    WAL_BYTES = STORE_HEADER + 1 + ENTRY_BYTES + STORE_CHECKSUM,
+    WAL_CHANGE_BYTES = 1 + ENTRY_BYTES,
+    WAL_BYTES = STORE_HEADER + WAL_CHANGE_BYTES + STORE_CHECKSUM,
+    WAL_GROUP_BYTES = STORE_HEADER + 1 + WAL_GROUP_MAX * WAL_CHANGE_BYTES +
+                      STORE_CHECKSUM,
     SNAPSHOT_BYTES = STORE_HEADER + WILL_TXN_STORE_SIZE + STORE_CHECKSUM
 };
+
+_Static_assert((unsigned)WILL_TXN_MAX_IN_FLIGHT <= WAL_GROUP_MAX, "WAL group too small");
+_Static_assert(WAL_GROUP_BYTES <= SNAPSHOT_BYTES, "WAL group exceeds recovery buffer");
 
 static const char *const snapshots[] = {"snap_a", "snap_b"};
 static const char *const wal_keys[WAL_SLOTS] = {
@@ -72,16 +80,17 @@ static uint32_t checksum(const uint8_t *data, size_t size) {
     return ~crc;
 }
 
-static bool valid_record(const uint8_t *record, size_t length, size_t expected) {
-    return length == expected && record[0] == STORE_VERSION &&
+static bool valid_record(const uint8_t *record, size_t length, size_t expected,
+                         uint8_t version) {
+    return length == expected && record[0] == version &&
            will_wcp_read_le(record + length - STORE_CHECKSUM, STORE_CHECKSUM) ==
                checksum(record, length - STORE_CHECKSUM);
 }
 
 static bool write_record(will_txn_t *txn, const char *key, uint8_t *record,
-                         size_t size, uint64_t sequence) {
+                         size_t size, uint64_t sequence, uint8_t version) {
     const will_txn_store_ops_t *store = &txn->store;
-    record[0] = STORE_VERSION;
+    record[0] = version;
     memcpy(record + 1, txn->layout, WILL_MEMBER_LAYOUT_BYTES);
     will_wcp_write_le(record + STORE_SEQUENCE, sequence, 8);
     size_t checksum_offset = size - STORE_CHECKSUM;
@@ -117,7 +126,7 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
             continue;
         if (result != WILL_TXN_STORE_OK)
             return false;
-        if (!valid_record(record, length, SNAPSHOT_BYTES)) {
+        if (!valid_record(record, length, SNAPSHOT_BYTES, STORE_VERSION)) {
             bad_slots |= 1u << slot;
             /* A damaged snapshot cannot supply directory data, but a
              * recognizable first B header constrains the bootstrap case. */
@@ -153,24 +162,43 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
             return false;
     }
     uint64_t versions[WAL_SLOTS] = {0};
-    uint8_t changes[WAL_SLOTS][1 + ENTRY_BYTES];
+    uint8_t counts[WAL_SLOTS] = {0};
+    uint8_t changes[WAL_SLOTS][WAL_GROUP_MAX][WAL_CHANGE_BYTES];
     uint64_t latest = sequence;
     for (unsigned slot = 0; slot < WAL_SLOTS; ++slot) {
-        size_t length = WAL_BYTES;
+        size_t length = WAL_GROUP_BYTES;
         will_txn_store_result_t result =
             store->read(store->ctx, wal_keys[slot], record, &length);
         if (result == WILL_TXN_STORE_MISSING)
             continue;
-        if (result != WILL_TXN_STORE_OK ||
-            !valid_record(record, length, WAL_BYTES) ||
+        if (result != WILL_TXN_STORE_OK || length < WAL_BYTES ||
             memcmp(record + 1, layout, WILL_MEMBER_LAYOUT_BYTES))
             return false;
-        uint64_t saved = will_wcp_read_le(record + STORE_SEQUENCE, 8);
-        if (!saved || wal_index(saved) != slot ||
-            record[STORE_HEADER] >= WILL_TXN_RESOURCES)
+        const uint8_t *body = record + STORE_HEADER;
+        unsigned count = 1;
+        if (record[0] == WAL_GROUP_VERSION) {
+            count = *body++;
+            if (count < 2 || count > WAL_GROUP_MAX ||
+                !valid_record(record, length,
+                              STORE_HEADER + 1 + count * WAL_CHANGE_BYTES +
+                                  STORE_CHECKSUM, WAL_GROUP_VERSION))
+                return false;
+        } else if (!valid_record(record, length, WAL_BYTES, STORE_VERSION)) {
             return false;
+        }
+        uint64_t saved = will_wcp_read_le(record + STORE_SEQUENCE, 8);
+        if (!saved || wal_index(saved) != slot)
+            return false;
+        unsigned seen = 0;
+        for (unsigned i = 0; i < count; ++i, body += WAL_CHANGE_BYTES) {
+            uint8_t page = body[0];
+            if (page >= WILL_TXN_RESOURCES || (seen & (1u << page)))
+                return false;
+            seen |= 1u << page;
+            memcpy(changes[slot][i], body, WAL_CHANGE_BYTES);
+        }
         versions[slot] = saved;
-        memcpy(changes[slot], record + STORE_HEADER, sizeof(changes[slot]));
+        counts[slot] = count;
         if (saved > latest)
             latest = saved;
     }
@@ -185,18 +213,21 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
         unsigned slot = wal_index(++sequence);
         if (versions[slot] != sequence)
             return false;
-        uint8_t page = changes[slot][0];
-        will_resource_t old = entries[page];
-        will_resource_t next;
-        if (!decode_entry(txn->config.roster, changes[slot] + 1, old, &next) ||
-            next.owner == old.owner ||
-            (next.owner && old.owner
-                 ? next.generation != old.generation ||
-                       next.ownership - old.ownership != 1
-                 : next.generation - old.generation != 1 ||
-                       next.ownership != (next.owner && next.bytes)))
-            return false;
-        entries[page] = next;
+        for (unsigned i = 0; i < counts[slot]; ++i) {
+            const uint8_t *change = changes[slot][i];
+            uint8_t page = change[0];
+            will_resource_t old = entries[page];
+            will_resource_t next;
+            if (!decode_entry(txn->config.roster, change + 1, old, &next) ||
+                next.owner == old.owner ||
+                (next.owner && old.owner
+                     ? next.generation != old.generation ||
+                           next.ownership - old.ownership != 1
+                     : next.generation - old.generation != 1 ||
+                           next.ownership != (next.owner && next.bytes)))
+                return false;
+            entries[page] = next;
+        }
     }
     memcpy(txn->entries, entries, sizeof(entries));
     txn->store_sequence = latest;
@@ -216,7 +247,18 @@ bool txn_load(will_txn_t *txn, const uint8_t *layout) {
             decode(txn->config.roster, txn->entries, data));
 }
 
-bool txn_save(will_txn_t *txn, uint8_t page, will_resource_t previous) {
+bool txn_save_batch(will_txn_t *txn, const uint8_t *pages,
+                    const will_resource_t *previous, unsigned count) {
+    if (txn->storage_failed)
+        return false;
+    unsigned seen = 0;
+    if (!count || count > WAL_GROUP_MAX || !pages || !previous)
+        goto failed;
+    for (unsigned i = 0; i < count; ++i) {
+        if (pages[i] >= WILL_TXN_RESOURCES || (seen & (1u << pages[i])))
+            goto failed;
+        seen |= 1u << pages[i];
+    }
     if (!txn->use_store) {
         if (!txn->config.save)
             return true;
@@ -224,37 +266,47 @@ bool txn_save(will_txn_t *txn, uint8_t page, will_resource_t previous) {
         encode(txn, data);
         return txn->config.save(txn->config.ctx, data, sizeof(data));
     }
-    if (txn->storage_failed)
-        return false;
     uint64_t sequence = txn->store_sequence;
-    if (sequence == UINT64_MAX) {
-        txn->storage_failed = true;
-        return false;
-    }
-    /* Retain two snapshot periods of WAL so the alternate snapshot can replay
-     * subsequent changes. Each commit changes a single record. */
+    if (sequence == UINT64_MAX)
+        goto failed;
+    /* Retain two snapshot periods of WAL. The snapshot must exclude every
+     * tentative change in this batch; only the following atomic WAL group
+     * publishes them. Sequence counts durable groups, not page decisions. */
     if (sequence && !(sequence % SNAPSHOT_PERIOD)) {
         uint8_t snapshot[SNAPSHOT_BYTES];
         encode(txn, snapshot + STORE_HEADER);
-        encode_entry(snapshot + STORE_HEADER + page * ENTRY_BYTES, previous);
+        for (unsigned i = 0; i < count; ++i)
+            encode_entry(snapshot + STORE_HEADER + pages[i] * ENTRY_BYTES,
+                         previous[i]);
         unsigned slot = (sequence / SNAPSHOT_PERIOD) % 2;
         if (!write_record(txn, snapshots[slot], snapshot, sizeof(snapshot),
-                          sequence)) {
-            txn->storage_failed = true;
-            return false;
-        }
+                          sequence, STORE_VERSION))
+            goto failed;
     }
-    uint8_t record[WAL_BYTES];
-    record[STORE_HEADER] = page;
-    encode_entry(record + STORE_HEADER + 1, txn->entries[page]);
+    uint8_t record[WAL_GROUP_BYTES];
+    uint8_t *body = record + STORE_HEADER;
+    if (count > 1)
+        *body++ = count;
+    for (unsigned i = 0; i < count; ++i) {
+        *body++ = pages[i];
+        encode_entry(body, txn->entries[pages[i]]);
+        body += ENTRY_BYTES;
+    }
     ++sequence;
-    if (!write_record(txn, wal_keys[wal_index(sequence)], record, sizeof(record),
-                      sequence)) {
-        txn->storage_failed = true;
-        return false;
-    }
+    if (!write_record(txn, wal_keys[wal_index(sequence)], record,
+                      (size_t)(body - record) + STORE_CHECKSUM, sequence,
+                      count == 1 ? STORE_VERSION : WAL_GROUP_VERSION))
+        goto failed;
     txn->store_sequence = sequence;
     return true;
+
+failed:
+    txn->storage_failed = true;
+    return false;
+}
+
+bool txn_save(will_txn_t *txn, uint8_t page, will_resource_t previous) {
+    return txn_save_batch(txn, &page, &previous, 1);
 }
 
 will_txn_t *will_txn_create_with_store(will_wcp_t *net,

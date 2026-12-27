@@ -33,8 +33,8 @@ endif()
 enable_testing()
 foreach(scenario
         profile radio_drain
-        wdsm_parallel
-        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready txn_store txn_store_fault txn_store_bootstrap
+        wdsm_parallel wdsm_pressure wdsm_runtime_pressure fetch_pressure fetch_backpressure txn_fanout gaddr_pressure
+        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready txn_store txn_store_fault txn_store_bootstrap txn_store_group
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full

@@ -11,7 +11,8 @@ typedef struct {
     will_page_id_t page;
     uint16_t timeout;
     will_addr_op_t op;
-    uint64_t arrived;
+    uint64_t arrived, retry_at;
+    uint32_t retry_progress;
     bool queued, reply, active;
     will_status_t result;
 } page_request_t;
@@ -24,7 +25,7 @@ typedef struct {
     page_request_t pending;
     will_gaddr_done_t done;
     void *done_ctx;
-    bool completed;
+    bool completed, send_pending;
 } gaddr_call_t;
 
 struct will_gaddr_space {

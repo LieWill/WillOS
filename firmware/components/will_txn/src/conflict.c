@@ -1,7 +1,7 @@
 #include "txn_internal.h"
 
 static bool busy(const txn_slot_t *slot) {
-    if (slot->record.state == WILL_TXN_PREPARING)
+    if (slot->notify_pending || slot->record.state == WILL_TXN_PREPARING)
         return true;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
         if (slot->links[id].ticket)
@@ -125,6 +125,7 @@ bool txn_stage(txn_slot_t *slot) {
 
 void txn_finish(txn_slot_t *slot) {
     will_txn_t *txn = slot->txn;
+    slot->vote_pending = false;
     txn->records[slot->page] = slot->record;
     txn->state = slot->record.state;
     if (!slot->staged)

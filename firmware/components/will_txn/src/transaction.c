@@ -152,6 +152,9 @@ static bool quiescent(const will_txn_t *txn) {
     if (will_txn_has_pending(txn))
         return false;
     for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
+        if (txn->slots[i].notify_pending)
+            return false;
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
         for (uint8_t peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer)
             if (txn->slots[i].links[peer].ticket)
                 return false;
@@ -235,6 +238,91 @@ void txn_recover_slots(will_txn_t *txn, uint64_t epoch, uint32_t sequence) {
     txn->snapshot_sequence = sequence;
 }
 
+enum { FANOUT_BACKOFF_MS = 10 };
+
+static bool fanout_pending(const txn_slot_t *slot) {
+    return slot->prepare_pending || slot->notify_pending || slot->vote_pending;
+}
+
+/* At most one successful enqueue per slot on each round; rotate the first
+ * slot and each peer cursor. On socket backpressure leave the bit pending
+ * until a completion/event or the fallback deadline wakes this service. */
+static void fanout(will_txn_t *txn, uint64_t now) {
+    /* Expiry and view fencing do not depend on transmit admission. Clear
+     * obsolete deferred work even during backoff or when another slot is
+     * blocked, so a past deadline cannot spin the service task. */
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i) {
+        txn_slot_t *slot = &txn->slots[i];
+        if (slot->vote_pending &&
+            (now >= slot->deadline ||
+             !will_member_matches(txn->members, txn->config.master, slot->record.version) ||
+             !will_member_ready(txn->members)))
+            slot->vote_pending = false;
+        for (uint8_t peer = 1; peer <= WILL_WCP_MAX_NODES && slot->notify_pending; ++peer) {
+            uint8_t bit = will_member_bit(peer);
+            if ((slot->notify_pending & bit) &&
+                (now >= slot->notify_deadline ||
+                 !will_member_matches(txn->members, peer, slot->record.version))) {
+                slot->notify_pending &= ~bit;
+                will_member_resync(txn->members, peer);
+            }
+        }
+    }
+    uint32_t progress = will_wcp_progress(txn->net);
+    if (txn->fanout_retry > now && progress == txn->fanout_progress)
+        return;
+    txn->fanout_progress = progress;
+    bool blocked = false;
+    for (unsigned n = 0; n < WILL_TXN_MAX_IN_FLIGHT * WILL_WCP_MAX_NODES; ++n) {
+        unsigned i = txn->fanout_cursor;
+        txn->fanout_cursor = (i + 1) % WILL_TXN_MAX_IN_FLIGHT;
+        txn_slot_t *slot = &txn->slots[i];
+        if (slot->vote_pending) {
+            if (now >= slot->deadline ||
+                !will_member_matches(txn->members, txn->config.master, slot->record.version) ||
+                !will_member_ready(txn->members) ||
+                txn_send_vote(slot) != WILL_WCP_BUSY)
+                slot->vote_pending = false;
+            else
+                break;
+            continue;
+        }
+        uint8_t mask = slot->notify_pending ? slot->notify_pending : slot->prepare_pending;
+        for (unsigned p = 0; p < WILL_WCP_MAX_NODES && mask; ++p) {
+            uint8_t peer = slot->peer_cursor++ % WILL_WCP_MAX_NODES + 1;
+            uint8_t bit = will_member_bit(peer);
+            if (!(mask & bit))
+                continue;
+            bool notify = slot->notify_pending != 0;
+            will_wcp_status_t rc;
+            if (notify && (now >= slot->notify_deadline ||
+                !will_member_matches(txn->members, peer, slot->record.version)))
+                rc = WILL_WCP_OFFLINE;
+            else if (!notify && slot->failed)
+                break;
+            else
+                rc = notify ? txn_send_notification(slot, peer) : txn_send_prepare(slot, peer);
+            if (rc == WILL_WCP_BUSY) {
+                blocked = true;
+                break;
+            }
+            if (notify) {
+                slot->notify_pending &= ~bit;
+                if (rc != WILL_WCP_OK)
+                    will_member_resync(txn->members, peer);
+            } else {
+                slot->prepare_pending &= ~bit;
+                if (rc != WILL_WCP_OK)
+                    slot->failed = true;
+            }
+            break;
+        }
+        if (blocked)
+            break; // all these small messages share the same bounded P0 queue
+    }
+    txn->fanout_retry = now > UINT64_MAX - FANOUT_BACKOFF_MS ? UINT64_MAX : now + FANOUT_BACKOFF_MS;
+}
+
 void will_txn_poll(will_txn_t *txn, uint64_t now) {
     if (!txn || now < txn->now || txn->storage_failed)
         return;
@@ -252,8 +340,12 @@ void will_txn_poll(will_txn_t *txn, uint64_t now) {
     const will_member_view_t *view = will_txn_view(txn);
     /* The leader owns the deadline. Replicas keep prepared pages fenced until
      * a decision arrives or a VIEW repairs delivery. */
-    if (txn->local != view->leader.leader_id)
+    if (txn->local != view->leader.leader_id) {
+        fanout(txn, now);
         return;
+    }
+    txn_slot_t *commits[WILL_TXN_MAX_IN_FLIGHT];
+    unsigned commit_count = 0;
     for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT && !txn->storage_failed; ++i) {
         txn_slot_t *slot = &txn->slots[i];
         if (slot->record.state != WILL_TXN_PREPARING)
@@ -267,10 +359,16 @@ void will_txn_poll(will_txn_t *txn, uint64_t now) {
                 ? txn->participant.progress(txn->participant.ctx,
                                             slot->record.sequence, slot->page)
                 : WILL_WCP_OK;
-            if (status != WILL_WCP_BUSY)
-                txn_decide(slot, status == WILL_WCP_OK);
+            if (status == WILL_WCP_OK)
+                commits[commit_count++] = slot;
+            else if (status != WILL_WCP_BUSY)
+                txn_decide(slot, false);
         }
     }
+    if (!txn->storage_failed)
+        txn_decide_batch(commits, commit_count);
+    if (!txn->storage_failed)
+        fanout(txn, now);
 }
 
 bool will_txn_committed(const will_txn_t *txn, uint8_t requester, uint32_t id,
@@ -299,6 +397,19 @@ uint64_t will_txn_service_deadline_ms(const will_txn_t *txn) {
         return UINT64_MAX;
     if (!txn->store_ready)
         return 0;
+    uint64_t due = UINT64_MAX;
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i) {
+        const txn_slot_t *slot = &txn->slots[i];
+        if (!fanout_pending(slot))
+            continue;
+        if (txn->fanout_progress != will_wcp_progress(txn->net))
+            return 0;
+        uint64_t deadline = slot->notify_pending ? slot->notify_deadline : slot->deadline;
+        if (deadline < due)
+            due = deadline;
+        if (txn->fanout_retry < due)
+            due = txn->fanout_retry;
+    }
     if (txn->local == will_txn_view(txn)->leader.leader_id &&
         will_txn_has_pending(txn)) {
         for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
@@ -307,9 +418,11 @@ uint64_t will_txn_service_deadline_ms(const will_txn_t *txn) {
                 return 0;
         /* A leader VIEW needs a stable snapshot, which is deferred while
          * slots prepare. Transport events still drive reachability changes. */
-        return will_txn_deadline(txn);
+        uint64_t deadline = will_txn_deadline(txn);
+        return due < deadline ? due : deadline;
     }
-    return will_member_deadline(txn->members);
+    uint64_t deadline = will_member_deadline(txn->members);
+    return due < deadline ? due : deadline;
 }
 
 uint64_t will_txn_saves(const will_txn_t *txn) { return txn ? txn->saves : 0; }

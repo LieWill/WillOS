@@ -50,7 +50,7 @@ typedef void (*will_gaddr_done_t)(will_status_t result, will_page_id_t page,
                                   void *ctx);
 /* Request on behalf of the calling node. The owner is implicit from the
  * authenticated session. Pass the entry read by query as a compare value.
- * OK means queued. Callback OK means the decision was committed.
+ * OK means queued locally, including waiting for transport capacity. Callback OK means the decision was committed.
  * TIMEOUT / OFFLINE after enqueue can leave the outcome unknown. Re-query
  * the page and compare owner/generation before making a new request.
  * Callbacks run from poll or destroy, with the result passed by value.
@@ -67,6 +67,8 @@ will_status_t will_gaddr_change(will_gaddr_space_t *, will_page_id_t,
                                 will_addr_op_t, uint32_t bytes,
                                 const will_page_entry_t *, uint16_t,
                                 will_gaddr_done_t, void *);
+/* True while a local directory request holds this page in a call slot. */
+bool will_gaddr_local_pending(const will_gaddr_space_t *, will_page_id_t);
 void will_gaddr_publication_check(will_gaddr_space_t *,
     bool (*check)(void *, uint8_t, will_resource_t), void *);
 uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *);

@@ -16,6 +16,13 @@ ctest --test-dir /tmp/willos-wcp-host --output-on-failure
 
 在 PATH 中提供 riscv32-esp-elf-gcc 可启用 wcode_elf。回归用例覆盖 quorum、term、view_diff、wdsm_parallel、runtime_replay_ready、txn_store、txn_store_fault 和 profile。新增的 `wcp_radio_drain` 模拟共享 MAC 信用与异速切换，验证控制面与持续数据面的进度；`wcp_quorum_view_confirmation` 保留心跳但阻断 VIEW，`wcp_quorum_majority_four` 验证四节点多数派提交；`wcp_txn_store_bootstrap` 验证首份快照损坏及连续 WAL 边界。profile 同时检验旧周期钩子的调度截止时间。runtime 与 wide_runtime 同时校验[遥测快照与串口格式](../../firmware/components/will_telemetry/README.md)。
 
+并发压力可单独执行 `ctest --test-dir /tmp/willos-wcp-host -R 'wcp_(wdsm_pressure|wdsm_runtime_pressure|fetch_pressure|fetch_backpressure|txn_fanout|txn_store_group|gaddr_pressure)$' -V`。
+
+- `wdsm_pressure`：八节点，三个 4 KiB 页迁移与七个节点各三项独立 4 KiB 远端读取同时受理，核验三个事务同时 PREPARING、24 笔操作返回且全部字节正确；`wdsm_runtime_pressure` 通过真实运行时入口与 readiness 调度重复这一场景。
+- `fetch_pressure` / `fetch_backpressure`：21 笔读取竞争一个持有者、与 32 KiB 页迁移竞争、P0 全满后重试、过期不写出缓冲，以及两个不同页分配。
+- `txn_fanout` / `gaddr_pressure`：八节点并发控制面及两条地址调用在 P0 满载后等待和复核；`txn_store_group` 验证原子组提交、旧 WAL 升级、故障前后恢复与快照轮换。
+- 时间输出为虚拟总线模拟时间，并非实际 C61 无线时延。
+
 | 例程 | 预期行为 |
 | --- | --- |
 | `wcp_star2`、`wcp_star4`、`wcp_star8` | 在全连接网络上运行板级主从自测，所有节点依次看到资源分配、释放和 PASS |

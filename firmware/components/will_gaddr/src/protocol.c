@@ -2,7 +2,7 @@
 #include <string.h>
 #include "willos/common/endian.h"
 
-enum { REQUEST_BYTES = 20, RESULT_BYTES = 6 };
+enum { REQUEST_BYTES = 20, RESULT_BYTES = 6, RETRY_MS = 10 };
 
 static const will_status_t outcomes[] = {
     WILL_OK,           WILL_ERR_INVALID, WILL_ERR_BUSY, WILL_ERR_OFFLINE,
@@ -27,6 +27,36 @@ static will_status_t link_status(will_wcp_status_t status) {
     default:
         return WILL_ERR_IO;
     }
+}
+
+static uint64_t retry_due(const will_gaddr_space_t *space, const page_request_t *request) {
+    return request->retry_progress != will_wcp_progress(space->net)
+               ? 0 : request->retry_at;
+}
+
+static void defer(will_gaddr_space_t *space, page_request_t *request, uint64_t now) {
+    request->retry_at = UINT64_MAX - now < RETRY_MS ? UINT64_MAX : now + RETRY_MS;
+    request->retry_progress = will_wcp_progress(space->net);
+}
+
+static will_status_t send_request(will_gaddr_space_t *space, gaddr_call_t *call,
+                                  uint64_t now) {
+    if (now >= call->deadline)
+        return WILL_ERR_TIMEOUT;
+    const page_request_t *request = &call->pending;
+    uint8_t data[REQUEST_BYTES];
+    will_write_le(data, request->view, 4);
+    will_write_le(data + 4, request->generation, 4);
+    /* Time spent waiting for local queue admission is not a new lease. */
+    will_write_le(data + 8, call->deadline - now, 2);
+    data[10] = (uint8_t)request->page;
+    data[11] = request->op;
+    will_write_le(data + 12, request->bytes, 4);
+    will_write_le(data + 16, request->ownership, 4);
+    const will_wcp_options_t options = {WILL_WCP_P0, true, request->id};
+    return link_status(will_wcp_send_prefixed_until(
+        space->net, will_txn_view(space->txn)->leader.leader_id, WILL_WCP_ADDR_REQ,
+        NULL, 0, data, sizeof(data), &options, call->deadline, NULL, NULL, &call->ticket));
 }
 
 static void complete(gaddr_call_t *call, will_status_t status) {
@@ -165,7 +195,7 @@ static bool receive_result(will_wcp_t *net, const will_wcp_message_t *msg,
         return false;
     gaddr_call_t *call = &space->calls[msg->transaction % GADDR_CALLS];
     const page_request_t *pending = &call->pending;
-    if (call->done && !call->completed &&
+    if (call->done && !call->completed && !call->send_pending &&
         will_wcp_service_now_ms(net, space->now) < call->deadline &&
         msg->transaction == pending->id &&
         will_read_le(msg->data, 4) == pending->view &&
@@ -189,31 +219,32 @@ static void poll_master(will_gaddr_space_t *space,
                         const will_member_view_t *view) {
     uint64_t now = will_wcp_service_now_ms(space->net, space->now);
     uint8_t start = space->cursor;
-    for (unsigned lane = 0; lane < GADDR_CALLS; ++lane) {
-        for (unsigned i = 0; i < WILL_WCP_MAX_NODES; ++i) {
-            uint8_t peer = (start + i) % WILL_WCP_MAX_NODES + 1;
-            page_request_t *r = &space->clients[peer][lane];
-            if (r->active && will_txn_page_state(space->txn, r->page) != WILL_TXN_PREPARING) {
-                r->active = false;
-                if (!will_txn_committed(space->txn, peer, r->id, r->page, r->view))
-                    decide(r, r->view == view->version ? WILL_ERR_REJECTED : WILL_ERR_STALE);
-            }
-            if (!r->queued)
-                continue;
-            uint64_t elapsed = now - r->arrived;
-            if (r->view != view->version || r->source_epoch != view->epoch[peer])
-                decide(r, WILL_ERR_STALE);
-            else if (elapsed >= r->timeout)
-                decide(r, WILL_ERR_TIMEOUT);
-            /* A request may arrive before its VIEW ACK. Reply OFFLINE
-             * explicitly so the caller can retry without waiting for TTL. */
-            else if (!(will_txn_participants(space->txn) & will_member_bit(peer)))
-                decide(r, WILL_ERR_OFFLINE);
-            else if (will_txn_page_ready(space->txn, r->page)) {
-                space->cursor = peer;
-                dispatch(space, peer, r, elapsed);
-            }
+    enum { REQUESTS = WILL_WCP_MAX_NODES * GADDR_CALLS };
+    for (unsigned i = 0; i < REQUESTS; ++i) {
+        unsigned slot = (start + i) % REQUESTS;
+        unsigned lane = slot / WILL_WCP_MAX_NODES;
+        uint8_t peer = slot % WILL_WCP_MAX_NODES + 1;
+        page_request_t *r = &space->clients[peer][lane];
+        if (r->active && will_txn_page_state(space->txn, r->page) != WILL_TXN_PREPARING) {
+            r->active = false;
+            if (!will_txn_committed(space->txn, peer, r->id, r->page, r->view))
+                decide(r, r->view == view->version ? WILL_ERR_REJECTED : WILL_ERR_STALE);
         }
+        if (!r->queued)
+            continue;
+        uint64_t elapsed = now - r->arrived;
+        if (r->view != view->version || r->source_epoch != view->epoch[peer])
+            decide(r, WILL_ERR_STALE);
+        else if (elapsed >= r->timeout)
+            decide(r, WILL_ERR_TIMEOUT);
+        else if (!(will_txn_participants(space->txn) & will_member_bit(peer)))
+            decide(r, WILL_ERR_OFFLINE);
+        else if (will_txn_page_ready(space->txn, r->page)) {
+            space->cursor = (slot + 1) % REQUESTS;
+            dispatch(space, peer, r, elapsed);
+        }
+    }
+    for (unsigned lane = 0; lane < GADDR_CALLS; ++lane) {
         for (will_node_id_t peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer) {
             page_request_t *request = &space->clients[peer][lane];
             gaddr_call_t *call = &space->calls[lane];
@@ -229,9 +260,13 @@ static void poll_master(will_gaddr_space_t *space,
                 request->reply = false;
                 continue;
             }
+            if (retry_due(space, request) > now)
+                continue;
             will_wcp_status_t status = send_failure(space, peer, request, request->result);
             if (status != WILL_WCP_BUSY)
                 request->reply = false;
+            else
+                defer(space, request, now);
         }
     }
 }
@@ -258,7 +293,18 @@ void will_gaddr_poll(will_gaddr_space_t *space, uint64_t now) {
             complete(call, WILL_ERR_STALE);
         else if (!call->completed && now >= call->deadline)
             complete(call, WILL_ERR_TIMEOUT);
-        else if (!call->completed && will_txn_committed(space->txn, space->local,
+        else if (!call->completed && call->send_pending) {
+            if (retry_due(space, &call->pending) <= now) {
+                will_status_t status = send_request(space, call, now);
+                if (status == WILL_ERR_BUSY)
+                    defer(space, &call->pending, now);
+                else {
+                    call->send_pending = false;
+                    if (status != WILL_OK)
+                        complete(call, status);
+                }
+            }
+        } else if (!call->completed && will_txn_committed(space->txn, space->local,
                      call->pending.id, call->pending.page, call->pending.view)) {
             const page_request_t *r = &call->pending;
             will_resource_t entry;
@@ -283,6 +329,7 @@ void will_gaddr_poll(will_gaddr_space_t *space, uint64_t now) {
             will_gaddr_done_t done = call->done;
             call->done = NULL;
             call->completed = false;
+            call->send_pending = false;
             done(call->pending.result, call->pending.page, call->done_ctx);
         }
     }
@@ -348,30 +395,30 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         .timeout = timeout,
     };
     space->next_id = id;
+    *call = (gaddr_call_t){.pending = request, .deadline = deadline,
+                          .requested_master_epoch = expected->master_epoch};
     if (space->local == will_txn_view(space->txn)->leader.leader_id) {
         enqueue(space, space->local, request);
     } else {
-        uint8_t data[REQUEST_BYTES];
-        will_write_le(data, request.view, 4);
-        will_write_le(data + 4, request.generation, 4);
-        will_write_le(data + 8, request.timeout, 2);
-        data[10] = (uint8_t)page;
-        data[11] = op;
-        will_write_le(data + 12, bytes, 4);
-        will_write_le(data + 16, entry.ownership, 4);
-        const will_wcp_options_t options = {WILL_WCP_P0, true, request.id};
-        status = link_status(will_wcp_send_prefixed_until(
-            space->net, will_txn_view(space->txn)->leader.leader_id, WILL_WCP_ADDR_REQ, NULL, 0, data,
-            sizeof(data), &options, deadline, NULL, NULL, &call->ticket));
-        if (status != WILL_OK)
+        status = send_request(space, call, now);
+        if (status == WILL_ERR_BUSY) {
+            call->send_pending = true;
+            defer(space, &call->pending, now);
+        } else if (status != WILL_OK) {
             return status;
+        }
     }
-    call->pending = request;
-    call->deadline = deadline;
-    call->requested_master_epoch = expected->master_epoch;
     call->done = done;
     call->done_ctx = ctx;
     return WILL_OK;
+}
+
+bool will_gaddr_local_pending(const will_gaddr_space_t *space, will_page_id_t page) {
+    if (space)
+        for (unsigned i = 0; i < GADDR_CALLS; ++i)
+            if (space->calls[i].done && space->calls[i].pending.page == page)
+                return true;
+    return false;
 }
 
 void will_gaddr_publication_check(will_gaddr_space_t *space,
@@ -391,9 +438,13 @@ uint64_t will_gaddr_deadline_ms(const will_gaddr_space_t *s) {
             return s->now;
         if (call->done && call->deadline < next)
             next = call->deadline;
+        if (call->done && call->send_pending && retry_due(s, &call->pending) < next)
+            next = retry_due(s, &call->pending);
         for (unsigned peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer) {
             const page_request_t *r = &s->clients[peer][i];
-            if (r->reply || (r->queued && will_txn_page_ready(s->txn, r->page)) ||
+            if (r->reply && retry_due(s, r) < next)
+                next = retry_due(s, r);
+            if ((r->queued && will_txn_page_ready(s->txn, r->page)) ||
                 (r->active && will_txn_page_state(s->txn, r->page) != WILL_TXN_PREPARING))
                 return s->now;
             if (r->queued && r->arrived + r->timeout < next)

@@ -26,7 +26,10 @@ struct txn_slot {
     txn_link_t links[WILL_WCP_MAX_NODES + 1];
     txn_record_t record;
     uint64_t deadline;
-    uint8_t page, voters, votes;
+    uint64_t notify_deadline;
+    uint8_t page, voters, votes, prepare_pending, notify_pending, peer_cursor;
+    bool vote_pending;
+    uint8_t prepare_body[27];
     bool staged, failed;
 };
 struct will_txn {
@@ -44,7 +47,9 @@ struct will_txn {
     will_txn_state_t state;
     uint64_t now, master_epoch, saves;
     uint32_t sequence, snapshot_sequence;
-    uint8_t local;
+    uint8_t local, fanout_cursor;
+    uint64_t fanout_retry;
+    uint32_t fanout_progress;
 };
 uint8_t txn_voters(const will_txn_t *);
 bool txn_plan(will_txn_t *, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t,
@@ -57,11 +62,18 @@ void txn_finish(txn_slot_t *);
 bool txn_prepare(will_txn_t *, const will_wcp_message_t *);
 bool txn_vote(will_txn_t *, const will_wcp_message_t *);
 void txn_decide(txn_slot_t *, bool);
+void txn_decide_batch(txn_slot_t **, unsigned);
+void txn_publish_decision(txn_slot_t *);
+will_wcp_status_t txn_send_prepare(txn_slot_t *, uint8_t);
+will_wcp_status_t txn_send_notification(txn_slot_t *, uint8_t);
+will_wcp_status_t txn_send_vote(txn_slot_t *);
 void txn_apply(txn_slot_t *);
 void txn_cancel_links(txn_slot_t *);
 will_txn_t *txn_create(will_wcp_t *, const will_txn_config_t *, const will_txn_store_ops_t *);
 bool txn_load(will_txn_t *, const uint8_t *layout);
 bool txn_save(will_txn_t *, uint8_t page, will_resource_t previous);
+bool txn_save_batch(will_txn_t *, const uint8_t *pages,
+                    const will_resource_t *previous, unsigned count);
 void txn_recover_slots(will_txn_t *, uint64_t epoch, uint32_t sequence);
 size_t txn_snapshot(void *, uint8_t *, size_t);
 bool txn_restore(void *, const uint8_t *, size_t);

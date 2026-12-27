@@ -62,8 +62,11 @@ will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
 will_status_t will_vmem_resolve(will_wdsm_memory_t *, will_mem_ref_t,
                                 uintptr_t fault, uint16_t timeout_ms,
                                 will_gaddr_done_t, void *);
-/* Remote snapshots use a separate bounded queue. Keep out alive until completion.
- * On error out is untouched. Local completion may run inline. */
+/* Remote snapshots use three outbound slots, including requests waiting for
+ * transport capacity. Timeout includes queue wait. The owner copies the bytes
+ * only when response space is available; this is not a snapshot of the
+ * request-arrival instant. Keep out alive until completion. On error out
+ * is untouched. Local completion may run inline. */
 will_status_t will_mem_fetch(will_wdsm_memory_t *, will_mem_ref_t, uint32_t offset,
                              void *out, uint32_t length, uint16_t timeout_ms,
                              will_wdsm_done_t, void *);

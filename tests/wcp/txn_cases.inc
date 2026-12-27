@@ -230,3 +230,94 @@ static void test_txn_store_fault(void) {
     assert(!will_txn_bind_layout(leader, nodes[master].wcp, 0x10000000, 2048));
     assert(will_txn_storage_failed(leader) && !will_txn_ready(leader));
 }
+
+static void txn_test_group(will_txn_t *txn, uint32_t expected) {
+    for (uint8_t page = 0; page < 3; ++page)
+        assert(will_txn_begin(txn, page, (expected & 1) ? 0 : 1,
+                              expected, 200) == WILL_WCP_OK);
+    advance(250);
+}
+
+static void txn_test_group_entries(will_txn_t *txn, uint32_t generation) {
+    for (uint8_t page = 0; page < 3; ++page) {
+        will_resource_t entry;
+        assert(will_txn_get(txn, page, &entry));
+        assert(entry.generation == generation && entry.owner == (generation & 1));
+    }
+}
+
+static void test_txn_store_group(void) {
+    static txn_test_store_t store, damaged;
+    size = master = 2;
+    assert(txn_test_bind(txn_test_create(1, 1, NULL), 1));
+    will_txn_t *leader = txn_test_create(master, 1, &store);
+    assert(txn_test_bind(leader, master));
+    advance(750);
+
+    /* Mixed v1, v2 (three pages), v1 WAL, one commit for the group. */
+    txn_test_change(leader, 0);
+    assert(store.commits == 1);
+    txn_test_group(leader, 0);
+    printf("txn_store_group: pages=3 backend_commits=%u\n", store.commits - 1);
+    assert(store.commits == 2 && will_txn_saves(leader) == 2);
+    txn_test_group_entries(leader, 1);
+    txn_test_record_t *record = txn_test_record(&store, "wal_01", false);
+    assert(record && record->data[0] == 2);
+    txn_test_change(leader, 1);
+    assert(store.commits == 3 && txn_test_record(&store, "wal_02", false)->data[0] == 1);
+    leader = txn_test_create(master, 2, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    check_cluster(0, 2);
+    txn_test_group_entries(leader, 1);
+
+    /* Cross the first snapshot boundary with a group: the snapshot must
+     * contain none of its tentative updates, or replay cannot succeed. */
+    for (uint32_t g = 1; g < 7; ++g)
+        txn_test_group(leader, g);
+    assert(store.commits == 10);
+    leader = txn_test_create(master, 3, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    txn_test_group_entries(leader, 7);
+
+    /* Backend can report failure with either outcome: recover all or none. */
+    store.fail_commit = true;
+    txn_test_group(leader, 7);
+    assert(will_txn_storage_failed(leader));
+    store.fail_commit = false;
+    leader = txn_test_create(master, 4, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    txn_test_group_entries(leader, 7);
+    store.fail_commit = store.commit_before_failure = true;
+    txn_test_group(leader, 7);
+    assert(will_txn_storage_failed(leader));
+    store.fail_commit = false;
+    leader = txn_test_create(master, 5, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    txn_test_group_entries(leader, 8);
+
+    /* Damage one entry in the last group, leaving its checksum unchanged. */
+    damaged = store;
+    record = txn_test_record(&damaged, "wal_09", false);
+    assert(record && record->data[0] == 2);
+    record->data[record->size - 6] ^= 1;
+    leader = txn_test_create(master, 6, &damaged);
+    assert(!txn_test_bind(leader, master) && will_txn_storage_failed(leader));
+
+    /* Continue past ring rotation, then replay from the alternate snapshot. */
+    leader = txn_test_create(master, 7, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    for (uint32_t g = 8; g < 20; ++g)
+        txn_test_group(leader, g);
+    record = txn_test_record(&store, "snap_a", false);
+    assert(record);
+    record->data[record->size - 1] ^= 1;
+    leader = txn_test_create(master, 8, &store);
+    assert(txn_test_bind(leader, master));
+    advance(850);
+    txn_test_group_entries(leader, 20);
+}

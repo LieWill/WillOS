@@ -2106,6 +2106,10 @@ void test_pma_transport(void);
 #include "txn_cases.inc"
 #include "wdsm_cases.inc"
 #include "profile_cases.inc"
+#include "fetch_pressure_cases.inc"
+#include "fanout_cases.inc"
+#include "gaddr_pressure_cases.inc"
+#include "wdsm_pressure_cases.inc"
 void test_radio_drain(void);
 int main(int argc, char **argv) {
     assert(argc == 2);
@@ -2118,6 +2122,18 @@ int main(int argc, char **argv) {
         test_profile();
     else if (!strcmp(argv[1], "wdsm_parallel"))
         test_wdsm_parallel();
+    else if (!strcmp(argv[1], "wdsm_pressure"))
+        test_wdsm_pressure();
+    else if (!strcmp(argv[1], "wdsm_runtime_pressure"))
+        test_wdsm_runtime_pressure();
+    else if (!strcmp(argv[1], "fetch_pressure"))
+        test_fetch_pressure();
+    else if (!strcmp(argv[1], "fetch_backpressure"))
+        test_fetch_backpressure();
+    else if (!strcmp(argv[1], "txn_fanout"))
+        test_txn_fanout();
+    else if (!strcmp(argv[1], "gaddr_pressure"))
+        test_gaddr_pressure();
     else if (!strcmp(argv[1], "quorum"))
         test_quorum();
     else if (!strcmp(argv[1], "quorum_view_confirmation"))
@@ -2136,6 +2152,8 @@ int main(int argc, char **argv) {
         test_txn_store_fault();
     else if (!strcmp(argv[1], "txn_store_bootstrap"))
         test_txn_store_bootstrap();
+    else if (!strcmp(argv[1], "txn_store_group"))
+        test_txn_store_group();
     else if (!strncmp(argv[1], "v2_", 3))
         test_v2(argv[1]);
     else if (!strcmp(argv[1], "wide_contention"))

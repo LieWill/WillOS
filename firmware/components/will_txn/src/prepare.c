@@ -57,7 +57,7 @@ will_wcp_status_t will_txn_request(will_txn_t *txn, uint8_t page,
         txn_finish(slot);
         return WILL_WCP_REJECTED;
     }
-    uint8_t data[27];
+    uint8_t *data = slot->prepare_body;
     will_wcp_write_le(data, view->version, 4);
     will_wcp_write_le(data + 4, expected, 4);
     data[8] = page;
@@ -67,21 +67,32 @@ will_wcp_status_t will_txn_request(will_txn_t *txn, uint8_t page,
     will_wcp_write_le(data + 18, timeout, 4);
     data[22] = requester;
     will_wcp_write_le(data + 23, request_id, 4);
-    const will_wcp_options_t options = {WILL_WCP_P0, true, slot->record.sequence};
-    for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
-        if (id == txn->local || !(voters & will_member_bit(id)))
-            continue;
-        txn_link_t *link = &slot->links[id];
-        *link = (txn_link_t){.slot = slot, .peer = id};
-        will_wcp_status_t result =
-            will_wcp_send(txn->net, id, WILL_WCP_PREPARE, data, sizeof(data),
-                          &options, sent, link, &link->ticket);
-        if (result != WILL_WCP_OK) {
-            txn_decide(slot, false);
-            return result;
-        }
-    }
+    slot->prepare_pending = voters & ~will_member_bit(txn->local);
+    txn->fanout_retry = 0;
     return WILL_WCP_OK;
+}
+
+will_wcp_status_t txn_send_prepare(txn_slot_t *slot, uint8_t id) {
+    will_txn_t *txn = slot->txn;
+    uint64_t now = txn->now;
+    if (now >= slot->deadline)
+        return WILL_WCP_TIMEOUT;
+    will_wcp_write_le(slot->prepare_body + 18, slot->deadline - now, 4);
+    const will_wcp_options_t options = {WILL_WCP_P0, true, slot->record.sequence};
+    txn_link_t *link = &slot->links[id];
+    *link = (txn_link_t){.slot = slot, .peer = id};
+    return will_wcp_send_prefixed_until(txn->net, id, WILL_WCP_PREPARE, NULL, 0,
+        slot->prepare_body, sizeof(slot->prepare_body), &options,
+        slot->deadline, sent, link, &link->ticket);
+}
+
+will_wcp_status_t txn_send_vote(txn_slot_t *slot) {
+    uint8_t data[4];
+    will_wcp_write_le(data, slot->record.version, 4);
+    const will_wcp_options_t options = {WILL_WCP_P0, true, slot->record.sequence};
+    return will_wcp_send_prefixed_until(slot->txn->net, slot->txn->config.master,
+        WILL_WCP_VOTE, NULL, 0, data, sizeof(data), &options, slot->deadline,
+        NULL, NULL, NULL);
 }
 
 bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
@@ -128,11 +139,16 @@ bool txn_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
             return false;
         }
     }
-    const will_wcp_options_t options = {WILL_WCP_P0, true, msg->transaction};
-    if (will_wcp_send(txn->net, msg->peer, WILL_WCP_VOTE, msg->data, 4,
-                      &options, NULL, NULL, NULL) != WILL_WCP_OK)
+    will_wcp_status_t status = txn_send_vote(slot);
+    if (status == WILL_WCP_BUSY) {
+        slot->vote_pending = true;
+        txn->fanout_retry = 0;
+    } else if (status != WILL_WCP_OK)
         return false;
-    will_wcp_response_queued(txn->net);
+    else {
+        slot->vote_pending = false;
+        will_wcp_response_queued(txn->net);
+    }
     return true;
 }
 
@@ -140,7 +156,8 @@ bool txn_vote(will_txn_t *txn, const will_wcp_message_t *msg) {
     txn_slot_t *slot = txn_by_sequence(txn, msg->transaction);
     uint8_t peer = will_member_bit(msg->peer);
     if (msg->length != 4 || !slot || slot->record.state != WILL_TXN_PREPARING ||
-        slot->record.version != will_txn_view(txn)->version || !(slot->voters & peer))
+        slot->record.version != will_txn_view(txn)->version || !(slot->voters & peer) ||
+        (slot->prepare_pending & peer))
         return false;
     slot->votes |= peer;
     will_wcp_confirm(txn->net, slot->links[msg->peer].ticket);
