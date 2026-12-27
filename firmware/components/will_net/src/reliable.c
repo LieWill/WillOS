@@ -1,6 +1,7 @@
 #include "net_internal.h"
 
 void net_finish(will_wcp_t *w, tx_t *tx, will_wcp_status_t result) {
+    ++w->progress;
     will_wcp_complete_t done = tx->done;
     void *ctx = tx->ctx;
     /* Release partial assemblies promptly. If CANCEL is lost the receiver's

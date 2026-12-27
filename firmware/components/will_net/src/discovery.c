@@ -1,6 +1,7 @@
 #include "net_internal.h"
 
 void net_lose_peer(will_wcp_t *w, peer_t *p) {
+    ++w->progress;
     unsigned id = p->config.id;
     p->status.online = p->status.clock_valid = false;
     p->challenge = 0;

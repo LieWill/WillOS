@@ -40,11 +40,11 @@ sha256sum firmware/patches/esp-idf-v6.1.1-c61.patch
 git -C "$IDF_PATH" apply --reverse --check "$PWD/firmware/patches/esp-idf-v6.1.1-c61.patch"
 xtensa-esp-elf-gcc --version
 riscv32-esp-elf-gcc --version
-cmake -S text/wcp -B "$RUN/host" -DWCP_SANITIZE=ON
+cmake -S tests/wcp -B "$RUN/host" -DWCP_SANITIZE=ON
 cmake --build "$RUN/host" -j4
 ctest --test-dir "$RUN/host" --output-on-failure -j4 | tee "$RUN/ctest.log"
 ctest --test-dir "$RUN/host" -R 'wcode_pages|wcp_(wide_)?runtime' --repeat until-fail:20 --output-on-failure
-bash text/wcp/wcode/pack.sh "$PACK"
+bash tests/wcp/wcode/pack.sh "$PACK"
 sha256sum "$PACK"/page-*.bin "$PACK"/pages.c "$PACK"/layout.json
 ```
 

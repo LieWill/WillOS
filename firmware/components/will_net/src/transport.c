@@ -434,3 +434,5 @@ uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
 #undef EARLIER
     return next;
 }
+
+uint32_t will_wcp_progress(const will_wcp_t *w) { return w ? w->progress : 0; }

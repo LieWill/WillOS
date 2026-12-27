@@ -336,7 +336,9 @@ static void test_codec(void) {
            data[11] == 0x90);
     will_wcp_header_t decoded;
     assert(will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    assert(data[2] == 3);
+    assert(data[2] == 4);
+    data[2] = 3;
+    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 2;
     assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     data[2] = 1;
@@ -1937,6 +1939,7 @@ static void applied(will_wcp_rpc_result_t rc,const uint8_t *bytes,size_t n,void 
     if(*calls<3) assert(will_wcp_read_le(bytes+1,4)==1);
     ++*calls;
 }
+#include "willos/telemetry/snapshot.h"
 static void test_runtime(void) {
     will_runtime_t *local = will_runtime_open(NULL);
     assert(local && will_runtime_state(local) == WILL_RUNTIME_LOCAL);
@@ -2059,6 +2062,12 @@ static void test_runtime(void) {
     sched_fake_tick(will_runtime_scheduler(nodes[2].runtime));
     advance(100);
     assert(completions == 1);
+    will_telemetry_snapshot_t sample;
+    char csv[384];
+    assert(will_telemetry_sample(nodes[1].runtime, &sample));
+    assert(sample.tx_frames && sample.rpc_ok >= 6 && !sample.storage_failed);
+    int written = will_telemetry_csv(csv, sizeof(csv), now, &sample);
+    assert(written > 0 && written < (int)sizeof(csv) && !strncmp(csv, "will_v1,", 8));
     duplicate_type = 0;
     isolated = 2;
     advance(650);
@@ -2089,11 +2098,32 @@ static void test_cluster_board(unsigned total) {
 }
 
 void test_pma_transport(void);
+#include "member_cases.inc"
+#include "runtime_cases.inc"
+#include "txn_cases.inc"
+#include "wdsm_cases.inc"
+#include "profile_cases.inc"
 int main(int argc, char **argv) {
     assert(argc == 2);
     setvbuf(stdout, NULL, _IONBF, 0);
     if (!strcmp(argv[1], "first_alloc"))
         test_pma_transport();
+    else if (!strcmp(argv[1], "profile"))
+        test_profile();
+    else if (!strcmp(argv[1], "wdsm_parallel"))
+        test_wdsm_parallel();
+    else if (!strcmp(argv[1], "quorum"))
+        test_quorum();
+    else if (!strcmp(argv[1], "term"))
+        test_term();
+    else if (!strcmp(argv[1], "view_diff"))
+        test_view_diff();
+    else if (!strcmp(argv[1], "runtime_replay_ready"))
+        test_runtime_replay_ready();
+    else if (!strcmp(argv[1], "txn_store"))
+        test_txn_store();
+    else if (!strcmp(argv[1], "txn_store_fault"))
+        test_txn_store_fault();
     else if (!strncmp(argv[1], "v2_", 3))
         test_v2(argv[1]);
     else if (!strcmp(argv[1], "wide_contention"))

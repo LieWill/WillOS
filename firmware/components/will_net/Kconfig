@@ -1,1 +1,38 @@
-# will_net 的配置项将在实现时添加。
+menu "WillOS ESP-NOW transport"
+
+config WILL_NET_CONTROL_PHY
+    int "Control-plane PHY profile"
+    range 1 4
+    default 2
+    help
+        1 selects 802.11b at 1 Mbps. 2, 3 and 4 select 802.11g
+        at 6, 24 and 54 Mbps respectively.
+
+config WILL_NET_DATA_PHY
+    int "Data-plane PHY profile"
+    range 1 4
+    default 3
+    help
+        Use the same PHY encoding as WILL_NET_CONTROL_PHY.
+
+config WILL_NET_CONTROL_WINDOW
+    int "Control-plane pending transmit window"
+    range 1 8
+    default 2
+
+config WILL_NET_DATA_WINDOW
+    int "Data-plane pending transmit window"
+    range 1 8
+    default 4
+
+config WILL_NET_RX_DEPTH
+    int "Receive buffer count"
+    range 2 64
+    default 16
+
+config WILL_NET_CALLBACK_TIMEOUT_MS
+    int "MAC transmit callback watchdog (ms)"
+    range 10 60000
+    default 1000
+
+endmenu

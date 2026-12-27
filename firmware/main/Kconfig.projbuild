@@ -40,4 +40,13 @@ menu "WillOS WCP"
             Use the aligned address reported by will_mmu on all devices.
             Startup rejects any mismatch. The logical page size must equal
             the configured MMU page size, or 1, 2 or 4 MMU pages with PMA.
+    config WILL_MEMBER_QUORUM
+        bool "Allow service with a synchronized majority including the leader"
+        depends on WILL_CLUSTER_ENABLE
+        default n
+    config WILL_TELEMETRY_PERIOD_MS
+        int "Minimum interval for serial telemetry (ms, 0 disables)"
+        depends on WILL_CLUSTER_ENABLE
+        range 0 3600000
+        default 0
 endmenu

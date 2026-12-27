@@ -11,4 +11,4 @@ WCP 面向最多 8 个节点的 ESP32-C61 网络。所有节点运行同一固�
 
 下层 MAC 回报本地驱动发送状态。WCP ACK 表示接收方处理器已接收该消息。WDSM 写入、页面读取、代码获取和任务创建的完成状态来自独立的业务响应。应用超时代表结果未知，调用方应按业务对象身份查询或对账。
 
-[约束](protocol_constraints.md) · [线协议与状态机](protocol_spec.md) · [例程](../../text/wcp/README.md)
+[约束](protocol_constraints.md) · [线协议与状态机](protocol_spec.md) · [例程](../../tests/wcp/README.md)

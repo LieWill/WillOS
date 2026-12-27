@@ -5,9 +5,9 @@
 ```bash
 . ~/esp/esp-idf-v5.5.4/export.sh
 mkdir -p ~/will-wcode-samples
-cp text/wcp/wcode/manifest.json ~/will-wcode-samples/
-riscv32-esp-elf-gcc -c -Os -fno-pic -mno-relax -mabi=ilp32 -march=rv32imac_zicsr_zifencei -o ~/will-wcode-samples/entry.o text/wcp/wcode/entry.c
-riscv32-esp-elf-gcc -c -Os -fno-pic -mno-relax -mabi=ilp32 -march=rv32imac_zicsr_zifencei -o ~/will-wcode-samples/helper.o text/wcp/wcode/helper.c
+cp tests/wcp/wcode/manifest.json ~/will-wcode-samples/
+riscv32-esp-elf-gcc -c -Os -fno-pic -mno-relax -mabi=ilp32 -march=rv32imac_zicsr_zifencei -o ~/will-wcode-samples/entry.o tests/wcp/wcode/entry.c
+riscv32-esp-elf-gcc -c -Os -fno-pic -mno-relax -mabi=ilp32 -march=rv32imac_zicsr_zifencei -o ~/will-wcode-samples/helper.o tests/wcp/wcode/helper.c
 python3 tools/willpack/catalog.py ~/will-wcode-samples/manifest.json ~/will-wcode-samples/catalog.c
 riscv32-esp-elf-readelf -h -r ~/will-wcode-samples/entry.o
 ```

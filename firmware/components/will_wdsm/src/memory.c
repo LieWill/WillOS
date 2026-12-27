@@ -14,7 +14,6 @@ will_wdsm_memory_t *will_wdsm_memory_create(will_wcp_t *net, will_txn_t *txn,
     memory->txn = txn;
     memory->directory = directory;
     memory->local = will_wcp_local_id(net);
-    memory->master = view->master;
     if (!ownership_start(memory)) {
         free(memory);
         return NULL;

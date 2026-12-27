@@ -1,75 +1,88 @@
-#include "txn_internal.h"
 #include "willos/txn/nvs.h"
+
 #include "esp_log.h"
-#include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs.h"
-#include <inttypes.h>
+#include <stdlib.h>
+
+typedef struct {
+    nvs_handle_t handle;
+    bool opened;
+} txn_nvs_t;
 
 static const char *const tag = "will_txn";
 
-static bool load(const uint8_t *layout, uint8_t *data, size_t size) {
-    nvs_handle_t handle;
-    esp_err_t result = nvs_open("will_txn", NVS_READONLY, &handle);
-    if (result == ESP_ERR_NVS_NOT_FOUND)
+static bool open_store(txn_nvs_t *store) {
+    if (store->opened)
         return true;
+    esp_err_t result = nvs_open("will_txn", NVS_READWRITE, &store->handle);
     if (result != ESP_OK) {
-        ESP_LOGE(tag, "could not open directory: %s", esp_err_to_name(result));
+        ESP_LOGE(tag, "open directory: %s", esp_err_to_name(result));
         return false;
     }
-    uint8_t record[WILL_MEMBER_LAYOUT_BYTES + WILL_TXN_STORE_SIZE];
-    size_t length = sizeof(record);
-    result = nvs_get_blob(handle, "directory", record, &length);
-    nvs_close(handle);
-    if (result == ESP_ERR_NVS_NOT_FOUND)
-        return true;
-    if (result == ESP_ERR_NVS_INVALID_LENGTH) {
-        ESP_LOGE(tag, "directory record exceeds %zu bytes", sizeof(record));
-        return false;
-    }
-    if (result == ESP_OK && length != sizeof(record)) {
-        ESP_LOGE(tag, "unsupported directory record length %zu (expected %zu)",
-                 length, sizeof(record));
-        return false;
-    }
-    if (result != ESP_OK) {
-        ESP_LOGE(tag, "could not read directory: %s", esp_err_to_name(result));
-        return false;
-    }
-    if (memcmp(record, layout, WILL_MEMBER_LAYOUT_BYTES)) {
-        ESP_LOGE(tag, "directory layout mismatch: version %u, resources %u, "
-                      "encoding %u, base 0x%" PRIx64 ", page size %" PRIu32,
-                 (unsigned)record[1], (unsigned)record[2], (unsigned)record[3],
-                 will_wcp_read_le(record + TXN_LAYOUT_BASE, 8),
-                 (uint32_t)will_wcp_read_le(record + TXN_LAYOUT_PAGE_SIZE, 4));
-        ESP_LOGE(tag, "expected version %u, resources %u, encoding %u, "
-                      "base 0x%" PRIx64 ", page size %" PRIu32,
-                 (unsigned)layout[1], (unsigned)layout[2], (unsigned)layout[3],
-                 will_wcp_read_le(layout + TXN_LAYOUT_BASE, 8),
-                 (uint32_t)will_wcp_read_le(layout + TXN_LAYOUT_PAGE_SIZE, 4));
-        return false;
-    }
-    memcpy(data, record + WILL_MEMBER_LAYOUT_BYTES, size);
+    store->opened = true;
     return true;
 }
 
-static bool save(const uint8_t *layout, const uint8_t *data, size_t size) {
-    nvs_handle_t handle;
-    if (nvs_open("will_txn", NVS_READWRITE, &handle) != ESP_OK)
+static will_txn_store_result_t read_store(void *ctx, const char *key,
+                                         uint8_t *data, size_t *size) {
+    txn_nvs_t *store = ctx;
+    if (!open_store(store))
+        return WILL_TXN_STORE_ERROR;
+    esp_err_t result = nvs_get_blob(store->handle, key, data, size);
+    if (result == ESP_ERR_NVS_NOT_FOUND)
+        return WILL_TXN_STORE_MISSING;
+    if (result != ESP_OK) {
+        ESP_LOGE(tag, "read %s: %s", key, esp_err_to_name(result));
+        return WILL_TXN_STORE_ERROR;
+    }
+    return WILL_TXN_STORE_OK;
+}
+
+static bool write_store(void *ctx, const char *key, const uint8_t *data,
+                        size_t size) {
+    txn_nvs_t *store = ctx;
+    if (!open_store(store))
         return false;
-    uint8_t record[WILL_MEMBER_LAYOUT_BYTES + WILL_TXN_STORE_SIZE];
-    memcpy(record, layout, WILL_MEMBER_LAYOUT_BYTES);
-    memcpy(record + WILL_MEMBER_LAYOUT_BYTES, data, size);
-    esp_err_t result = nvs_set_blob(handle, "directory", record, sizeof(record));
-    if (result == ESP_OK)
-        result = nvs_commit(handle);
-    nvs_close(handle);
+    esp_err_t result = nvs_set_blob(store->handle, key, data, size);
     if (result != ESP_OK)
-        esp_restart();
+        ESP_LOGE(tag, "write %s: %s", key, esp_err_to_name(result));
     return result == ESP_OK;
 }
 
+static bool commit_store(void *ctx) {
+    txn_nvs_t *store = ctx;
+    esp_err_t result = nvs_commit(store->handle);
+    if (result != ESP_OK)
+        ESP_LOGE(tag, "commit directory: %s", esp_err_to_name(result));
+    return result == ESP_OK;
+}
+
+static void close_store(void *ctx) {
+    txn_nvs_t *store = ctx;
+    if (store->opened)
+        nvs_close(store->handle);
+    free(store);
+}
+
+static uint64_t store_time_us(void *ctx) {
+    (void)ctx;
+    return esp_timer_get_time();
+}
+
 will_txn_t *will_txn_open_nvs(will_wcp_t *net, uint8_t master, uint8_t roster) {
+    txn_nvs_t *backend = calloc(1, sizeof(*backend));
+    if (!backend)
+        return NULL;
     const will_txn_config_t config = {.master = master, .roster = roster};
-    static const txn_store_t store = {.load = load, .save = save};
-    return txn_create(net, &config, &store);
+    const will_txn_store_ops_t store = {.ctx = backend,
+                                        .read = read_store,
+                                        .write = write_store,
+                                        .commit = commit_store,
+                                        .close = close_store,
+                                        .now_us = store_time_us};
+    will_txn_t *txn = will_txn_create_with_store(net, &config, &store);
+    if (!txn)
+        close_store(backend);
+    return txn;
 }

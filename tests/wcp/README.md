@@ -7,12 +7,14 @@
 依赖 GCC、CMake 和 OpenSSL 开发库。从 WillOS 根目录运行：
 
 ```bash
-cmake -S text/wcp -B /tmp/willos-wcp-host -DCMAKE_BUILD_TYPE=Debug
+cmake -S tests/wcp -B /tmp/willos-wcp-host -DCMAKE_BUILD_TYPE=Debug
 cmake --build /tmp/willos-wcp-host
 ctest --test-dir /tmp/willos-wcp-host --output-on-failure
 ```
 
 默认开启 ASan 和 UBSan。用 `ctest --test-dir /tmp/willos-wcp-host -R wcp_pair -V` 单独运行双节点用例。模拟总线按虚拟时钟推进，所有丢包、重复和延迟都由测试指定。
+
+在 PATH 中提供 riscv32-esp-elf-gcc 可启用 wcode_elf。新增用例覆盖 quorum、term、view_diff、wdsm_parallel、runtime_replay_ready、txn_store、txn_store_fault 和 profile。runtime 与 wide_runtime 同时校验[遥测快照与串口格式](../../firmware/components/will_telemetry/README.md)。
 
 | 例程 | 预期行为 |
 | --- | --- |
@@ -43,8 +45,8 @@ ctest --test-dir /tmp/willos-wcp-host --output-on-failure
 
 ```bash
 . ~/esp/esp-idf-v5.5.4/export.sh
-idf.py -C text/wcp/esp32c61 build
-idf.py -C text/wcp/esp32c61 -p /dev/ttyACM0 flash monitor
+idf.py -C tests/wcp/esp32c61 build
+idf.py -C tests/wcp/esp32c61 -p /dev/ttyACM0 flash monitor
 ```
 
 1. 无本地配置时，串口只打印 `sta_mac`，可据此收集实际 MAC。复制 `esp32c61/main/wcp_local_profile.h.example` 为同目录下的 `wcp_local_profile.h`。为本次要烧录的节点填自己的 ID、其他节点的 ID/MAC、信道和实验模式。每次修改后为对应设备重新构建、烧录，保留设备 NVS。
@@ -55,7 +57,7 @@ idf.py -C text/wcp/esp32c61 -p /dev/ttyACM0 flash monitor
 以监视器日志中的 `sample` 行统计端到端回显，`stats` 行提供 WCP ACK 延迟、发送字节数、重传、MAC 失败和资源峰值。ACK 分位数使用最近 128 个成功样本。计算耗时行的单位为微秒。CPU 行输出任务累计时间与系统累计时间，使用两次采样间的差值计算占用率。
 
 ```bash
-python3 text/wcp/summarize.py board.log --seconds 60
+python3 tests/wcp/summarize.py board.log --seconds 60
 ```
 
 主固件的 WCP 入口通过 `CONFIG_WILL_WCP_ENABLE` 启用，使用 `firmware/main/wcp_local_profile.h.example` 配置。协议细节见 [WCP 文档](../../docs/wcp/protocol_spec.md)。

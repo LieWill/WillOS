@@ -4,8 +4,8 @@
 
 ```bash
 . ~/esp/esp-idf-v5.5.4/export.sh
-idf.py -C text/wcp/port -B ~/will-port-build build
-idf.py -C text/wcp/port -B ~/will-port-build -p /dev/ttyACM0 flash monitor
+idf.py -C tests/wcp/port -B ~/will-port-build build
+idf.py -C tests/wcp/port -B ~/will-port-build -p /dev/ttyACM0 flash monitor
 ```
 
 port,info 输出核数、芯片修订、Flash 字节数、片内堆和 PSRAM 堆字节数。预期 psram、flash_read_write_remap 和 task_block_resume 各输出 PASS。Flash 测试用不同数据验证第二次重新映射后的读取。记录模块型号、ESP-IDF 版本、全部串口结果及重启行为。
@@ -19,9 +19,9 @@ port,info 输出核数、芯片修订、Flash 字节数、片内堆和 PSRAM 堆
 以下单独构建会开启 Flash 指令映射和故意取指异常。默认探针关闭这两项。仅在测试板上刷写这个镜像。实验版先运行常规探针，再运行指令测试。
 
 ```bash
-idf.py -C text/wcp/port -B ~/will-port-experimental \
+idf.py -C tests/wcp/port -B ~/will-port-experimental \
   -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.experimental' build
-idf.py -C text/wcp/port -B ~/will-port-experimental -p /dev/ttyACM0 flash monitor
+idf.py -C tests/wcp/port -B ~/will-port-experimental -p /dev/ttyACM0 flash monitor
 ```
 
 实验固件通过 ESP-IDF 的指令地址映射执行两个固定的短函数。写入目标为 will_probe 同一个扇区，且两次映射之间重新擦写与同步。期望分别输出 42 和 54，随后输出 `port,instruction_remap,PASS`。记录映射虚拟地址、返回值和任意 ESP-IDF 错误。取指异常实验输出 `port,instruction_fault,BEGIN`，跳向地址 0，并由现有 SDK panic 路径记录 mepc、mcause 和 mtval 后停机。若指令映射实验先失败，可在 menuconfig 关闭它后单独编译异常探针。该日志用于识别异常，只能证明观测到的触发路径。

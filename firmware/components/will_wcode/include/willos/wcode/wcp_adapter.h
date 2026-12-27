@@ -1,6 +1,7 @@
 #ifndef WILL_WCODE_WCP_ADAPTER_H
 #define WILL_WCODE_WCP_ADAPTER_H
 #include "willos/rpc/wcp_rpc.h"
+#include "willos/wcode/pages.h"
 
 /* The result bytes have passed the WCP RPC CRC. The loader still validates
  * manifest, ABI and authenticity before caching, relocating or executing them.
@@ -9,4 +10,40 @@ will_wcp_status_t will_wcode_wcp_fetch(will_wcp_rpc_t *rpc, uint8_t peer,
                                        uint64_t code_id, uint32_t version,
                                        uint32_t block, uint64_t timeout_ms,
                                        will_wcp_rpc_done_t done, void *ctx);
+
+enum { WILL_WCODE_BLOCK_SIZE = 1024 };
+typedef struct {
+    will_code_unit_id_t id;
+    const uint8_t *bytes;
+    size_t size;
+} will_wcode_blob_t;
+typedef struct will_wcode_wcp will_wcode_wcp_t;
+typedef struct {
+    const will_code_catalog_t *catalog;
+    const will_code_manifest_t *pages;
+    const will_wcode_blob_t *code, *images;
+    size_t code_count, image_count;
+    bool (*peer_ready)(void *, uint8_t);
+    void (*wake)(void *);
+    void *ctx;
+} will_wcode_wcp_config_t;
+
+will_wcode_wcp_t *will_wcode_wcp_create(will_wcp_t *, const will_wcode_wcp_config_t *);
+void will_wcode_wcp_bind_rpc(will_wcode_wcp_t *, will_wcp_rpc_t *);
+will_status_t will_wcode_wcp_stop(will_wcode_wcp_t *);
+void will_wcode_wcp_destroy(will_wcode_wcp_t *);
+will_wcp_rpc_result_t will_wcode_wcp_provide(void *, will_wcp_type_t, uint8_t,
+    uint64_t, uint32_t, const uint8_t *, size_t, uint8_t *, size_t, size_t *);
+will_wcp_status_t will_wcode_wcp_get(will_wcode_wcp_t *, will_code_unit_id_t,
+    uint32_t block, uint32_t timeout_ms, will_wcp_rpc_done_t, void *);
+unsigned will_wcode_wcp_page_batch(const will_wcode_wcp_t *, uint8_t peer);
+will_wcp_status_t will_wcode_wcp_page_request(will_wcode_wcp_t *,
+    const will_code_page_t *, unsigned offset, unsigned length,
+    uint32_t timeout_ms, will_wcp_rpc_done_t, void *);
+bool will_wcode_wcp_ready(const will_wcode_wcp_t *);
+void will_wcode_wcp_poll(will_wcode_wcp_t *);
+#ifdef ESP_PLATFORM
+will_status_t will_wcode_wcp_page_pull(void *, const will_code_page_t *,
+                                      unsigned offset, void *, unsigned length);
+#endif
 #endif

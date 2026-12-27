@@ -9,6 +9,7 @@ enum { WILL_TXN_RESOURCES = 4 };
 #else
 enum { WILL_TXN_RESOURCES = 16 };
 #endif
+enum { WILL_TXN_MAX_IN_FLIGHT = 3 };
 enum { WILL_TXN_STORE_SIZE = 13 * WILL_TXN_RESOURCES };
 typedef struct will_txn will_txn_t;
 typedef struct {
@@ -22,8 +23,8 @@ typedef struct {
     void *ctx;
     bool (*prepare)(void *, uint32_t sequence, uint8_t page,
                     will_resource_t previous, will_resource_t next);
-    will_wcp_status_t (*progress)(void *);
-    void (*finish)(void *, will_resource_t committed);
+    will_wcp_status_t (*progress)(void *, uint32_t sequence, uint8_t page);
+    void (*finish)(void *, uint32_t sequence, uint8_t page, will_resource_t committed);
 } will_txn_participant_t;
 bool will_txn_participant(will_txn_t *, const will_txn_participant_t *);
 will_wcp_status_t will_txn_change(will_txn_t *, uint8_t page, uint8_t owner,
@@ -44,6 +45,35 @@ typedef struct {
     void *ctx;
 } will_txn_config_t;
 will_txn_t *will_txn_create(will_wcp_t *, const will_txn_config_t *);
+
+typedef enum {
+    WILL_TXN_STORE_OK,
+    WILL_TXN_STORE_MISSING,
+    WILL_TXN_STORE_ERROR
+} will_txn_store_result_t;
+/* One service serializes this backend. read takes the capacity and returns
+ * the actual size on success. An interrupted write may leave the old or new
+ * record. commit makes the preceding write durable. close and now_us are
+ * optional. A successful create owns ctx until destroy. */
+typedef struct {
+    void *ctx;
+    will_txn_store_result_t (*read)(void *, const char *, uint8_t *, size_t *);
+    bool (*write)(void *, const char *, const uint8_t *, size_t);
+    bool (*commit)(void *);
+    void (*close)(void *);
+    uint64_t (*now_us)(void *);
+} will_txn_store_ops_t;
+will_txn_t *will_txn_create_with_store(will_wcp_t *, const will_txn_config_t *,
+                                       const will_txn_store_ops_t *);
+/* A failure may leave a decision indeterminate. Service stays fenced until
+ * the caller recreates it and replays durable storage. */
+bool will_txn_storage_failed(const will_txn_t *);
+uint64_t will_txn_commit_us(const will_txn_t *);
+/* Reconfigure a quiescent service. A promoted replica must have an
+ * installed directory. Durable followers need external reconciliation. */
+bool will_txn_set_leader(will_txn_t *, will_leader_t);
+bool will_txn_set_policy(will_txn_t *, will_member_policy_t);
+
 /* Attach the address layout before the first view is installed. A bound
  * transaction service can only be attached again with the same layout. */
 bool will_txn_bind_layout(will_txn_t *, will_wcp_t *, uint64_t base,
@@ -61,9 +91,16 @@ will_wcp_status_t will_txn_request(will_txn_t *, uint8_t page, uint8_t owner,
 bool will_txn_committed(const will_txn_t *, uint8_t requester, uint32_t id,
                         uint8_t page, uint32_t view);
 uint64_t will_txn_deadline(const will_txn_t *);
+uint64_t will_txn_page_deadline(const will_txn_t *, uint8_t page);
+bool will_txn_has_pending(const will_txn_t *);
+uint8_t will_txn_participants(const will_txn_t *);
+void will_txn_sync_stats(const will_txn_t *, will_member_stats_t *);
+uint64_t will_txn_service_deadline_ms(const will_txn_t *);
 uint64_t will_txn_saves(const will_txn_t *);
 bool will_txn_abort(will_txn_t *);
 will_txn_state_t will_txn_state(const will_txn_t *);
+will_txn_state_t will_txn_page_state(const will_txn_t *, uint8_t page);
+bool will_txn_page_ready(const will_txn_t *, uint8_t page);
 bool will_txn_get(const will_txn_t *, uint8_t resource, will_resource_t *out);
 /* View readiness is independent of a transaction being in flight.
  * A pending resource retains its committed value until the decision. */

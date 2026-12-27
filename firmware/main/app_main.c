@@ -27,6 +27,7 @@ bool will_wcp_load_profile(will_wcp_config_t *, will_wcp_espnow_config_t *);
 
 #if CONFIG_WILL_CLUSTER_ENABLE
 #include "willos/txn/nvs.h"
+#include "willos/telemetry/snapshot.h"
 
 typedef struct {
     will_runtime_t *runtime;
@@ -43,6 +44,19 @@ static void cluster_tick(will_wcp_t *net, uint64_t now, void *ctx) {
                  state == WILL_RUNTIME_ACTIVE ? "ACTIVE" : "SYNCHRONIZING");
         loop->previous = state;
     }
+#if CONFIG_WILL_TELEMETRY_PERIOD_MS > 0
+    static uint64_t next_sample;
+    if (now >= next_sample) {
+        char csv[384];
+        will_telemetry_snapshot_t sample;
+        if (will_telemetry_sample(loop->runtime, &sample)) {
+            int n = will_telemetry_csv(csv, sizeof(csv), now, &sample);
+            if (n > 0 && (size_t)n < sizeof(csv))
+                ESP_LOGI(TAG, "%s", csv);
+        }
+        next_sample = now + CONFIG_WILL_TELEMETRY_PERIOD_MS;
+    }
+#endif
     will_app_runtime_tick(loop->runtime);
 }
 #endif
@@ -73,6 +87,9 @@ static void run_wcp(void) {
 #if CONFIG_WILL_CLUSTER_ENABLE
     will_runtime_config_t runtime_config = {
         .network = config,
+#if CONFIG_WILL_MEMBER_QUORUM
+        .quorum = true,
+#endif
         .master = CONFIG_WILL_MASTER_ID,
         .roster = CONFIG_WILL_ROSTER,
         .page_size = CONFIG_WILL_PAGE_SIZE,

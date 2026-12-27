@@ -27,7 +27,7 @@ will_gaddr_space_t *will_gaddr_create(will_wcp_t *net, will_txn_t *txn,
     space->net = net;
     space->txn = txn;
     space->local = will_wcp_local_id(net);
-    space->master = view->master;
+    space->was_leader = space->local == view->leader.leader_id;
     space->base = base;
     space->page_size = page_size;
     if (!gaddr_register(space)) {
@@ -44,13 +44,14 @@ will_gaddr_space_t *will_gaddr_create(will_wcp_t *net, will_txn_t *txn,
 void will_gaddr_destroy(will_gaddr_space_t *space) {
     if (!space)
         return;
-    will_wcp_register(space->net,
-                      space->local == space->master ? WILL_WCP_ADDR_REQ
-                                                    : WILL_WCP_ADDR_RESULT,
-                      NULL, NULL);
-    will_wcp_cancel(space->net, space->ticket);
-    if (space->done)
-        space->done(WILL_ERR_CANCELLED, space->pending.page, space->done_ctx);
+    will_wcp_register(space->net, WILL_WCP_ADDR_REQ, NULL, NULL);
+    will_wcp_register(space->net, WILL_WCP_ADDR_RESULT, NULL, NULL);
+    for (unsigned i = 0; i < GADDR_CALLS; ++i) {
+        gaddr_call_t *call = &space->calls[i];
+        will_wcp_cancel(space->net, call->ticket);
+        if (call->done)
+            call->done(WILL_ERR_CANCELLED, call->pending.page, call->done_ctx);
+    }
     free(space);
 }
 

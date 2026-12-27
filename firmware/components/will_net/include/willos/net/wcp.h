@@ -168,4 +168,6 @@ size_t will_wcp_frame_limit(const will_wcp_t *wcp);
 uint8_t will_wcp_local_id(const will_wcp_t *wcp);
 uint64_t will_wcp_epoch(const will_wcp_t *wcp);
 bool will_wcp_secure(const will_wcp_t *wcp);
+/* Owner-task event counter. Compare for changes, allowing wraparound. */
+uint32_t will_wcp_progress(const will_wcp_t *w);
 #endif

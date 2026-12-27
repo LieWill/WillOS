@@ -3,10 +3,20 @@ enum { WILL_MEMBER_SNAPSHOT_MAX = 224, WILL_MEMBER_LAYOUT_BYTES = 16 };
 #include "willos/net/wcp.h"
 
 typedef struct will_member will_member_t;
+typedef struct { uint32_t term; uint8_t leader_id; } will_leader_t;
+typedef enum { WILL_MEMBER_ALL, WILL_MEMBER_QUORUM } will_member_policy_t;
+typedef struct { uint32_t full, diff, fallback; uint64_t bytes; } will_member_stats_t;
+bool will_member_set_leader(will_member_t *, will_leader_t);
+bool will_member_set_policy(will_member_t *, will_member_policy_t);
+uint8_t will_member_participants(const will_member_t *);
+uint64_t will_member_deadline(const will_member_t *);
+void will_member_stats(const will_member_t *, will_member_stats_t *);
 typedef struct {
     uint64_t epoch[WILL_WCP_MAX_NODES + 1];
     uint32_t version;
     uint8_t master, roster, reachable, synchronized;
+    will_member_policy_t policy;
+    will_leader_t leader;
 } will_member_view_t;
 typedef struct {
     size_t (*snapshot)(void *, uint8_t *, size_t);

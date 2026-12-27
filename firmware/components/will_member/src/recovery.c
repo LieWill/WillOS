@@ -36,20 +36,80 @@ static void delivered(will_wcp_status_t status, void *ctx) {
     link->ticket = 0;
     if (status == WILL_WCP_OK && link->version == members->view.version)
         members->view.synchronized |= link->bit;
-    else
+    else {
+        members->stats.fallback += link->diff;
+        link->base.size = 0;
         link->retry = members->now + 50;
+    }
 }
 static void requested(will_wcp_status_t status, void *ctx) {
     (void)status;
     ((member_link_t *)ctx)->ticket = 0;
 }
+static bool needs_view(const will_member_t *m) {
+    uint8_t id = m->view.master;
+    return !(m->view.synchronized & will_member_bit(id)) ||
+           !will_member_matches(m, id, m->view.version);
+}
+
+uint64_t will_member_deadline(const will_member_t *m) {
+    if (!m)
+        return UINT64_MAX;
+    const will_member_view_t *v = &m->view;
+    if (m->local != v->master)
+        return needs_view(m) && !m->links[v->master].ticket &&
+               (v->reachable & will_member_bit(v->master)) ?
+               m->next_request : UINT64_MAX;
+    if (!v->version || (v->policy == WILL_MEMBER_ALL && v->reachable != v->roster))
+        return UINT64_MAX;
+    uint64_t next = UINT64_MAX;
+    for (unsigned i = 1; i <= WILL_WCP_MAX_NODES; ++i) {
+        const member_link_t *l = &m->links[i];
+        if (i != m->local && (v->reachable & ~v->synchronized & l->bit) &&
+            !l->ticket && l->retry < next)
+            next = l->retry;
+    }
+    return next;
+}
+
+static void remember(member_base_t *b, const uint8_t *body, size_t size,
+                     uint32_t version, bool diff) {
+    memcpy(b->body, body, size);
+    b->version = version;
+    b->size = size;
+    b->serial = diff ? b->serial + 1 : 1;
+}
+
+/* A zero roster selects a sorted list of (offset16, value8) changes.
+ * The reliable ticket fences reuse of the speculative base until ACK. */
+static size_t delta(const member_base_t *b, const uint8_t *body, size_t size,
+                    uint32_t version, uint8_t *out) {
+    if (b->size != size || version < b->version || version - b->version > 4 ||
+        b->serial == UINT32_MAX)
+        return 0;
+    out[0] = 0;
+    will_wcp_write_le(out + 1, b->version, 4);
+    will_wcp_write_le(out + 5, b->serial, 4);
+    size_t used = 9;
+    for (size_t i = 0; i < size; ++i) {
+        if (body[i] == b->body[i])
+            continue;
+        if (used + 3 >= size)
+            return 0;
+        will_wcp_write_le(out + used, i, 2);
+        out[used + 2] = body[i];
+        used += 3;
+    }
+    return used;
+}
+
 void member_recover(will_member_t *members) {
     will_member_view_t *view = &members->view;
     size_t prefix = members->layout_bound ? WILL_MEMBER_LAYOUT_BYTES : 0;
     if (members->local != view->master) {
         member_link_t *master = &members->links[view->master];
         if (!master->ticket && (view->reachable & will_member_bit(view->master)) &&
-            !will_member_ready(members) &&
+            needs_view(members) &&
             members->now >= members->next_request) {
             will_wcp_send(members->net, view->master, WILL_WCP_VIEW,
                           members->layout, prefix, &request, requested,
@@ -58,7 +118,8 @@ void member_recover(will_member_t *members) {
         }
         return;
     }
-    if (view->reachable != view->roster || view->synchronized == view->roster ||
+    if ((view->policy == WILL_MEMBER_ALL && view->reachable != view->roster) ||
+        !(view->reachable & ~view->synchronized) ||
         !view->version)
         return;
     uint8_t data[WILL_MEMBER_LAYOUT_BYTES + VIEW_BYTES + SNAPSHOT_MAX] = {0};
@@ -78,13 +139,25 @@ void member_recover(will_member_t *members) {
     options.transaction = view->version;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         member_link_t *link = &members->links[id];
-        if (!(view->roster & link->bit) || (view->synchronized & link->bit) ||
+        if (!(view->reachable & link->bit) || (view->synchronized & link->bit) ||
             link->ticket || members->now < link->retry || id == members->local)
             continue;
         link->version = view->version;
-        will_wcp_send(members->net, id, WILL_WCP_VIEW, data,
-                      prefix + VIEW_BYTES + length, &options, delivered, link,
-                      &link->ticket);
+        uint8_t patch[sizeof(data)];
+        size_t size = VIEW_BYTES + length;
+        memcpy(patch, data, prefix);
+        size_t n = prefix ? delta(&link->base, body, size, view->version, patch + prefix) : 0;
+        size_t sent = prefix + (n ? n : size);
+        if (will_wcp_send(members->net, id, WILL_WCP_VIEW, n ? patch : data,
+                          sent, &options, delivered, link, &link->ticket) != WILL_WCP_OK) {
+            link->retry = members->now + 50;
+            continue;
+        }
+        link->diff = n != 0;
+        remember(&link->base, body, size, view->version, link->diff);
+        members->stats.bytes += sent;
+        members->stats.diff += link->diff;
+        members->stats.full += !link->diff;
     }
 }
 bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
@@ -103,16 +176,39 @@ bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         return true;
     }
     size_t length = msg->length - prefix;
-    if (msg->peer != view->master || length < VIEW_BYTES ||
+    if (msg->peer != view->master || !length ||
+        (msg->transaction >> 16) != view->leader.term - 1 ||
         length > VIEW_BYTES + SNAPSHOT_MAX || !msg->transaction)
         return false;
     const uint8_t *body = msg->data + prefix;
-    if (body[0] != view->roster)
+    member_base_t *base = &members->links[view->master].base;
+    uint8_t decoded[sizeof(base->body)];
+    bool diff = !body[0];
+    if (diff) {
+        if (!prefix || !base->size || length < 9 || length >= base->size ||
+            (length - 9) % 3 || will_wcp_read_le(body + 1, 4) != base->version ||
+            will_wcp_read_le(body + 5, 4) != base->serial ||
+            msg->transaction - base->version > 4)
+            return false;
+        memcpy(decoded, base->body, base->size);
+        unsigned last = 0;
+        for (size_t pos = 9; pos < length; pos += 3) {
+            unsigned offset = will_wcp_read_le(body + pos, 2);
+            if (offset <= last || offset >= base->size)
+                return false;
+            decoded[offset] = body[pos + 2];
+            last = offset;
+        }
+        body = decoded;
+        length = base->size;
+    }
+    if (length < VIEW_BYTES || body[0] != view->roster)
         return false;
     will_member_view_t next = *view;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         next.epoch[id] = will_wcp_read_le(body + 1 + (id - 1) * 8, 8);
-        if (!!next.epoch[id] != !!(view->roster & will_member_bit(id)))
+        if (!!next.epoch[id] != !!(view->roster & will_member_bit(id)) &&
+            (next.epoch[id] || view->policy != WILL_MEMBER_QUORUM))
             return false;
     }
     will_wcp_node_status_t status;
@@ -135,6 +231,7 @@ bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
                                       body + VIEW_BYTES, size)
             : size != 0)
         return false;
+    remember(base, body, length, next.version, diff);
     *view = next;
     /* A pushed snapshot can overtake our queued recovery request. Sending
      * it after the snapshot ACK would invalidate the first transaction. */

@@ -12,7 +12,6 @@
 typedef TaskHandle_t worker_id_t;
 #else
 #include <pthread.h>
-#include <sched.h>
 typedef pthread_t worker_id_t;
 #endif
 #ifdef ESP_PLATFORM
@@ -29,8 +28,10 @@ typedef struct {
 } object_t;
 
 /* WCP fragments each batch and selectively resends missing fragments. */
-enum { SESSION = 12, HEADER = SESSION + 8, BATCH = 4096 };
+enum { SESSION = 12, HEADER = SESSION + 8, BATCH = 4096, FETCH_SLOTS = 3,
+       SCRUB_SLICE = 16384, SCRUB_INTERVAL_MS = 8 };
 typedef struct {
+    will_wdsm_memory_t *memory;
     uint32_t sequence, offset, ticket;
     uint8_t page, source, session[SESSION];
     will_resource_t next;
@@ -43,6 +44,7 @@ typedef struct {
 
 enum { FETCH_HEADER = 35 };
 typedef struct {
+    will_wdsm_memory_t *memory;
     uint8_t header[FETCH_HEADER], peer;
     uint32_t ticket, id;
     uint64_t deadline;
@@ -52,25 +54,31 @@ typedef struct {
 } fetch_t;
 
 struct ownership {
-    fetch_t fetch;
+    fetch_t fetches[FETCH_SLOTS];
     uint32_t fetch_id;
     worker_id_t service;
 #ifdef ESP_PLATFORM
     StaticSemaphore_t pin_storage;
     SemaphoreHandle_t pin_signal;
+#else
+    pthread_mutex_t pin_lock;
+    pthread_cond_t pin_signal;
 #endif
+    void (*wake)(void *);
+    void *wake_ctx;
     atomic_uint pin_phase;
     will_mem_ref_t pin_ref;
     uint16_t pin_timeout;
     will_status_t pin_result;
-    uint8_t scrub_cursor;
+    uint8_t scrub_cursor, move_cursor;
     bool pinned;
     uint8_t pin_page;
     object_t objects[WILL_TXN_RESOURCES];
-    move_t move;
+    move_t moves[WILL_TXN_MAX_IN_FLIGHT];
     will_mmu_window_t window;
     will_wdsm_stats_t stats;
-    uint64_t last_poll;
+    uint64_t last_poll, scrub_due;
+    uint16_t scrub_depth;
     bool started, stopping;
 };
 
@@ -96,10 +104,49 @@ bool will_mem_enable_window(will_wdsm_memory_t *m) {
 bool will_mem_faultable(const will_wdsm_memory_t *m) {
     return m && m->managed && m->managed->window.faultable;
 }
-static void fetch_finish(will_wdsm_memory_t *m, will_status_t status) {
-    fetch_t op = m->managed->fetch;
-    m->managed->fetch = (fetch_t){0};
+void will_wdsm_set_wake(will_wdsm_memory_t *m, void (*wake)(void *), void *ctx) {
+    if (m) {
+        m->managed->wake = wake;
+        m->managed->wake_ctx = ctx;
+    }
+}
+
+void ownership_wake(will_wdsm_memory_t *m) {
+    if (m->managed->wake)
+        m->managed->wake(m->managed->wake_ctx);
+#ifdef ESP_PLATFORM
+    else
+        will_wcp_espnow_wake();
+#endif
+}
+
+static move_t *move_by_page(struct ownership *o, uint8_t page) {
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
+        if (o->moves[i].sequence && o->moves[i].page == page)
+            return &o->moves[i];
+    return NULL;
+}
+
+static move_t *move_slot(struct ownership *o, uint8_t page) {
+    if (move_by_page(o, page))
+        return NULL;
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
+        if (!o->moves[i].sequence)
+            return &o->moves[i];
+    return NULL;
+}
+
+static move_t *move_by_sequence(struct ownership *o, uint32_t sequence) {
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
+        if (o->moves[i].sequence == sequence)
+            return &o->moves[i];
+    return NULL;
+}
+
+static void fetch_finish(will_wdsm_memory_t *m, fetch_t *slot, will_status_t status) {
+    fetch_t op = *slot;
     will_wcp_cancel(m->net, op.ticket);
+    *slot = (fetch_t){0};
     op.done(status, op.ctx);
 }
 
@@ -112,6 +159,8 @@ static void release_extent(struct ownership *o, will_mm_extent_t *e) {
     }
     size_t page = (e->data - o->window.storage) / o->window.page_size;
     object_t *obj = &o->objects[page];
+    if (obj->state != SCRUBBING)
+        ++o->scrub_depth;
     obj->state = SCRUBBING;
     obj->scrub = 0;
     *e = (will_mm_extent_t){0};
@@ -124,16 +173,19 @@ static void scrub_step(struct ownership *s) {
         if (obj->state != SCRUBBING)
             continue;
         size_t n = s->window.page_size - obj->scrub;
-        if (n > BATCH)
-            n = BATCH;
+        if (n > SCRUB_SLICE)
+            n = SCRUB_SLICE;
         if (!will_mmu_copy(&s->window, page, obj->scrub, NULL, n, true)) {
             obj->state = POISONED;
+            --s->scrub_depth;
             return;
         }
         obj->scrub += n;
         s->stats.scrubbed_bytes += n;
-        if (obj->scrub == s->window.page_size)
+        if (obj->scrub == s->window.page_size) {
             obj->state = will_mmu_sync(&s->window, page) ? EMPTY : POISONED;
+            --s->scrub_depth;
+        }
         return;
     }
 }
@@ -147,8 +199,8 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
                     will_resource_t next) {
     will_wdsm_memory_t *m = ctx;
     object_t *obj = &m->managed->objects[page];
-    move_t *x = &m->managed->move;
-    if ((m->managed->pinned && m->managed->pin_page == page) || x->sequence ||
+    move_t *x = move_slot(m->managed, page);
+    if ((m->managed->pinned && m->managed->pin_page == page) || !x ||
         next.bytes > will_gaddr_page_size(m->directory))
         return false;
 #ifdef CONFIG_WILL_PMA_WINDOW
@@ -201,8 +253,9 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
     if (old.owner == m->local && obj->state == VALID)
         obj->state = FROZEN;
     m->managed->started = true;
-    *x = (move_t){.start = memory_now(m),
-                  .deadline = will_txn_deadline(m->txn),
+    *x = (move_t){.memory = m,
+                  .start = memory_now(m),
+                  .deadline = will_txn_page_deadline(m->txn, page),
                   .sequence = sequence,
                   .page = page,
                   .source = old.owner,
@@ -210,7 +263,7 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
                   .staging = staging};
     /* A worker-to-worker WCP frame carries both worker epochs. Bind it
      * to the coordinator boot and view as well, since sequences can restart. */
-    will_write_le(x->session, view->epoch[m->master], 8);
+    will_write_le(x->session, view->epoch[memory_leader(m)], 8);
     will_write_le(x->session + 8, view->version, 4);
     return true;
 }
@@ -218,9 +271,11 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
 /* Only the committed directory (including a recovery snapshot) may unfreeze
  * a source or publish a destination. Local request timeout is not a decision.
  */
-static void finish(void *ctx, will_resource_t entry) {
+static void finish(void *ctx, uint32_t sequence, uint8_t page, will_resource_t entry) {
     will_wdsm_memory_t *m = ctx;
-    move_t *x = &m->managed->move;
+    move_t *x = move_by_page(m->managed, page);
+    if (!x || x->sequence != sequence)
+        return;
     object_t *obj = &m->managed->objects[x->page];
     if (x->source && x->next.owner && x->source == m->local) {
         will_wdsm_stats_t *s = &m->managed->stats;
@@ -261,6 +316,7 @@ static void finish(void *ctx, will_resource_t entry) {
                  (unsigned long)entry.ownership, x->ready, obj->state);
 #endif
     *x = (move_t){0};
+    ownership_wake(m);
 }
 
 /* Fill whole windows, balancing the last two batches so an 8 KiB
@@ -301,6 +357,7 @@ static void delivered(will_wcp_status_t status, void *ctx) {
         x->told = status == WILL_WCP_OK;
     else if (status != WILL_WCP_OK)
         x->failed = 1;
+    ownership_wake(x->memory);
 }
 
 static void pushed(will_wcp_status_t status, void *ctx) {
@@ -310,8 +367,8 @@ static void pushed(will_wcp_status_t status, void *ctx) {
         x->offset += x->batch;
 }
 
-static will_wcp_status_t control(will_wdsm_memory_t *m, uint8_t peer, will_wcp_type_t type) {
-    move_t *x = &m->managed->move;
+static will_wcp_status_t control(will_wdsm_memory_t *m, move_t *x, uint8_t peer,
+                                 will_wcp_type_t type) {
     const will_wcp_options_t options = {WILL_WCP_P0, true, x->sequence};
     uint8_t data[SESSION + 4];
     memcpy(data, x->session, SESSION);
@@ -341,16 +398,18 @@ static will_wcp_status_t control(will_wdsm_memory_t *m, uint8_t peer, will_wcp_t
 
 /* Called only by the coordinator after unanimous PREPARE. A transport ACK
  * never substitutes for the destination's explicit readiness. */
-static will_wcp_status_t progress(void *ctx) {
+static will_wcp_status_t progress(void *ctx, uint32_t sequence, uint8_t page) {
     will_wdsm_memory_t *m = ctx;
-    move_t *x = &m->managed->move;
+    move_t *x = move_by_page(m->managed, page);
+    if (!x || x->sequence != sequence)
+        return WILL_WCP_REJECTED;
     if (!x->source || !x->next.owner)
         return WILL_WCP_OK;
     if (x->failed)
         return WILL_WCP_REJECTED;
     if (!x->authorized) {
         if (x->source != m->local) {
-            will_wcp_status_t status = control(m, x->source, WILL_WCP_MOVE_TRANSFER);
+            will_wcp_status_t status = control(m, x, x->source, WILL_WCP_MOVE_TRANSFER);
             if (status != WILL_WCP_OK)
                 return status;
         }
@@ -359,7 +418,7 @@ static will_wcp_status_t progress(void *ctx) {
     return x->ready ? WILL_WCP_OK : WILL_WCP_BUSY;
 }
 
-static bool pending(will_wdsm_memory_t *m, move_t *x) {
+static bool pending(const will_wdsm_memory_t *m, const move_t *x) {
     will_resource_t current;
     uint8_t target;
     return x->sequence && x->source && x->next.owner &&
@@ -367,7 +426,7 @@ static bool pending(will_wdsm_memory_t *m, move_t *x) {
            current.owner == x->source;
 }
 
-static bool connected(will_wdsm_memory_t *m, uint8_t peer) {
+static bool connected(const will_wdsm_memory_t *m, uint8_t peer) {
     will_wcp_node_status_t status;
     return will_wcp_node_status(m->net, peer, &status) && status.online &&
            status.epoch == will_txn_view(m->txn)->epoch[peer];
@@ -375,46 +434,34 @@ static bool connected(will_wdsm_memory_t *m, uint8_t peer) {
 
 static void pin_poll(will_wdsm_memory_t *m);
 
-static void move_poll(will_wdsm_memory_t *m) {
-#ifdef CONFIG_WILL_PMA_WINDOW
-    will_fault_poll(m);
-#endif
-    move_t *x = &m->managed->move;
+static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
     struct ownership *state = m->managed;
-    uint64_t now = memory_now(m);
-    if (state->last_poll && now - state->last_poll > state->stats.max_service_gap_ms)
-        state->stats.max_service_gap_ms = now - state->last_poll;
-    state->last_poll = now;
-    fetch_t *op = &state->fetch;
-    if (op->done) {
-        if (now >= op->deadline)
-            fetch_finish(m, WILL_ERR_TIMEOUT);
-        else if (op->error)
-            fetch_finish(m, op->error);
-        else if (!connected(m, op->peer))
-            fetch_finish(m, WILL_ERR_OFFLINE);
-    }
-    if (x->ticket || !pending(m, x) || now < x->retry)
+    uint8_t leader = memory_leader(m);
+    if (x->ticket || !pending(m, x))
         return;
-    if (now >= x->deadline) {
-        if (!x->failed && m->local != m->master &&
-            (m->local == x->source || m->local == x->next.owner)) {
-            x->failed = 4;
-            control(m, m->master, WILL_WCP_MOVE_FAILED);
-        }
-        return;
+    bool report = m->local != leader &&
+        (m->local == x->source || m->local == x->next.owner);
+    if (!x->failed && now >= x->deadline) {
+        if (!report)
+            return;
+        x->failed = 4;
+        x->retry = now;
     }
+    if (now < x->retry)
+        return;
     if (x->failed) {
-        if (!x->told && m->local != m->master) {
-            control(m, m->master, WILL_WCP_MOVE_FAILED);
+        if (!x->told && report) {
+            control(m, x, leader, WILL_WCP_MOVE_FAILED);
             x->retry = now + 20;
         }
         return;
     }
-    if (m->local == x->next.owner && m->local != m->master && x->ready && !x->reported) {
-        will_wcp_status_t status = control(m, m->master, WILL_WCP_MOVE_READY);
+    if (report && m->local == x->next.owner && x->ready && !x->reported) {
+        will_wcp_status_t status = control(m, x, leader, WILL_WCP_MOVE_READY);
         x->reported = status == WILL_WCP_OK;
         x->failed = !x->reported && status != WILL_WCP_BUSY;
+        if (status == WILL_WCP_BUSY)
+            x->retry = now + 4;
         return;
     }
     if (m->local == x->next.owner && !x->ready && !connected(m, x->source)) {
@@ -425,6 +472,10 @@ static void move_poll(will_wdsm_memory_t *m) {
         return;
     will_wcp_peer_limits_t limits;
     if (!connected(m, x->next.owner) || !will_wcp_peer_limits(m->net, x->next.owner, &limits)) {
+        x->failed = 5;
+        return;
+    }
+    if (limits.max_message <= HEADER) {
         x->failed = 5;
         return;
     }
@@ -472,9 +523,40 @@ static void move_poll(will_wdsm_memory_t *m) {
 
 void ownership_poll(will_wdsm_memory_t *m) {
     pin_poll(m);
-    move_poll(m);
-    if (m->managed->window.storage)
-        scrub_step(m->managed);
+#ifdef CONFIG_WILL_PMA_WINDOW
+    will_fault_poll(m);
+#endif
+    struct ownership *state = m->managed;
+    uint64_t now = memory_now(m);
+    uint64_t gap = state->last_poll ? now - state->last_poll : 0;
+    if (gap > state->stats.max_service_gap_ms)
+        state->stats.max_service_gap_ms = gap > UINT32_MAX ? UINT32_MAX : (uint32_t)gap;
+    state->last_poll = now;
+    for (unsigned i = 0; i < FETCH_SLOTS; ++i) {
+        fetch_t *op = &state->fetches[i];
+        if (!op->done)
+            continue;
+        if (now >= op->deadline)
+            fetch_finish(m, op, WILL_ERR_TIMEOUT);
+        else if (op->error)
+            fetch_finish(m, op, op->error);
+        else if (!connected(m, op->peer))
+            fetch_finish(m, op, WILL_ERR_OFFLINE);
+    }
+    unsigned first = state->move_cursor;
+    state->move_cursor = (first + 1) % WILL_TXN_MAX_IN_FLIGHT;
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i) {
+        move_t *x = &state->moves[(first + i) % WILL_TXN_MAX_IN_FLIGHT];
+        uint8_t failed = x->failed;
+        move_poll(m, x, now);
+        if (failed != x->failed)
+            ownership_wake(m);
+    }
+    /* Run one maintenance slice after serving application and network work. */
+    if (state->scrub_depth && now >= state->scrub_due) {
+        scrub_step(state);
+        state->scrub_due = now + SCRUB_INTERVAL_MS;
+    }
 }
 
 static bool same_bytes(struct ownership *state, move_t *x, uint32_t offset, const uint8_t *data,
@@ -497,13 +579,13 @@ static bool same_bytes(struct ownership *state, move_t *x, uint32_t offset, cons
 
 static bool fetch_receive(will_wdsm_memory_t *, const will_wcp_message_t *);
 
-static bool reject_batch(will_wdsm_memory_t *m, uint8_t reason) {
-    move_t *x = &m->managed->move;
+static bool reject_batch(will_wdsm_memory_t *m, move_t *x, uint8_t reason) {
     /* A lost READY can still own the control ticket. Stop retransmitting
      * it before sending the failure notice via the same ticket. */
     x->failed = reason;
     if (x->reported && x->ticket)
         will_wcp_cancel(m->net, x->ticket);
+    ownership_wake(m);
     return false;
 }
 
@@ -512,32 +594,37 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     will_wdsm_memory_t *m = ctx;
     if (msg->type == WILL_WCP_MEM_FETCH || msg->type == WILL_WCP_MEM_FETCH_RESULT)
         return fetch_receive(m, msg);
-    move_t *x = &m->managed->move;
-    if (!pending(m, x) || msg->transaction != x->sequence || !connected(m, msg->peer) ||
+    if (!msg->transaction)
+        return false;
+    move_t *x = move_by_sequence(m->managed, msg->transaction);
+    if (!x || !pending(m, x) || !connected(m, msg->peer) ||
         msg->length < SESSION || memcmp(msg->data, x->session, SESSION))
         return false;
     if (msg->type == WILL_WCP_MOVE_TRANSFER) {
-        if (msg->length != SESSION + 4 || msg->peer != m->master || m->local != x->source)
+        if (msg->length != SESSION + 4 || msg->peer != memory_leader(m) || m->local != x->source)
             return false;
         uint64_t end = memory_now(m) + will_read_le(msg->data + SESSION, 4);
         if (end < x->deadline)
             x->deadline = end;
         x->authorized = true;
+        ownership_wake(m);
         return true;
     }
     if (msg->type == WILL_WCP_MOVE_FAILED) {
-        if (m->local != m->master || msg->length != SESSION + 1 ||
+        if (m->local != memory_leader(m) || msg->length != SESSION + 1 ||
             (msg->peer != x->source && msg->peer != x->next.owner) || !msg->data[SESSION] ||
             msg->data[SESSION] > 5)
             return false;
         x->failed = msg->data[SESSION];
+        ownership_wake(m);
         return true;
     }
     if (msg->type == WILL_WCP_MOVE_READY) {
-        if (msg->length != SESSION || m->local != m->master || msg->peer != x->next.owner ||
+        if (msg->length != SESSION || m->local != memory_leader(m) || msg->peer != x->next.owner ||
             !x->authorized)
             return false;
         x->ready = true;
+        ownership_wake(m);
         return true;
     }
     if (msg->type != WILL_WCP_MOVE_DATA || msg->peer != x->source ||
@@ -547,12 +634,12 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     uint32_t offset = will_read_le(msg->data + SESSION, 4);
     if (offset > x->offset || n > x->next.bytes - offset ||
         checksum(msg->data + HEADER, n) != will_read_le(msg->data + SESSION + 4, 4)) {
-        return reject_batch(m, 3);
+        return reject_batch(m, x, 3);
     }
     if (offset < x->offset) {
         if (n > x->offset - offset ||
             !same_bytes(m->managed, x, offset, msg->data + HEADER, n)) {
-            return reject_batch(m, 3);
+            return reject_batch(m, x, 3);
         }
         ++m->managed->stats.duplicate_batches;
         return true;
@@ -561,16 +648,17 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     if (m->managed->window.storage) {
         if (!will_mmu_copy(&m->managed->window, x->page, x->offset,
                            (void *)(msg->data + HEADER), n, true)) {
-            return reject_batch(m, 2);
+            return reject_batch(m, x, 2);
         }
     } else
         memcpy(x->staging.data + x->offset, msg->data + HEADER, n);
     x->offset += n;
     if (x->offset == x->next.bytes) {
         if (m->managed->window.storage && !will_mmu_sync(&m->managed->window, x->page)) {
-            return reject_batch(m, 2);
+            return reject_batch(m, x, 2);
         }
         x->ready = true;
+        ownership_wake(m);
     }
     return true;
 }
@@ -587,6 +675,9 @@ void will_wdsm_stats(const will_wdsm_memory_t *m, will_wdsm_stats_t *out) {
     *out = m->managed->stats;
     out->queue_wait_ms = will_gaddr_queue_wait(m->directory);
     out->nvs_commits = will_txn_saves(m->txn);
+    out->scrub_queue_depth = m->managed->scrub_depth;
+    for (unsigned i = 0; i < WILL_TXN_RESOURCES; ++i)
+        out->poisoned_pages += m->managed->objects[i].state == POISONED;
 }
 
 static const will_wcp_type_t types[] = {WILL_WCP_MOVE_TRANSFER, WILL_WCP_MOVE_DATA,
@@ -600,7 +691,7 @@ bool ownership_start(will_wdsm_memory_t *m) {
 #ifdef ESP_PLATFORM
     m->managed->service = xTaskGetCurrentTaskHandle();
     m->managed->pin_signal = xSemaphoreCreateBinaryStatic(&m->managed->pin_storage);
-    if (m->local == m->master) {
+    if (m->local == memory_leader(m)) {
         for (uint8_t page = 0; page < WILL_TXN_RESOURCES; ++page) {
             will_resource_t e;
             if (will_txn_get(m->txn, page, &e) && e.owner == m->local && e.bytes)
@@ -612,6 +703,17 @@ bool ownership_start(will_wdsm_memory_t *m) {
     }
 #else
     m->managed->service = pthread_self();
+    if (pthread_mutex_init(&m->managed->pin_lock, NULL)) {
+        free(m->managed);
+        m->managed = NULL;
+        return false;
+    }
+    if (pthread_cond_init(&m->managed->pin_signal, NULL)) {
+        pthread_mutex_destroy(&m->managed->pin_lock);
+        free(m->managed);
+        m->managed = NULL;
+        return false;
+    }
 #endif
     const will_txn_participant_t hooks = {m, prepare, progress, finish};
     if (!will_txn_participant(m->txn, &hooks))
@@ -629,6 +731,9 @@ bool ownership_start(will_wdsm_memory_t *m) {
 fail:
 #ifdef ESP_PLATFORM
     vSemaphoreDelete(m->managed->pin_signal);
+#else
+    pthread_cond_destroy(&m->managed->pin_signal);
+    pthread_mutex_destroy(&m->managed->pin_lock);
 #endif
     free(m->managed);
     m->managed = NULL;
@@ -638,16 +743,20 @@ fail:
 void ownership_stop(will_wdsm_memory_t *m) {
     m->managed->stopping = true;
     will_gaddr_publication_check(m->directory, NULL, NULL);
-    if (m->managed->fetch.done)
-        fetch_finish(m, WILL_ERR_CANCELLED);
+    for (unsigned i = 0; i < FETCH_SLOTS; ++i)
+        if (m->managed->fetches[i].done)
+            fetch_finish(m, &m->managed->fetches[i], WILL_ERR_CANCELLED);
 #ifdef CONFIG_WILL_PMA_WINDOW
     will_fault_stop(m);
 #endif
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
         will_wcp_register(m->net, types[i], NULL, NULL);
     will_txn_participant(m->txn, NULL);
-    will_wcp_cancel(m->net, m->managed->move.ticket);
-    release_extent(m->managed, &m->managed->move.staging);
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i) {
+        move_t *x = &m->managed->moves[i];
+        will_wcp_cancel(m->net, x->ticket);
+        release_extent(m->managed, &x->staging);
+    }
     for (unsigned i = 0; i < WILL_TXN_RESOURCES; i++)
         release_extent(m->managed, &m->managed->objects[i].ram);
     /* No future poll after shutdown. Clear the backing store before it
@@ -664,6 +773,9 @@ void ownership_stop(will_wdsm_memory_t *m) {
     will_mmu_close(window);
 #ifdef ESP_PLATFORM
     vSemaphoreDelete(m->managed->pin_signal);
+#else
+    pthread_cond_destroy(&m->managed->pin_signal);
+    pthread_mutex_destroy(&m->managed->pin_lock);
 #endif
     free(m->managed);
     m->managed = NULL;
@@ -785,7 +897,7 @@ will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t 
         memcpy(out, data, size);
         return WILL_OK;
     }
-    if (status != WILL_ERR_OFFLINE || m->local != m->master)
+    if (status != WILL_ERR_OFFLINE || m->local != memory_leader(m))
         return status;
     will_page_id_t page;
     uint32_t delta;
@@ -794,7 +906,7 @@ will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t 
     if (!will_gaddr_locate(m->directory, ref.address, &page, &delta) || delta ||
         !will_txn_get(m->txn, page, &e) || e.owner != m->local ||
         e.generation != ref.generation || !published(state, page, e) ||
-        (state->move.sequence && state->move.page == page) ||
+        move_by_page(state, page) ||
         (state->pinned && state->pin_page == page) ||
         !will_range_valid((will_range_t){offset, size}, e.bytes))
         return WILL_ERR_OFFLINE;
@@ -814,10 +926,18 @@ will_status_t will_mem_write(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t
     if (status != WILL_OK)
         return status;
     const will_member_view_t *view = will_txn_view(m->txn);
-    if (view->reachable != view->roster)
+    uint8_t participants = view->policy == WILL_MEMBER_ALL
+        ? view->reachable : will_txn_participants(m->txn);
+    uint8_t required = will_member_bit(m->local) | will_member_bit(view->leader.leader_id);
+    if ((participants & required) != required)
+        return WILL_ERR_OFFLINE;
+    if (view->policy == WILL_MEMBER_ALL && participants != view->roster)
+        return WILL_ERR_OFFLINE;
+    if (view->policy == WILL_MEMBER_QUORUM &&
+        2 * __builtin_popcount(participants) <= __builtin_popcount(view->roster))
         return WILL_ERR_OFFLINE;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
-        if (id != m->local && (view->roster & will_member_bit(id)) &&
+        if (id != m->local && (participants & will_member_bit(id)) &&
             !connected(m, id))
             return WILL_ERR_OFFLINE;
     memcpy(data, in, size);
@@ -931,6 +1051,7 @@ static void fetch_sent(will_wcp_status_t status, void *ctx) {
         op->error = status == WILL_WCP_TIMEOUT   ? WILL_ERR_TIMEOUT
                     : status == WILL_WCP_OFFLINE ? WILL_ERR_OFFLINE
                                                  : WILL_ERR_REJECTED;
+    ownership_wake(op->memory);
 }
 
 will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
@@ -939,7 +1060,7 @@ will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t
     if (!m || !out || !length || length > BATCH || !timeout || !done)
         return WILL_ERR_INVALID;
     struct ownership *s = m->managed;
-    if (s->stopping || s->fetch.done || s->fetch_id == UINT32_MAX)
+    if (s->stopping || s->fetch_id == UINT32_MAX)
         return WILL_ERR_BUSY;
     will_page_id_t page;
     will_page_entry_t e;
@@ -962,8 +1083,14 @@ will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t
     }
     if (!connected(m, e.owner))
         return WILL_ERR_OFFLINE;
-    fetch_t *op = &s->fetch;
-    *op = (fetch_t){.id = ++s->fetch_id,
+    fetch_t *op = NULL;
+    for (unsigned i = 0; i < FETCH_SLOTS && !op; ++i)
+        if (!s->fetches[i].done)
+            op = &s->fetches[i];
+    if (!op)
+        return WILL_ERR_BUSY;
+    *op = (fetch_t){.memory = m,
+                    .id = ++s->fetch_id,
                     .peer = e.owner,
                     .out = out,
                     .ctx = ctx,
@@ -1006,8 +1133,11 @@ static bool fetch_receive(will_wdsm_memory_t *m, const will_wcp_message_t *msg) 
     }
     struct ownership *s = m->managed;
     if (msg->type == WILL_WCP_MEM_FETCH_RESULT) {
-        fetch_t *op = &s->fetch;
-        if (!op->done || msg->peer != op->peer || msg->transaction != op->id)
+        fetch_t *op = NULL;
+        for (unsigned i = 0; i < FETCH_SLOTS && !op; ++i)
+            if (s->fetches[i].done && s->fetches[i].id == msg->transaction)
+                op = &s->fetches[i];
+        if (!op || msg->peer != op->peer)
             return true;
         if (msg->length <= FETCH_HEADER || memcmp(p, op->header, FETCH_HEADER))
             return false;
@@ -1027,7 +1157,7 @@ static bool fetch_receive(will_wdsm_memory_t *m, const will_wcp_message_t *msg) 
             s->stats.copied_bytes += n;
         }
         will_wcp_confirm(m->net, op->ticket);
-        fetch_finish(m, rc);
+        fetch_finish(m, op, rc);
         return true;
     }
     if (msg->length != FETCH_HEADER)
@@ -1078,6 +1208,18 @@ enum pin_phase {
     PIN_DONE
 };
 
+static void signal_pin(struct ownership *s, unsigned phase) {
+#ifdef ESP_PLATFORM
+    s->pin_phase = phase;
+    xSemaphoreGive(s->pin_signal);
+#else
+    pthread_mutex_lock(&s->pin_lock);
+    s->pin_phase = phase;
+    pthread_cond_signal(&s->pin_signal);
+    pthread_mutex_unlock(&s->pin_lock);
+#endif
+}
+
 static void pin_acquired(will_status_t rc, will_page_id_t page, void *ctx) {
     will_wdsm_memory_t *m = ctx;
     struct ownership *s = m->managed;
@@ -1095,10 +1237,7 @@ static void pin_acquired(will_status_t rc, will_page_id_t page, void *ctx) {
         s->pinned = true;
     }
     s->pin_result = rc;
-    s->pin_phase = PIN_READY;
-#ifdef ESP_PLATFORM
-        xSemaphoreGive(s->pin_signal);
-#endif
+    signal_pin(s, PIN_READY);
 }
 
 static void pin_poll(will_wdsm_memory_t *m) {
@@ -1110,22 +1249,22 @@ static void pin_poll(will_wdsm_memory_t *m) {
             pin_acquired(rc, 0, m);
     } else if (s->pin_phase == PIN_RELEASE) {
         s->pinned = false;
-        s->pin_phase = PIN_DONE;
-#ifdef ESP_PLATFORM
-        xSemaphoreGive(s->pin_signal);
-#endif
+        signal_pin(s, PIN_DONE);
     }
 }
 
-static void wait_pin(struct ownership *s, unsigned phase) {
+static void wait_pin(will_wdsm_memory_t *m, unsigned phase) {
+    struct ownership *s = m->managed;
+    ownership_wake(m);
 #ifdef ESP_PLATFORM
-    will_wcp_espnow_wake();
     do {
         while (xSemaphoreTake(s->pin_signal, portMAX_DELAY) != pdTRUE) {}
     } while (s->pin_phase != phase);
 #else
+    pthread_mutex_lock(&s->pin_lock);
     while (s->pin_phase != phase)
-        sched_yield();
+        pthread_cond_wait(&s->pin_signal, &s->pin_lock);
+    pthread_mutex_unlock(&s->pin_lock);
 #endif
 }
 
@@ -1146,21 +1285,56 @@ will_status_t will_vmem_run_pinned(will_wdsm_memory_t *m, will_mem_ref_t ref, ui
     s->pin_ref = ref;
     s->pin_timeout = timeout;
     s->pin_phase = PIN_REQUEST;
-    wait_pin(s, PIN_READY);
+    wait_pin(m, PIN_READY);
     will_status_t rc = s->pin_result;
     if (rc == WILL_OK)
         body(application_ptr(s, s->pin_page), s->objects[s->pin_page].ram.size, ctx);
     s->pin_phase = PIN_RELEASE;
-    wait_pin(s, PIN_DONE);
+    wait_pin(m, PIN_DONE);
     s->pin_phase = PIN_IDLE;
     return rc;
 }
 
-uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *s) {
-    const struct ownership *o=s->managed;
-    if(o->move.sequence || o->pin_phase==PIN_REQUEST || o->pin_phase==PIN_RELEASE)
-        return s->now+1;
-    for(unsigned i=0;i<WILL_TXN_RESOURCES;i++)
-        if(o->objects[i].state==SCRUBBING) return s->now+1;
-    return o->fetch.done ? o->fetch.deadline : UINT64_MAX;
+uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *m) {
+    if (!m)
+        return UINT64_MAX;
+    const struct ownership *o = m->managed;
+    if (o->pin_phase == PIN_REQUEST || o->pin_phase == PIN_RELEASE)
+        return 0;
+#ifdef CONFIG_WILL_PMA_WINDOW
+    if (will_fault_ready(m))
+        return 0;
+#endif
+    uint64_t due = o->scrub_depth ? o->scrub_due : UINT64_MAX;
+    for (unsigned i = 0; i < FETCH_SLOTS; ++i) {
+        const fetch_t *op = &o->fetches[i];
+        if (!op->done)
+            continue;
+        if (op->error || !connected(m, op->peer))
+            return 0;
+        if (op->deadline < due)
+            due = op->deadline;
+    }
+    uint8_t leader = memory_leader(m);
+    uint64_t now = memory_now(m);
+    for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i) {
+        const move_t *x = &o->moves[i];
+        if (x->ticket || !pending(m, x))
+            continue;
+        bool report = m->local != leader &&
+            (m->local == x->source || m->local == x->next.owner);
+        if (x->failed) {
+            if (report && !x->told && x->retry < due)
+                due = x->retry;
+            continue;
+        }
+        bool ready = report && m->local == x->next.owner && x->ready && !x->reported;
+        bool push = m->local == x->source && x->authorized && x->offset < x->next.bytes;
+        if ((ready || push) && x->retry < due && now < x->deadline &&
+            x->retry < x->deadline)
+            due = x->retry;
+        if (report && x->deadline < due)
+            due = x->deadline;
+    }
+    return due;
 }

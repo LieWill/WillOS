@@ -11,6 +11,7 @@ typedef struct {
     uint64_t fetch_count, fetch_bytes, local_hits, queue_wait_ms, pool_busy;
     uint64_t duplicate_batches, copied_bytes, scrubbed_bytes, nvs_commits;
     uint32_t max_migration_ms, max_service_gap_ms;
+    uint16_t scrub_queue_depth, poisoned_pages;
 } will_wdsm_stats_t;
 
 void will_wdsm_stats(const will_wdsm_memory_t *, will_wdsm_stats_t *);
@@ -61,7 +62,7 @@ will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
 will_status_t will_vmem_resolve(will_wdsm_memory_t *, will_mem_ref_t,
                                 uintptr_t fault, uint16_t timeout_ms,
                                 will_gaddr_done_t, void *);
-/* One outstanding snapshot per instance. Keep out alive until completion.
+/* Remote snapshots use a separate bounded queue. Keep out alive until completion.
  * On error out is untouched. Local completion may run inline. */
 will_status_t will_mem_fetch(will_wdsm_memory_t *, will_mem_ref_t, uint32_t offset,
                              void *out, uint32_t length, uint16_t timeout_ms,
@@ -71,9 +72,8 @@ will_status_t will_mem_fetch(will_wdsm_memory_t *, will_mem_ref_t, uint32_t offs
  * was lost. Caller buffers are borrowed for this call only. */
 will_status_t will_mem_read(will_wdsm_memory_t *, will_mem_ref_t,
                             uint32_t offset, void *out, uint32_t size);
-/* Writes also require the installed roster to be locally reachable and
- * each remote member to be online at its installed epoch. A locally observed
- * disconnect or epoch mismatch prevents the copy and returns OFFLINE. */
+/* Writes require the current leader and the locally reachable members at
+ * their installed epochs to meet the view's readiness policy. */
 will_status_t will_mem_write(will_wdsm_memory_t *, will_mem_ref_t,
                              uint32_t offset, const void *data, uint32_t size);
 
@@ -87,5 +87,7 @@ void will_wdsm_memory_destroy(will_wdsm_memory_t *);
 void will_wdsm_memory_poll(will_wdsm_memory_t *, uint64_t now_ms);
 
 
+/* Install the notification callback before creating application workers. */
+void will_wdsm_set_wake(will_wdsm_memory_t *, void (*wake)(void *), void *ctx);
 uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *);
 #endif

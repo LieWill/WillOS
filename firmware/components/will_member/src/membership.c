@@ -14,6 +14,7 @@ will_member_t *will_member_create(will_wcp_t *net, uint8_t master,
     members->local = local;
     members->hooks = hooks;
     members->view.master = master;
+    members->view.leader = (will_leader_t){1, master};
     members->view.roster = roster;
     members->view.epoch[local] = will_wcp_epoch(net);
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {

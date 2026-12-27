@@ -20,7 +20,7 @@ static const bench_profile_t local_bench = {
 ```
 
 - 扩至连续 ID 的 4 或 8 块板时，全部设备将 `roster` 改为 `0x0f` 或 `0xff`。每块板为其余每台设备配一项加密 Peer，`peer_count` 分别为 3 或 7。每对设备独立配置一把两端一致的 LMK。也可使用其他主节点 ID，所有板的 `master` 和 `roster` 必须一致。
-- 在项目根目录加载 ESP-IDF 环境，逐板运行 `idf.py -C text/wcp/esp32c61 -p /dev/ttyACM0 flash monitor`，按实际串口替换端口。让全组在 90 秒内完成自测。主节点将资源 0 分给 ID 最小的从节点，再释放，单次准备超时 3 秒。
+- 在项目根目录加载 ESP-IDF 环境，逐板运行 `idf.py -C tests/wcp/esp32c61 -p /dev/ttyACM0 flash monitor`，按实际串口替换端口。让全组在 90 秒内完成自测。主节点将资源 0 分给 ID 最小的从节点，再释放，单次准备超时 3 秒。
 - `cluster,applied,节点,代次,所有者,耗时毫秒` 应依次出现代次 1 和 2。第二次所有者为 0。编号最小的从节点通过全局地址接口申请页面 0，再释放该页。发起节点记录从提交请求到本地目录应用决议的耗时，其余节点填 0。每个 ID 均打印 `cluster,result,节点,PASS` 才算通过。配置不符、超时、事务撤销或资源内容不符会产生 FAIL。
 - 此例使用内存目录，每轮一起重启所有板。WillOS 主固件的 NVS 配置和故障恢复规则见 [协议说明](../../../docs/wcp/protocol_spec.md#单主节点与事务)。
 

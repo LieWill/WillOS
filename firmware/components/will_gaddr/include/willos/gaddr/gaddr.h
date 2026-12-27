@@ -22,6 +22,7 @@ typedef struct {
     will_version_t view, generation, ownership;
     uint32_t bytes;
     will_page_state_t state;
+    will_leader_t leader;
 } will_page_entry_t;
 
 /* All nodes must use the same base and page size. A space has exactly

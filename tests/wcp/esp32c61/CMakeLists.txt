@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 set(EXTRA_COMPONENT_DIRS
+    "../../../firmware/components/will_kernel"
     "../../../firmware/components/will_mmu"
     "../../../firmware/components/will_mm"
     "../../../firmware/components/will_common"

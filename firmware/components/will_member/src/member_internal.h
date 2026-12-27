@@ -4,6 +4,13 @@
 #include <string.h>
 
 typedef struct {
+    uint32_t version, serial;
+    uint16_t size;
+    uint8_t body[1 + 8 * WILL_WCP_MAX_NODES + WILL_MEMBER_SNAPSHOT_MAX];
+} member_base_t;
+typedef struct {
+    member_base_t base;
+    bool diff;
     will_member_t *owner;
     uint32_t ticket, version;
     uint64_t retry;
@@ -18,6 +25,7 @@ struct will_member {
     uint64_t now, next_request;
     uint8_t layout[WILL_MEMBER_LAYOUT_BYTES];
     bool layout_bound;
+    will_member_stats_t stats;
 };
 bool member_receive(will_wcp_t *, const will_wcp_message_t *, void *);
 void member_heartbeat(will_member_t *);

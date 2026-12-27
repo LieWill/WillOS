@@ -56,3 +56,26 @@ will_wcp_status_t will_wcp_rpc_request(will_wcp_rpc_t *rpc, uint8_t peer,
     }
     return WILL_WCP_BUSY;
 }
+
+will_wcp_status_t will_wcp_rpc_apply(will_wcp_rpc_t *rpc, uint8_t peer,
+    uint64_t object, uint32_t generation, const will_rpc_apply_t *q, bool query,
+    uint64_t timeout, will_wcp_rpc_done_t done, void *ctx) {
+    if (!rpc || !q || !q->request || !q->owner_epoch || !q->length ||
+        q->length > 4096)
+        return WILL_WCP_INVALID;
+    will_wcp_node_status_t node;
+    if (!will_wcp_node_status(rpc->wcp, peer, &node) || !node.online ||
+        node.epoch != q->owner_epoch)
+        return WILL_WCP_OFFLINE;
+    uint8_t in[WILL_RPC_APPLY_REQUEST_SIZE] = {query};
+    will_wcp_write_le(in + 1, q->owner_epoch, 8);
+    will_wcp_write_le(in + 9, q->request, 4);
+    will_wcp_write_le(in + 13, q->ownership, 4);
+    will_wcp_write_le(in + 17, q->offset, 4);
+    will_wcp_write_le(in + 21, q->length, 4);
+    will_wcp_write_le(in + 25, q->function, 4);
+    will_wcp_write_le(in + 29, q->version, 4);
+    will_wcp_write_le(in + 33, q->argument, 4);
+    return will_wcp_rpc_request(rpc, peer, WILL_WCP_APPLY, object, generation,
+                                in, sizeof(in), timeout, done, ctx);
+}

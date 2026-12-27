@@ -13,9 +13,18 @@ typedef struct {
     void *ctx;
 } pending_t;
 
+typedef struct {
+    uint64_t epoch, object;
+    uint32_t version, id;
+    uint8_t key[WILL_RPC_APPLY_REQUEST_SIZE - 1];
+    uint8_t reply[WILL_RPC_APPLY_REPLY_SIZE];
+    will_wcp_rpc_result_t result;
+} apply_record_t;
+
 struct will_wcp_rpc {
     will_wcp_t *wcp;
     will_wcp_providers_t providers;
+    apply_record_t *apply;
     pending_t pending[PENDING_COUNT];
     uint8_t buffer[WILL_WCP_MAX_MESSAGE];
     uint32_t next;

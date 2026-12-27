@@ -12,26 +12,35 @@ typedef struct {
     uint16_t timeout;
     will_addr_op_t op;
     uint64_t arrived;
-    bool queued, reply;
+    bool queued, reply, active;
     will_status_t result;
 } page_request_t;
+
+enum { GADDR_CALLS = 2 };
+typedef struct {
+    uint32_t ticket;
+    uint64_t deadline;
+    will_epoch_t requested_master_epoch;
+    page_request_t pending;
+    will_gaddr_done_t done;
+    void *done_ctx;
+    bool completed;
+} gaddr_call_t;
 
 struct will_gaddr_space {
     will_wcp_t *net;
     will_txn_t *txn;
     will_gaddr_t base;
-    uint32_t page_size, ticket;
-    will_node_id_t local, master, active;
-    uint64_t now, deadline, queue_wait;
+    uint32_t page_size;
+    will_node_id_t local;
+    uint64_t now, queue_wait;
     uint8_t cursor;
+    bool was_leader;
     bool (*published)(void *, uint8_t, will_resource_t);
     void *publisher;
-    will_epoch_t requested_master_epoch;
     will_request_id_t next_id;
-    page_request_t pending, clients[WILL_WCP_MAX_NODES + 1];
-    will_gaddr_done_t done;
-    void *done_ctx;
-    bool completed;
+    gaddr_call_t calls[GADDR_CALLS];
+    page_request_t clients[WILL_WCP_MAX_NODES + 1][GADDR_CALLS];
 };
 
 bool gaddr_register(will_gaddr_space_t *space);

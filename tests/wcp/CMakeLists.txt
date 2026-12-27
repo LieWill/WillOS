@@ -7,12 +7,12 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 set(parts "../../firmware/components")
 set(core_sources)
-foreach(component will_mm will_mmu will_net will_protocol will_rpc will_member will_txn will_gaddr)
+foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rpc will_member will_txn will_gaddr)
     file(GLOB sources CONFIGURE_DEPENDS "${parts}/${component}/src/*.c")
     list(APPEND core_sources ${sources})
 endforeach()
 list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
-add_executable(test_wcp test_wcp.c ../pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
+add_executable(test_wcp test_wcp.c ../../text/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
@@ -20,7 +20,7 @@ add_executable(test_wcp test_wcp.c ../pma/main/transport.c esp32c61/main/selftes
     "${parts}/will_wcode/src/catalog.c"
     "${parts}/will_wdsm/src/memory.c"
     "${parts}/will_wcode/src/wcp_adapter.c" "${parts}/will_dthread/src/wcp_adapter.c")
-target_include_directories(test_wcp PRIVATE "${parts}/will_mmu/include" "${parts}/will_mm/include" esp32c61/main "${parts}/will_common/include" "${parts}/will_gaddr/include" "${parts}/will_member/include" "${parts}/will_txn/include" "${parts}/will_net/include"
+target_include_directories(test_wcp PRIVATE "${parts}/will_telemetry/include" "${parts}/will_kernel/include" "${parts}/will_mmu/include" "${parts}/will_mm/include" esp32c61/main "${parts}/will_common/include" "${parts}/will_gaddr/include" "${parts}/will_member/include" "${parts}/will_txn/include" "${parts}/will_net/include"
     "${parts}/will_protocol/include" "${parts}/will_rpc/include"
     "${parts}/will_wdsm/include" "${parts}/will_wcode/include" "${parts}/will_dthread/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
 target_link_options(test_wcp PRIVATE -Wl,--wrap=will_mmu_sync,--wrap=will_mmu_access)
@@ -32,6 +32,9 @@ if(WCP_SANITIZE)
 endif()
 enable_testing()
 foreach(scenario
+        profile
+        wdsm_parallel
+        quorum term view_diff runtime_replay_ready txn_store txn_store_fault
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full

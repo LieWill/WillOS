@@ -17,6 +17,8 @@ void will_wcp_rpc_poll(will_wcp_rpc_t *rpc, uint64_t now) {
 }
 
 uint64_t will_rpc_deadline_ms(const will_wcp_rpc_t *s) {
+    if (!s)
+        return UINT64_MAX;
     uint64_t next=UINT64_MAX;
     for (unsigned i=0;i<PENDING_COUNT;i++)
         if(s->pending[i].id && s->pending[i].deadline<next)

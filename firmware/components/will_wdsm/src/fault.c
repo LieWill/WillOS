@@ -67,6 +67,11 @@ static void complete(will_status_t status, will_page_id_t page, void *ctx) {
                                        : RETRY;
     xSemaphoreGive(slot.wake);
 }
+bool will_fault_ready(const will_wdsm_memory_t *m) {
+    unsigned phase = slot.phase;
+    return slot.memory == m && (phase == CHECK || phase == REQUEST);
+}
+
 void will_fault_poll(will_wdsm_memory_t *m) {
     if (slot.memory != m)
         return;
@@ -99,7 +104,7 @@ void will_fault_poll(will_wdsm_memory_t *m) {
 }
 
 static void wait_result(void) {
-    will_wcp_espnow_wake();
+    ownership_wake(slot.memory);
     while (xSemaphoreTake(slot.wake, portMAX_DELAY) != pdTRUE) {
     }
 }

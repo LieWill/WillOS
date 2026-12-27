@@ -151,6 +151,7 @@ void will_wcp_receive(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,
         return;
     }
     ++w->stats.rx_frames;
+    ++w->progress;
     w->stats.rx_bytes += wire_length;
     if (compact)
         ++w->stats.compact_rx;

@@ -7,7 +7,7 @@ struct will_wdsm_memory {
     will_wcp_t *net;
     will_txn_t *txn;
     will_gaddr_space_t *directory;
-    will_node_id_t local, master;
+    will_node_id_t local;
     uint64_t now;
     struct ownership *managed;
 };
@@ -17,12 +17,18 @@ static inline uint64_t memory_now(const will_wdsm_memory_t *memory) {
     return will_wcp_service_now_ms(memory->net, memory->now);
 }
 
+static inline uint8_t memory_leader(const will_wdsm_memory_t *memory) {
+    return will_txn_view(memory->txn)->leader.leader_id;
+}
+
+void ownership_wake(will_wdsm_memory_t *);
 bool ownership_start(will_wdsm_memory_t *);
 void ownership_poll(will_wdsm_memory_t *);
 void ownership_stop(will_wdsm_memory_t *);
 #ifdef CONFIG_WILL_PMA_WINDOW
 void will_fault_start(will_wdsm_memory_t *);
 void will_fault_poll(will_wdsm_memory_t *);
+bool will_fault_ready(const will_wdsm_memory_t *);
 bool ownership_pinned(const will_wdsm_memory_t *, unsigned);
 bool will_fault_pinned(will_wdsm_memory_t *,unsigned);
 void will_fault_stop(will_wdsm_memory_t *);

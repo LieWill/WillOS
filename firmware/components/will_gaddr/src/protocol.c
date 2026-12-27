@@ -1,4 +1,5 @@
 #include "gaddr_internal.h"
+#include <string.h>
 #include "willos/common/endian.h"
 
 enum { REQUEST_BYTES = 20, RESULT_BYTES = 6 };
@@ -28,9 +29,9 @@ static will_status_t link_status(will_wcp_status_t status) {
     }
 }
 
-static void complete(will_gaddr_space_t *space, will_status_t status) {
-    space->pending.result = status;
-    space->completed = true;
+static void complete(gaddr_call_t *call, will_status_t status) {
+    call->pending.result = status;
+    call->completed = true;
 }
 
 static void decide(page_request_t *request, will_status_t status) {
@@ -52,14 +53,14 @@ static bool allowed(will_addr_op_t op, uint32_t bytes,
 
 static void enqueue(will_gaddr_space_t *space, will_node_id_t peer,
                     page_request_t request) {
-    page_request_t *record = &space->clients[peer];
+    page_request_t *record = &space->clients[peer][request.id % GADDR_CALLS];
     *record = request;
     record->arrived = will_wcp_service_now_ms(space->net, space->now);
     record->queued = true;
 }
 
-static void dispatch(will_gaddr_space_t *space, uint8_t peer, uint64_t elapsed) {
-    page_request_t *record = &space->clients[peer];
+static void dispatch(will_gaddr_space_t *space, uint8_t peer,
+                     page_request_t *record, uint64_t elapsed) {
     page_request_t request = *record;
     record->queued = false;
     space->queue_wait += elapsed;
@@ -74,7 +75,7 @@ static void dispatch(will_gaddr_space_t *space, uint8_t peer, uint64_t elapsed) 
         decide(record, WILL_ERR_STALE);
         return;
     }
-    if (!will_txn_ready(space->txn) || space->active) {
+    if (!will_txn_page_ready(space->txn, request.page)) {
         decide(record, WILL_ERR_BUSY);
         return;
     }
@@ -87,7 +88,7 @@ static void dispatch(will_gaddr_space_t *space, uint8_t peer, uint64_t elapsed) 
         space->txn, request.page, request.op == WILL_ADDR_FREE ? 0 : peer,
         request.generation, request.ownership, request.bytes, request.timeout - elapsed, peer, request.id));
     if (status == WILL_OK)
-        space->active = peer;
+        record->active = true;
     else
         decide(record, status);
 }
@@ -111,7 +112,7 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
                             void *ctx) {
     will_gaddr_space_t *space = ctx;
     const will_member_view_t *view = will_txn_view(space->txn);
-    if (msg->length != REQUEST_BYTES || !msg->transaction ||
+    if (space->local != view->leader.leader_id || msg->length != REQUEST_BYTES || !msg->transaction ||
         !(will_member_bit(msg->peer) & view->roster) ||
         msg->data[10] >= WILL_TXN_RESOURCES || msg->data[11] > WILL_ADDR_MOVE)
         return false;
@@ -132,7 +133,7 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
     };
     if (!request.timeout)
         return false;
-    page_request_t *record = &space->clients[msg->peer];
+    page_request_t *record = &space->clients[msg->peer][request.id % GADDR_CALLS];
     if (record->source_epoch == node.epoch && request.id <= record->id) {
         if (request.id != record->id || request.timeout != record->timeout || request.view != record->view ||
             request.page != record->page || request.op != record->op ||
@@ -140,11 +141,11 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
             request.ownership != record->ownership ||
             request.generation != record->generation)
             return false;
-        if (!record->queued && space->active != msg->peer && record->result != WILL_OK)
+        if (!record->queued && !record->active && record->result != WILL_OK)
             record->reply = true;
         return true;
     }
-    if (space->active == msg->peer || record->queued || record->reply ||
+    if (record->active || record->queued || record->reply ||
         request.view != view->version) {
         will_status_t rc = request.view != view->version ? WILL_ERR_STALE : WILL_ERR_BUSY;
         if (send_failure(space, msg->peer, &request, rc) != WILL_WCP_OK)
@@ -159,73 +160,79 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
 static bool receive_result(will_wcp_t *net, const will_wcp_message_t *msg,
                            void *ctx) {
     will_gaddr_space_t *space = ctx;
-    if (msg->peer != space->master || msg->length != RESULT_BYTES || !msg->data[5] ||
+    if (msg->peer != will_txn_view(space->txn)->leader.leader_id || msg->length != RESULT_BYTES || !msg->data[5] ||
         msg->data[5] >= sizeof(outcomes) / sizeof(outcomes[0]))
         return false;
-    const page_request_t *pending = &space->pending;
-    if (space->done && !space->completed &&
-        will_wcp_service_now_ms(net, space->now) < space->deadline &&
+    gaddr_call_t *call = &space->calls[msg->transaction % GADDR_CALLS];
+    const page_request_t *pending = &call->pending;
+    if (call->done && !call->completed &&
+        will_wcp_service_now_ms(net, space->now) < call->deadline &&
         msg->transaction == pending->id &&
         will_read_le(msg->data, 4) == pending->view &&
         msg->data[4] == pending->page) {
-        will_wcp_confirm(net, space->ticket);
-        complete(space, outcomes[msg->data[5]]);
+        will_wcp_confirm(net, call->ticket);
+        complete(call, outcomes[msg->data[5]]);
     }
     return true;
 }
 
 bool gaddr_register(will_gaddr_space_t *space) {
-    if (space->local == space->master)
-        return will_wcp_register(space->net, WILL_WCP_ADDR_REQ, receive_request,
-                                 space);
-    return will_wcp_register(space->net, WILL_WCP_ADDR_RESULT, receive_result,
-                             space);
+    if (!will_wcp_register(space->net, WILL_WCP_ADDR_REQ, receive_request, space))
+        return false;
+    if (will_wcp_register(space->net, WILL_WCP_ADDR_RESULT, receive_result, space))
+        return true;
+    will_wcp_register(space->net, WILL_WCP_ADDR_REQ, NULL, NULL);
+    return false;
 }
 
 static void poll_master(will_gaddr_space_t *space,
                         const will_member_view_t *view) {
     uint64_t now = will_wcp_service_now_ms(space->net, space->now);
-    if (space->active && will_txn_state(space->txn) != WILL_TXN_PREPARING) {
-        page_request_t *active = &space->clients[space->active];
-        if (will_txn_state(space->txn) != WILL_TXN_COMMITTED)
-            decide(active, active->view == view->version ? WILL_ERR_REJECTED : WILL_ERR_STALE);
-        space->active = 0;
-    }
     uint8_t start = space->cursor;
-    for (unsigned i = 0; i < WILL_WCP_MAX_NODES; ++i) {
-        uint8_t peer = (start + i) % WILL_WCP_MAX_NODES + 1;
-        page_request_t *r = &space->clients[peer];
-        if (!r->queued)
-            continue;
-        uint64_t elapsed = now - r->arrived;
-        if (r->view != view->version || r->source_epoch != view->epoch[peer])
-            decide(r, WILL_ERR_STALE);
-        else if (elapsed >= r->timeout)
-            decide(r, WILL_ERR_TIMEOUT);
-        else if (!will_txn_view_ready(space->txn))
-            decide(r, WILL_ERR_OFFLINE);
-        else if (!space->active && will_txn_ready(space->txn)) {
-            space->cursor = peer;
-            dispatch(space, peer, elapsed);
+    for (unsigned lane = 0; lane < GADDR_CALLS; ++lane) {
+        for (unsigned i = 0; i < WILL_WCP_MAX_NODES; ++i) {
+            uint8_t peer = (start + i) % WILL_WCP_MAX_NODES + 1;
+            page_request_t *r = &space->clients[peer][lane];
+            if (r->active && will_txn_page_state(space->txn, r->page) != WILL_TXN_PREPARING) {
+                r->active = false;
+                if (!will_txn_committed(space->txn, peer, r->id, r->page, r->view))
+                    decide(r, r->view == view->version ? WILL_ERR_REJECTED : WILL_ERR_STALE);
+            }
+            if (!r->queued)
+                continue;
+            uint64_t elapsed = now - r->arrived;
+            if (r->view != view->version || r->source_epoch != view->epoch[peer])
+                decide(r, WILL_ERR_STALE);
+            else if (elapsed >= r->timeout)
+                decide(r, WILL_ERR_TIMEOUT);
+            /* A request may arrive before its VIEW ACK. Reply OFFLINE
+             * explicitly so the caller can retry without waiting for TTL. */
+            else if (!(will_txn_participants(space->txn) & will_member_bit(peer)))
+                decide(r, WILL_ERR_OFFLINE);
+            else if (will_txn_page_ready(space->txn, r->page)) {
+                space->cursor = peer;
+                dispatch(space, peer, r, elapsed);
+            }
         }
-    }
-    for (will_node_id_t peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer) {
-        page_request_t *request = &space->clients[peer];
-        if (!request->reply)
-            continue;
-        if (peer == space->local) {
-            if (space->done && space->pending.id == request->id)
-                complete(space, request->result);
-            request->reply = false;
-            continue;
+        for (will_node_id_t peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer) {
+            page_request_t *request = &space->clients[peer][lane];
+            gaddr_call_t *call = &space->calls[lane];
+            if (!request->reply)
+                continue;
+            if (peer == space->local) {
+                if (call->done && call->pending.id == request->id)
+                    complete(call, request->result);
+                request->reply = false;
+                continue;
+            }
+            if (view->epoch[peer] != request->source_epoch) {
+                request->reply = false;
+                continue;
+            }
+            will_wcp_status_t status = send_failure(space, peer, request, request->result);
+            if (status != WILL_WCP_BUSY)
+                request->reply = false;
         }
-        if (view->epoch[peer] != request->source_epoch) {
-            request->reply = false;
-            continue;
-        }
-        will_wcp_status_t status = send_failure(space, peer, request, request->result);
-        if (status != WILL_WCP_BUSY)
-            request->reply = false;
     }
 }
 
@@ -235,43 +242,49 @@ void will_gaddr_poll(will_gaddr_space_t *space, uint64_t now) {
     space->now = now;
     now = will_wcp_service_now_ms(space->net, now);
     const will_member_view_t *view = will_txn_view(space->txn);
-    if (space->local == space->master)
+    if (space->local == view->leader.leader_id)
         poll_master(space, view);
-    if (!space->done)
-        return;
-    if (!will_txn_view_ready(space->txn))
-        complete(space, WILL_ERR_OFFLINE);
-    else if (view->version != space->pending.view ||
-             view->epoch[space->master] != space->requested_master_epoch)
-        complete(space, WILL_ERR_STALE);
-    else if (!space->completed && now >= space->deadline)
-        complete(space, WILL_ERR_TIMEOUT);
-    else if (!space->completed && will_txn_committed(space->txn, space->local,
-                 space->pending.id, space->pending.page, space->pending.view)) {
-        const page_request_t *r = &space->pending;
-        will_resource_t entry;
-        bool released = r->op == WILL_ADDR_FREE;
-        uint32_t generation = r->generation + (r->op != WILL_ADDR_MOVE);
-        uint32_t ownership = released || !r->bytes ? 0 : r->ownership + 1;
-        if (!will_txn_get(space->txn, r->page, &entry) ||
-            entry.owner != (released ? 0 : space->local) ||
-            entry.bytes != (released ? 0 : r->bytes) ||
-            entry.generation != generation || entry.ownership != ownership)
-            complete(space, WILL_ERR_STALE);
-        else if (entry.bytes && space->published &&
-                 !space->published(space->publisher, r->page, entry))
-            complete(space, WILL_ERR_NOT_FOUND);
-        else
-            complete(space, WILL_OK);
-    }
-    if (space->completed) {
-        /* A blocked transport may still hold an unsent request. */
-        will_wcp_cancel(space->net, space->ticket);
-        space->ticket = 0;
-        will_gaddr_done_t done = space->done;
-        space->done = NULL;
-        space->completed = false;
-        done(space->pending.result, space->pending.page, space->done_ctx);
+    else if (space->was_leader)
+        memset(space->clients, 0, sizeof(space->clients));
+    space->was_leader = space->local == view->leader.leader_id;
+    for (unsigned lane = 0; lane < GADDR_CALLS; ++lane) {
+        gaddr_call_t *call = &space->calls[lane];
+        if (!call->done)
+            continue;
+        if (!will_txn_view_ready(space->txn))
+            complete(call, WILL_ERR_OFFLINE);
+        else if (view->version != call->pending.view ||
+                 view->epoch[view->leader.leader_id] != call->requested_master_epoch)
+            complete(call, WILL_ERR_STALE);
+        else if (!call->completed && now >= call->deadline)
+            complete(call, WILL_ERR_TIMEOUT);
+        else if (!call->completed && will_txn_committed(space->txn, space->local,
+                     call->pending.id, call->pending.page, call->pending.view)) {
+            const page_request_t *r = &call->pending;
+            will_resource_t entry;
+            bool released = r->op == WILL_ADDR_FREE;
+            uint32_t generation = r->generation + (r->op != WILL_ADDR_MOVE);
+            uint32_t ownership = released || !r->bytes ? 0 : r->ownership + 1;
+            if (!will_txn_get(space->txn, r->page, &entry) ||
+                entry.owner != (released ? 0 : space->local) ||
+                entry.bytes != (released ? 0 : r->bytes) ||
+                entry.generation != generation || entry.ownership != ownership)
+                complete(call, WILL_ERR_STALE);
+            else if (entry.bytes && space->published &&
+                     !space->published(space->publisher, r->page, entry))
+                complete(call, WILL_ERR_NOT_FOUND);
+            else
+                complete(call, WILL_OK);
+        }
+        if (call->completed) {
+            /* A blocked transport may still hold an unsent request. */
+            will_wcp_cancel(space->net, call->ticket);
+            call->ticket = 0;
+            will_gaddr_done_t done = call->done;
+            call->done = NULL;
+            call->completed = false;
+            done(call->pending.result, call->pending.page, call->done_ctx);
+        }
     }
 }
 
@@ -295,14 +308,28 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
     if (UINT64_MAX - now < timeout)
         return WILL_ERR_INVALID;
     uint64_t deadline = now + timeout;
-    if (space->done || space->next_id == UINT32_MAX ||
-        space->active == space->local || space->clients[space->local].queued)
+    uint32_t id = space->next_id;
+    for (unsigned i = 0; i < GADDR_CALLS; ++i)
+        if (space->calls[i].done && space->calls[i].pending.page == page)
+            return WILL_ERR_BUSY;
+    gaddr_call_t *call = NULL;
+    for (unsigned i = 0; i < GADDR_CALLS && id < UINT32_MAX; ++i) {
+        unsigned lane = ++id % GADDR_CALLS;
+        page_request_t *r = &space->clients[space->local][lane];
+        if (!space->calls[lane].done && !r->queued && !r->active && !r->reply) {
+            call = &space->calls[lane];
+            break;
+        }
+    }
+    if (!call)
         return WILL_ERR_BUSY;
     will_page_entry_t entry;
     will_status_t status = will_gaddr_query(space, page, &entry);
     if (status != WILL_OK)
         return status;
-    if (entry.master_epoch != expected->master_epoch ||
+    if (entry.leader.term != expected->leader.term ||
+        entry.leader.leader_id != expected->leader.leader_id ||
+        entry.master_epoch != expected->master_epoch ||
         entry.view != expected->view ||
         entry.generation != expected->generation ||
         entry.ownership != expected->ownership)
@@ -311,7 +338,7 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         return WILL_ERR_REJECTED;
     page_request_t request = {
         .source_epoch = will_wcp_epoch(space->net),
-        .id = ++space->next_id,
+        .id = id,
         .view = entry.view,
         .generation = entry.generation,
         .page = page,
@@ -320,7 +347,8 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         .ownership = entry.ownership,
         .timeout = timeout,
     };
-    if (space->local == space->master) {
+    space->next_id = id;
+    if (space->local == will_txn_view(space->txn)->leader.leader_id) {
         enqueue(space, space->local, request);
     } else {
         uint8_t data[REQUEST_BYTES];
@@ -333,16 +361,16 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         will_write_le(data + 16, entry.ownership, 4);
         const will_wcp_options_t options = {WILL_WCP_P0, true, request.id};
         status = link_status(will_wcp_send_prefixed_until(
-            space->net, space->master, WILL_WCP_ADDR_REQ, NULL, 0, data,
-            sizeof(data), &options, deadline, NULL, NULL, &space->ticket));
+            space->net, will_txn_view(space->txn)->leader.leader_id, WILL_WCP_ADDR_REQ, NULL, 0, data,
+            sizeof(data), &options, deadline, NULL, NULL, &call->ticket));
         if (status != WILL_OK)
             return status;
     }
-    space->pending = request;
-    space->deadline = deadline;
-    space->requested_master_epoch = expected->master_epoch;
-    space->done = done;
-    space->done_ctx = ctx;
+    call->pending = request;
+    call->deadline = deadline;
+    call->requested_master_epoch = expected->master_epoch;
+    call->done = done;
+    call->done_ctx = ctx;
     return WILL_OK;
 }
 
@@ -356,8 +384,21 @@ uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *space) {
 }
 
 uint64_t will_gaddr_deadline_ms(const will_gaddr_space_t *s) {
-    if(s->completed || s->active) return s->now+1;
-    for(unsigned i=1;i<=WILL_WCP_MAX_NODES;i++)
-        if(s->clients[i].queued || s->clients[i].reply) return s->now+1;
-    return s->done ? s->deadline : UINT64_MAX;
+    uint64_t next = UINT64_MAX;
+    for (unsigned i = 0; i < GADDR_CALLS; ++i) {
+        const gaddr_call_t *call = &s->calls[i];
+        if (call->completed)
+            return s->now;
+        if (call->done && call->deadline < next)
+            next = call->deadline;
+        for (unsigned peer = 1; peer <= WILL_WCP_MAX_NODES; ++peer) {
+            const page_request_t *r = &s->clients[peer][i];
+            if (r->reply || (r->queued && will_txn_page_ready(s->txn, r->page)) ||
+                (r->active && will_txn_page_state(s->txn, r->page) != WILL_TXN_PREPARING))
+                return s->now;
+            if (r->queued && r->arrived + r->timeout < next)
+                next = r->arrived + r->timeout;
+        }
+    }
+    return next;
 }

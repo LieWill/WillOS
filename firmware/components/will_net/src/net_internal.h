@@ -57,6 +57,7 @@ typedef struct {
 } assembly_t;
 
 struct will_wcp {
+    uint32_t progress;
     will_wcp_config_t config;
     will_wcp_stats_t stats;
     peer_t peers[WILL_WCP_MAX_NODES + 1];

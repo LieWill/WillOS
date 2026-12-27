@@ -21,7 +21,8 @@ will_status_t will_gaddr_query(const will_gaddr_space_t *space,
         state = entry.owner ? WILL_PAGE_ALLOCATED : WILL_PAGE_FREE;
     *out = (will_page_entry_t){
         .owner = entry.owner,
-        .master_epoch = view->epoch[space->master],
+        .leader = view->leader,
+        .master_epoch = view->epoch[view->leader.leader_id],
         .view = view->version,
         .generation = entry.generation,
         .ownership = entry.ownership,

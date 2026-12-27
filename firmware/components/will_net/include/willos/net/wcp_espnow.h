@@ -1,7 +1,7 @@
 #ifndef WILL_WCP_ESPNOW_H
 #define WILL_WCP_ESPNOW_H
 #include "esp_now.h"
-#include "willos/net/wcp.h"
+#include "willos/net/profile.h"
 
 typedef struct {
     uint8_t channel, pmk[16];
@@ -10,6 +10,7 @@ typedef struct {
     bool secure;
     size_t peer_count;
     will_wcp_peer_t peers[WILL_WCP_MAX_NODES - 1];
+    will_net_profile_t profile; /* custom_rate overrides both PHY rates. */
 } will_wcp_espnow_config_t;
 typedef void (*will_wcp_espnow_tick_t)(will_wcp_t *, uint64_t now_ms, void *);
 /* ESP-NOW/Wi-Fi STA are exclusively owned by this backend. Configure while

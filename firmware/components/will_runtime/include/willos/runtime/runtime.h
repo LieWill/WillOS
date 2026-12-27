@@ -2,15 +2,11 @@
 #define WILLOS_RUNTIME_H
 
 #include "willos/dthread/service.h"
-#include "willos/wcode/pages.h"
+#include "willos/wcode/wcp_adapter.h"
 #include "willos/wdsm/memory.h"
 
 typedef struct will_runtime will_runtime_t;
-/* Pure, bounded native operation on private scratch. No blocking or reentry. */
-typedef struct {
-    uint32_t id, version;
-    bool (*run)(uint8_t *, uint32_t length, uint32_t argument, uint32_t *result);
-} will_apply_entry_t;
+typedef will_rpc_apply_entry_t will_apply_entry_t;
 typedef struct {
     will_mem_ref_t ref;
     uint8_t owner;
@@ -30,11 +26,7 @@ typedef enum {
     WILL_RUNTIME_STOPPING,
 } will_runtime_state_t;
 
-typedef struct {
-    will_code_unit_id_t id;
-    const uint8_t *bytes;
-    size_t size;
-} will_runtime_code_t;
+typedef will_wcode_blob_t will_runtime_code_t;
 
 /* Completion callbacks are optional and run on the WCP owner task. */
 typedef void (*will_runtime_completion_t)(void *, will_node_id_t worker,
@@ -65,6 +57,7 @@ typedef struct {
     size_t image_count;
     const will_apply_entry_t *methods;
     size_t method_count;
+    bool quorum; /* Opt in to healthy-majority readiness. */
 } will_runtime_config_t;
 
 /* Open and drive from one service task. The config is copied for startup.
@@ -103,7 +96,7 @@ will_wcp_status_t will_runtime_page_request(will_runtime_t *,
                                             const will_code_page_t *, unsigned,
                                             unsigned, uint32_t,
                                             will_wcp_rpc_done_t, void *);
-enum { WILL_RUNTIME_CODE_BLOCK = 1024 };
+enum { WILL_RUNTIME_CODE_BLOCK = WILL_WCODE_BLOCK_SIZE };
 will_wcp_status_t will_runtime_thread(
     will_runtime_t *, will_node_id_t peer, will_epoch_t target,
     will_dthread_operation_t operation, will_request_id_t request,

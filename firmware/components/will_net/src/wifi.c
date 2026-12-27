@@ -10,11 +10,12 @@
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 #include "willos/net/wcp_espnow.h"
+#include "willos/kernel/deadline.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { RX_DEPTH = 16 };
+enum { RX_WAKE = UINT8_MAX };
 
 typedef struct {
     uint8_t source[6];
@@ -26,6 +27,9 @@ static struct {
     rx_item_t *pool;
     unsigned callbacks;
     will_wcp_espnow_config_t config;
+    will_net_profile_t profile;
+    will_net_phy_t applied[WILL_WCP_MAX_NODES + 1];
+    uint8_t peer_mac[WILL_WCP_MAX_NODES + 1][6];
     bool active, wifi, started, now, fault;
     /* Completion callbacks report aggregate MAC status only. Credits are
      * interchangeable even if the driver completes frames out of order. */
@@ -82,7 +86,7 @@ static void send_cb(const esp_now_send_info_t *info,
             ++backend.sent_failed;
         ++backend.callbacks;
         portEXIT_CRITICAL(&state_lock);
-        uint8_t wake = RX_DEPTH;
+        uint8_t wake = RX_WAKE;
         xQueueSend(backend.rx, &wake, 0);
         portENTER_CRITICAL(&state_lock);
         --backend.callbacks;
@@ -128,6 +132,8 @@ static void close_backend(void *ctx) {
     backend.now = backend.started = backend.wifi = backend.fault = false;
     backend.inflight_us = 0;
     backend.pending = 0;
+    memset(backend.applied, 0, sizeof(backend.applied));
+    memset(backend.peer_mac, 0, sizeof(backend.peer_mac));
 }
 
 static will_wcp_status_t map(esp_err_t e) {
@@ -142,10 +148,37 @@ static will_wcp_status_t map(esp_err_t e) {
     return WILL_WCP_IO;
 }
 
+static esp_err_t set_rate(const uint8_t mac[6], will_net_phy_t phy) {
+    static const esp_now_rate_config_t rates[] = {
+        [WILL_NET_11B_1M] = {.phymode = WIFI_PHY_MODE_11B, .rate = WIFI_PHY_RATE_1M_L},
+        [WILL_NET_11G_6M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_6M},
+        [WILL_NET_11G_24M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_24M},
+        [WILL_NET_11G_54M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_54M},
+    };
+    esp_now_rate_config_t rate = backend.config.custom_rate
+                                     ? backend.config.rate : rates[phy];
+    return esp_now_set_peer_rate_config(mac, &rate);
+}
+
+static bool has_pending(void) {
+    portENTER_CRITICAL(&state_lock);
+    bool pending = backend.pending != 0;
+    portEXIT_CRITICAL(&state_lock);
+    return pending;
+}
+
+static void forget_rate(const uint8_t mac[6]) {
+    for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id)
+        if (!memcmp(mac, backend.peer_mac[id], sizeof(backend.peer_mac[id])))
+            backend.applied[id] = WILL_NET_DEFAULT;
+}
+
 will_wcp_status_t will_wcp_espnow_peer_set(const will_wcp_peer_t *peer) {
     if (!peer || !backend.now || peer->encrypted != backend.config.secure ||
         (peer->mac[0] & 1) || !memcmp(peer->mac, backend.local, 6))
         return WILL_WCP_INVALID;
+    if (has_pending())
+        return WILL_WCP_BUSY;
     esp_now_peer_info_t info = {.channel = backend.config.channel,
                                 .ifidx = WIFI_IF_STA,
                                 .encrypt = peer->encrypted};
@@ -155,19 +188,29 @@ will_wcp_status_t will_wcp_espnow_peer_set(const will_wcp_peer_t *peer) {
     esp_err_t err =
         existing ? esp_now_mod_peer(&info) : esp_now_add_peer(&info);
     if (err == ESP_OK) {
-        esp_now_rate_config_t rate = backend.config.rate;
-        if (!backend.config.custom_rate)
-            rate = (esp_now_rate_config_t){.phymode = WIFI_PHY_MODE_11G,
-                                           .rate = WIFI_PHY_RATE_6M};
-        err = esp_now_set_peer_rate_config(info.peer_addr, &rate);
+        forget_rate(info.peer_addr);
+        err = set_rate(info.peer_addr, backend.profile.control.phy);
         if (err != ESP_OK && !existing)
             esp_now_del_peer(info.peer_addr);
+        if (peer->id && peer->id <= WILL_WCP_MAX_NODES) {
+            backend.applied[peer->id] = err == ESP_OK
+                                          ? backend.profile.control.phy
+                                          : WILL_NET_DEFAULT;
+            memcpy(backend.peer_mac[peer->id], peer->mac, sizeof(peer->mac));
+        }
     }
     return map(err);
 }
 
 will_wcp_status_t will_wcp_espnow_peer_remove(const uint8_t mac[6]) {
-    return mac && backend.now ? map(esp_now_del_peer(mac)) : WILL_WCP_INVALID;
+    if (!mac || !backend.now)
+        return WILL_WCP_INVALID;
+    if (has_pending())
+        return WILL_WCP_BUSY;
+    esp_err_t err = esp_now_del_peer(mac);
+    if (err == ESP_OK)
+        forget_rate(mac);
+    return map(err);
 }
 
 bool will_wcp_espnow_peer_get(const uint8_t mac[6], bool *encrypted) {
@@ -188,15 +231,18 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
          (config->peer_count > CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM ||
           !memcmp(config->pmk, zero, sizeof(zero)))))
         return WILL_WCP_INVALID;
+    if (!will_net_profile_resolve(&config->profile, &backend.profile))
+        return WILL_WCP_INVALID;
     backend.config = *config;
-    backend.rx = xQueueCreate(RX_DEPTH + 1, sizeof(uint8_t));
-    backend.free_slots = xQueueCreate(RX_DEPTH, sizeof(uint8_t));
-    backend.pool = calloc(RX_DEPTH, sizeof(*backend.pool));
+    uint8_t depth = backend.profile.rx_depth;
+    backend.rx = xQueueCreate(depth + 1, sizeof(uint8_t));
+    backend.free_slots = xQueueCreate(depth, sizeof(uint8_t));
+    backend.pool = calloc(depth, sizeof(*backend.pool));
     if (!backend.rx || !backend.free_slots || !backend.pool) {
         close_backend(ctx);
         return WILL_WCP_BUSY;
     }
-    for (uint8_t i = 0; i < RX_DEPTH; ++i)
+    for (uint8_t i = 0; i < depth; ++i)
         xQueueSend(backend.free_slots, &i, 0);
     esp_err_t err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE)
@@ -246,21 +292,48 @@ failed:
     return WILL_WCP_IO;
 }
 
-static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
-                                    const uint8_t *data, size_t len) {
-    (void)ctx;
-    int64_t now = esp_timer_get_time();
-    portENTER_CRITICAL(&state_lock);
-    if (backend.inflight_us && now - backend.inflight_us > 1000000 &&
-        !backend.fault) {
+/* All state transitions which can fault the backend run on its owner. */
+static void check_watchdog(int64_t now_us) {
+    if (backend.inflight_us && !backend.fault &&
+        now_us - backend.inflight_us >= (int64_t)backend.profile.timeout_ms * 1000) {
         ++backend.sent_failed;
         backend.fault = true;
     }
-    if (!backend.active || backend.fault || backend.pending >= 2) {
+}
+
+static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
+                                    const uint8_t *data, size_t len) {
+    (void)ctx;
+    will_wcp_header_t header;
+    size_t header_size;
+    if (!will_wcp_inspect(data, len, &header, &header_size) ||
+        !header.dst || header.dst > WILL_WCP_MAX_NODES)
+        return WILL_WCP_INVALID;
+    will_net_plane_t plane = will_net_plane(&backend.profile, header.flags & 3);
+    bool changed_rate = !backend.config.custom_rate &&
+        (backend.applied[header.dst] != plane.phy ||
+         memcmp(mac, backend.peer_mac[header.dst], 6));
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
+    check_watchdog(now);
+    if (!backend.active || backend.fault || backend.pending >= plane.window ||
+        (changed_rate && backend.pending)) {
         bool fault = backend.fault || !backend.active;
         portEXIT_CRITICAL(&state_lock);
         return fault ? WILL_WCP_IO : WILL_WCP_BUSY;
     }
+    portEXIT_CRITICAL(&state_lock);
+    /* The owner is the only submitter. With no pending sends a rate change
+     * cannot alter the PHY of any frame already given to ESP-NOW. */
+    if (changed_rate) {
+        esp_err_t err = set_rate(mac, plane.phy);
+        if (err != ESP_OK)
+            return map(err);
+        backend.applied[header.dst] = plane.phy;
+        memcpy(backend.peer_mac[header.dst], mac, 6);
+    }
+    now = esp_timer_get_time();
+    portENTER_CRITICAL(&state_lock);
     if (!backend.pending++)
         backend.inflight_us = now ? now : 1;
     portEXIT_CRITICAL(&state_lock);
@@ -276,10 +349,13 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
 
 static bool can_send(void *ctx) {
     (void)ctx;
+    uint8_t control = backend.profile.control.window, data = backend.profile.data.window;
+    unsigned limit = control > data ? control : data;
     portENTER_CRITICAL(&state_lock);
-    int64_t pending = backend.pending >= 2 ? backend.inflight_us : 0;
+    check_watchdog(esp_timer_get_time());
+    bool available = backend.active && !backend.fault && backend.pending < limit;
     portEXIT_CRITICAL(&state_lock);
-    return !pending || esp_timer_get_time() - pending > 1000000;
+    return available;
 }
 
 will_wcp_transport_t
@@ -295,7 +371,7 @@ will_wcp_espnow_transport(const will_wcp_espnow_config_t *config) {
 /* Called by a registered worker before it waits for its owner. A full
  * queue already guarantees a wake. Workers join before backend shutdown. */
 void will_wcp_espnow_wake(void) {
-    uint8_t wake = RX_DEPTH;
+    uint8_t wake = RX_WAKE;
     if (backend.rx)
         xQueueSend(backend.rx, &wake, 0);
 }
@@ -309,22 +385,29 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
                            void *ctx, uint64_t service_deadline) {
     if (!wcp || !backend.rx || backend.fault)
         return false;
-    uint64_t deadline=will_wcp_next_deadline(wcp);
-    if (service_deadline<deadline) deadline=service_deadline;
-    uint64_t start=esp_timer_get_time()/1000;
-    TickType_t wait=1;
-    if (deadline==UINT64_MAX) wait=portMAX_DELAY;
-    else if (deadline>start) {
-        uint64_t ms=deadline-start;
-        if(ms>60000) ms=60000;
-        wait=(ms*configTICK_RATE_HZ+999)/1000;
+    uint64_t deadline = will_wcp_next_deadline(wcp);
+    if (service_deadline < deadline)
+        deadline = service_deadline;
+    portENTER_CRITICAL(&state_lock);
+    int64_t inflight_us = backend.inflight_us;
+    portEXIT_CRITICAL(&state_lock);
+    if (inflight_us) {
+        uint64_t watchdog = (inflight_us + 999) / 1000 + backend.profile.timeout_ms;
+        if (watchdog < deadline)
+            deadline = watchdog;
+    }
+    uint64_t start = esp_timer_get_time() / 1000;
+    TickType_t wait = portMAX_DELAY;
+    if (deadline != UINT64_MAX) {
+        uint32_t ticks = will_kernel_wait_ticks(start, deadline, configTICK_RATE_HZ);
+        wait = ticks >= portMAX_DELAY ? portMAX_DELAY - 1 : ticks;
     }
     uint8_t index;
     bool received = xQueueReceive(backend.rx, &index, wait) == pdTRUE;
     uint64_t now = esp_timer_get_time() / 1000;
     will_wcp_advance(wcp, now);
     for (unsigned i = 0; received && i < 8; ++i) {
-        if (index < RX_DEPTH) {
+        if (index < backend.profile.rx_depth) {
             const rx_item_t *rx = &backend.pool[index];
             will_wcp_receive(wcp, rx->source, rx->data, rx->length);
             xQueueSend(backend.free_slots, &index, 0);
@@ -333,14 +416,17 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
             received = xQueueReceive(backend.rx, &index, 0) == pdTRUE;
     }
     portENTER_CRITICAL(&state_lock);
+    check_watchdog(esp_timer_get_time());
     uint32_t ok = backend.sent_ok, failed = backend.sent_failed,
              dropped = backend.dropped;
     backend.sent_ok = backend.sent_failed = backend.dropped = 0;
     portEXIT_CRITICAL(&state_lock);
     will_wcp_link_stats(wcp, ok, failed, dropped);
-    if (tick)
-        tick(wcp, now, ctx);
-    will_wcp_flush(wcp);
+    if (!backend.fault) {
+        if (tick)
+            tick(wcp, now, ctx);
+        will_wcp_flush(wcp);
+    }
     return !backend.fault;
 }
 

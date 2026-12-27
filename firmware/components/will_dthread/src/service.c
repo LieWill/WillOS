@@ -326,6 +326,7 @@ will_wcp_rpc_result_t will_dthread_provider(void *ctx, will_wcp_type_t type,
     will_wcp_node_status_t node;
     const will_member_view_t *view = will_txn_view(service->txn);
     if (!will_txn_view_ready(service->txn) ||
+        !(will_txn_participants(service->txn) & will_member_bit(peer)) ||
         !will_wcp_node_status(service->net, peer, &node) || !node.online ||
         node.epoch != view->epoch[peer])
         reply.status = WILL_ERR_OFFLINE;
