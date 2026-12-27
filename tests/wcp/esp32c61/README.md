@@ -51,3 +51,20 @@ static const bench_profile_t local_bench = {
 每次从冷启动开始采集各板串口。预期输出 `runtime,worker_snapshot`、`runtime,thread_result`（结果 84）、`runtime,wdsm_migration,verified`，各节点输出 `runtime,result,节点,PASS,阶段,原因,耗时毫秒`。若部分板失败，保留对应阶段和完整日志。例程使用内存事务持久层和内置线程函数，适合通信与实际 FreeRTOS 执行验证。Flash 取指和异常记录使用独立硬件探针。
 
 性能数据请同时保留板型号、IDF 版本、Wi-Fi 信道、节点数量、负载、样本数、RTT P95/P99、吞吐、CPU 占用、RAM/PSRAM 和恢复耗时。WCP 模式可继续产生既有性能 CSV。Runtime 样本的耗时用于比较同一测试配置下的端到端结果。
+
+### ESP32-C61HR2 双板 Runtime 内存配置
+
+在两块带 2 MiB PSRAM 的 C61HR2 v1.0 上，默认配置运行加密 `BENCH_RUNTIME` 时，Wi-Fi 初始化报告 `Expected to init 10 rx buffer, actual is 1`。已按上文设置各板独立的安全配置后，可从仓库根目录为每块板分别构建。更换节点时请切换本地配置并使用独立的构建目录。
+
+```bash
+cd tests/wcp/esp32c61
+build="$HOME/will-runtime-psram-node1"
+idf.py -B "$build" -DSDKCONFIG="$build/sdkconfig" \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.psram" build
+```
+
+使用新的 sdkconfig，避免已有配置覆盖 defaults。该选项允许较大的 malloc 分配优先使用 PSRAM，并为 DMA 等内部请求预留 32 KiB。启动日志应出现 `Found 2MB PSRAM device` 和 `Reserving pool of 32K`。两板均须输出 Runtime PASS，并核对线程结果 84 和迁移校验行。无 PSRAM 的板请勿使用此配置。C61 v1.0 启动日志提示外部 RAM 内容不受 Flash 加密保护，本配置仅用于测试，使用独立测试密钥。
+
+### 可选：双 C61 稀疏 Buddy 实验
+
+仅当 `CONFIG_WILL_PMA_BUDDY=y` 时，`BENCH_RUNTIME` 使用专用双板探针，普通 Runtime 例程保持不变。构建步骤、验收条件、实测延迟与限制见 [C61 Buddy 实验](../../../docs/c61-buddy-lab.md)。

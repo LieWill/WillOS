@@ -190,7 +190,7 @@ WCP v6 与 v5 线格式不兼容，**全集群须协调升级**。本版不改�
 | 主题 | 文档 |
 | --- | --- |
 | 通信、帧格式、安全和状态机 | [WCP 协议](docs/wcp/protocol_spec.md) · [配置约束](docs/wcp/protocol_constraints.md) |
-| 地址空间、WDSM 与数据一致性 | [内存模型](docs/memory-model.md) · [地址与 PMA 实验](docs/vmem.md) |
+| 地址空间、WDSM 与数据一致性 | [内存模型](docs/memory-model.md) · [地址与 PMA 实验](docs/vmem.md) · [C61 Buddy 双板实测](docs/c61-buddy-lab.md) |
 | 函数目录、ELF、分页加载 | [代码加载](docs/code-loading.md) · [分页实验](docs/code-paging.md) · [WCODE 例程](tests/wcp/wcode/README.md) |
 | 固件生命周期、模块与应用 | [运行时](docs/runtime.md) · [组件索引](firmware/components/README.md) |
 | 主机回归、板级实验与实测计划 | [测试说明](tests/wcp/README.md) · [实机基准模板](docs/wcp/benchmark_report.md) |

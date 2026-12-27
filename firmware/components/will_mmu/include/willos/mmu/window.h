@@ -21,3 +21,13 @@ uint32_t will_pma_peak_cycles(void);
 #endif
 bool will_mmu_copy(will_mmu_window_t *, unsigned page, size_t offset,
                    void *local, size_t bytes, bool to_window);
+
+#ifdef CONFIG_WILL_PMA_BUDDY
+typedef struct {
+    unsigned resident, eligible, allowed, hits, misses, drops;
+} will_pma_stats_t;
+will_pma_stats_t will_pma_stats(void);
+bool will_frame_bind(will_mmu_window_t *, unsigned);
+void will_frame_release(will_mmu_window_t *, unsigned);
+void will_pma_pin(unsigned page, bool pin);
+#endif

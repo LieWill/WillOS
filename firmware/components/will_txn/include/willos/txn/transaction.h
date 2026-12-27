@@ -4,7 +4,7 @@
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
 #endif
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) && !defined(CONFIG_WILL_PMA_BUDDY)
 enum { WILL_TXN_RESOURCES = 4 };
 #else
 enum { WILL_TXN_RESOURCES = 16 };

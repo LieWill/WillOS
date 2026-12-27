@@ -2,6 +2,7 @@
 #include "willos/common/endian.h"
 #include "willos/mm/extent.h"
 #include "willos/mmu/window.h"
+#include "willos/mmu/buddy.h"
 #include <string.h>
 #include <stdatomic.h>
 #ifdef ESP_PLATFORM
@@ -190,6 +191,9 @@ static void release_extent(struct ownership *o, will_mm_extent_t *e) {
     }
     size_t page = (e->data - o->window.storage) / o->window.page_size;
     object_t *obj = &o->objects[page];
+#ifdef CONFIG_WILL_PMA_BUDDY
+    if (!will_mmu_access(&o->window,page,false)) abort();
+#endif
     if (obj->state != SCRUBBING)
         ++o->scrub_depth;
     obj->state = SCRUBBING;
@@ -215,6 +219,9 @@ static void scrub_step(struct ownership *s) {
         s->stats.scrubbed_bytes += n;
         if (obj->scrub == s->window.page_size) {
             obj->state = will_mmu_sync(&s->window, page) ? EMPTY : POISONED;
+#ifdef CONFIG_WILL_PMA_BUDDY
+            if (obj->state == EMPTY) will_frame_release(&s->window,page);
+#endif
             --s->scrub_depth;
         }
         return;
@@ -271,10 +278,17 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
         if (window->storage) {
             if (obj->ram.data)
                 return false;
+#ifdef CONFIG_WILL_PMA_BUDDY
+            if (!will_frame_bind(window,page)) return false;
+#endif
             uint8_t *data = window->storage + page * window->page_size;
             /* Zeroed at window creation and on every release. */
-            if (!old.owner && !will_mmu_sync(window, page))
+            if (!old.owner && !will_mmu_sync(window, page)) {
+#ifdef CONFIG_WILL_PMA_BUDDY
+                will_frame_release(window,page);
+#endif
                 return false;
+            }
             staging = (will_mm_extent_t){data, next.bytes};
         } else
             staging = will_mm_reserve(next.bytes);
@@ -814,6 +828,9 @@ void ownership_stop(will_wdsm_memory_t *m) {
     will_mmu_window_t *window = &m->managed->window;
     if (window->storage) {
         for (unsigned i = 0; i < window->pages; ++i) {
+#ifdef CONFIG_WILL_PMA_BUDDY
+            if (!(will_pma_stats().resident & (1u<<i))) continue;
+#endif
             if (!will_mmu_access(window, i, false) ||
                 !will_mmu_copy(window, i, 0, NULL, window->page_size, true) ||
                 !will_mmu_sync(window, i))
@@ -837,6 +854,9 @@ will_status_t will_mem_alloc(will_wdsm_memory_t *m, uint32_t size, will_mem_ref_
         size > will_gaddr_page_size(m->directory))
         return WILL_ERR_INVALID;
     bool pending_local = false;
+#ifdef CONFIG_WILL_PMA_BUDDY
+    unsigned available = 0;
+#endif
     for (unsigned i = 0; i < WILL_TXN_RESOURCES; i++) {
         will_page_entry_t entry;
         will_status_t status = will_gaddr_query(m->directory, i, &entry);
@@ -850,6 +870,16 @@ will_status_t will_mem_alloc(will_wdsm_memory_t *m, uint32_t size, will_mem_ref_
             pending_local = true;
             continue;
         }
+#ifdef CONFIG_WILL_PMA_BUDDY
+        available |= 1u << i;
+    }
+    if (available) {
+        unsigned i = will_buddy_take(available, m->managed->window.storage ?
+                                     will_pma_stats().eligible : 0);
+        will_page_entry_t entry;
+        will_status_t status = will_gaddr_query(m->directory, i, &entry);
+        if (status != WILL_OK) return status;
+#endif
         will_gaddr_t base;
         if (!will_gaddr_page_base(m->directory, i, &base))
             return WILL_ERR_INVALID;
@@ -885,11 +915,14 @@ static will_status_t local(will_wdsm_memory_t *m, will_page_id_t page,
         return WILL_ERR_BUSY;
     if (entry->owner != m->local)
         return WILL_ERR_REJECTED;
-    return m->managed->objects[page].state == VALID &&
-                   matches(&m->managed->objects[page], entry->generation, entry->ownership,
-                           entry->bytes)
-               ? WILL_OK
-               : WILL_ERR_NOT_FOUND;
+    object_t *obj = &m->managed->objects[page];
+    if (obj->state != VALID || !matches(obj, entry->generation, entry->ownership, entry->bytes))
+        return WILL_ERR_NOT_FOUND;
+#ifdef CONFIG_WILL_PMA_BUDDY
+    if (m->managed->window.storage && !will_mmu_access(&m->managed->window,page,true))
+        return WILL_ERR_IO;
+#endif
+    return WILL_OK;
 }
 
 will_status_t will_mem_acquire(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16_t timeout,
@@ -968,6 +1001,10 @@ will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t 
 #ifdef CONFIG_WILL_PMA_WINDOW
     if (will_fault_pinned(m, page))
         return WILL_ERR_BUSY;
+#endif
+#ifdef CONFIG_WILL_PMA_BUDDY
+    if (state->window.storage)
+        return will_mmu_copy(&state->window,page,offset,out,size,false) ? WILL_OK : WILL_ERR_IO;
 #endif
     memcpy(out, state->objects[page].ram.data + offset, size);
     return WILL_OK;
@@ -1557,6 +1594,9 @@ static void pin_acquired(will_status_t rc, will_page_id_t page, void *ctx) {
     if (rc == WILL_OK) {
         s->pin_page = page;
         s->pinned = true;
+#ifdef CONFIG_WILL_PMA_BUDDY
+        if (s->window.storage) will_pma_pin(page,true);
+#endif
     }
     s->pin_result = rc;
     signal_pin(s, PIN_READY);
@@ -1570,6 +1610,9 @@ static void pin_poll(will_wdsm_memory_t *m) {
         if (rc != WILL_OK)
             pin_acquired(rc, 0, m);
     } else if (s->pin_phase == PIN_RELEASE) {
+#ifdef CONFIG_WILL_PMA_BUDDY
+        if (s->window.storage) will_pma_pin(s->pin_page,false);
+#endif
         s->pinned = false;
         signal_pin(s, PIN_DONE);
     }

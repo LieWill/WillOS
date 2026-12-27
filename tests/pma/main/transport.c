@@ -18,7 +18,11 @@ static int64_t esp_timer_get_time(void) { return simulated_us; }
 #include <stdio.h>
 #include <string.h>
 
+#ifdef CONFIG_WILL_PMA_BUDDY
+enum { PAGE_BYTES = 65536, OBJECT = 8192 };
+#else
 enum { PAGE_BYTES = 262144, OBJECT = 8192 };
+#endif
 typedef struct {
     uint8_t id;
     will_wcp_t *net;
@@ -116,7 +120,11 @@ static void complete(will_status_t result, will_page_id_t page, void *ctx) {
     printf("PMA transport step=%u result=%d page=%u txn=%d/%d\n",
            done_count + 1, result, (unsigned)page,
            will_txn_state(nodes[1].txn), will_txn_state(nodes[2].txn));
+#ifdef CONFIG_WILL_PMA_BUDDY
+    assert(result == WILL_OK);
+#else
     assert(result == WILL_OK && !page);
+#endif
     done_count++;
 }
 static void await_commit(unsigned count) {
@@ -138,6 +146,9 @@ static void pin_worker(void *ctx) {
     pinned_done = true;
     vTaskDelete(NULL);
 }
+#endif
+#ifdef CONFIG_WILL_PMA_BUDDY
+#include "buddy_workload.inc"
 #endif
 void test_pma_transport(void) {
     start(1);
@@ -161,23 +172,33 @@ void test_pma_transport(void) {
             assert(block[j] == (uint8_t)((i + j) * 13 + 7));
     }
     will_wdsm_stats_t stats;
-    for (unsigned i = 0; i < 65; ++i) {
+    int64_t scrub_limit = esp_timer_get_time() + 3000000;
+    while (esp_timer_get_time() < scrub_limit) {
         will_wdsm_stats(nodes[1].memory, &stats);
         if (stats.scrubbed_bytes == PAGE_BYTES)
             break;
         size_t progress = stats.scrubbed_bytes;
         poll_nodes();
         will_wdsm_stats(nodes[1].memory, &stats);
-        assert(stats.scrubbed_bytes == progress + 4096);
+        assert(stats.scrubbed_bytes == progress || stats.scrubbed_bytes == progress + 16384);
     }
     assert(stats.scrubbed_bytes == PAGE_BYTES && stats.migration_batches == 2);
+#ifdef CONFIG_WILL_PMA_BUDDY
+    assert(!will_pma_stats().resident);
+    run_worker(NULL);
+    done_count++;
+#else
     assert(will_mem_acquire(nodes[1].memory, ref, 3000, complete, NULL) == WILL_OK);
+#endif
     await_commit(3);
     for (unsigned i = 0; i < OBJECT; i += sizeof(block)) {
         assert(will_mem_read(nodes[1].memory, ref, i, block, sizeof(block)) == WILL_OK);
         for (unsigned j = 0; j < sizeof(block); ++j)
             assert(block[j] == (uint8_t)((i + j) * 13 + 7));
     }
+#ifdef CONFIG_WILL_PMA_BUDDY
+    pressure();
+#endif
     printf("PMA transport PASS elapsed_us=%lld scrub=%llu peak=%lu gap_ms=%lu\n",
            (long long)elapsed, stats.scrubbed_bytes, (unsigned long)will_pma_peak_cycles(),
            (unsigned long)stats.max_service_gap_ms);

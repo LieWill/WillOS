@@ -22,6 +22,18 @@ bool will_mmu_open(will_mmu_window_t *w, uint64_t base, size_t size,
         base % size || !pages || pages > SIZE_MAX / size ||
         base > UINTPTR_MAX - (size * pages - 1))
         return false;
+#ifdef CONFIG_WILL_PMA_BUDDY
+    if (pages != 16 || size != 65536 || base != 0x43c00000 ||
+        SOC_MMU_PAGE_SIZE != size) return false;
+    uint8_t *va = (void *)(uintptr_t)base;
+    *w = (will_mmu_window_t){va, va, size, pages, true};
+    if (will_pma_start(w)) {
+        if (will_guard_open(w)) return true;
+        will_pma_stop();
+    }
+    *w = (will_mmu_window_t){0};
+    return false;
+#else
     size_t bytes = size * pages;
 #ifdef ESP_PLATFORM
 #ifdef CONFIG_WILL_PMA_WINDOW
@@ -94,6 +106,7 @@ bool will_mmu_open(will_mmu_window_t *w, uint64_t base, size_t size,
     *w = (will_mmu_window_t){kernel, app, size, pages, true};
 #endif
     return true;
+#endif
 }
 bool will_mmu_sync(will_mmu_window_t *w, unsigned page) {
     if (!w || page >= w->pages)
@@ -125,9 +138,15 @@ void will_mmu_close(will_mmu_window_t *w) {
         return;
 #ifdef ESP_PLATFORM
 #ifdef CONFIG_WILL_PMA_WINDOW
+#ifdef CONFIG_WILL_PMA_BUDDY
+    for (unsigned i=0;i<w->pages;++i) will_frame_release(w,i);
+    will_guard_close(w);
+#endif
     will_pma_stop();
 #endif
+#ifndef CONFIG_WILL_PMA_BUDDY
     heap_caps_free(w->storage);
+#endif
 #else
     munmap(w->application, w->pages * w->page_size);
     munmap(w->storage, w->pages * w->page_size);

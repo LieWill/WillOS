@@ -11,7 +11,7 @@ foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rp
     file(GLOB sources CONFIGURE_DEPENDS "${parts}/${component}/src/*.c")
     list(APPEND core_sources ${sources})
 endforeach()
-list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma)[.]c$")
+list(FILTER core_sources EXCLUDE REGEX "/(wifi|nvs|pma|regions|sparse)[.]c$")
 add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../tests/pma/main/transport.c esp32c61/main/selftest.c esp32c61/main/cluster.c ${core_sources}
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
@@ -129,3 +129,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
     add_test(NAME wcode_pages COMMAND test_pages)
     set_tests_properties(wcode_pages PROPERTIES TIMEOUT 15)
 endif()
+
+add_executable(test_buddy buddy.c)
+target_include_directories(test_buddy PRIVATE "${parts}/will_mmu/include")
+target_compile_options(test_buddy PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME buddy COMMAND test_buddy)

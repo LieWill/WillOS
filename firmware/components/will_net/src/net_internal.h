@@ -1,4 +1,7 @@
 #pragma once
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
 #include "willos/net/wcp.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -56,17 +59,37 @@ typedef struct {
     uint8_t data[WILL_WCP_MAX_MESSAGE];
 } assembly_t;
 
+#ifdef CONFIG_WILL_PMA_BUDDY
+/* Task-owned transport queues, not DMA descriptors. Keep peer configuration
+ * and authentication keys in the internal WCP object. */
+typedef struct {
+    tx_t tx[TX_SLOTS];
+    uint8_t payload[4][WILL_WCP_MAX_MESSAGE];
+    assembly_t rx[RX_SLOTS];
+} net_bulk_t;
+#endif
+
 struct will_wcp {
     uint32_t progress;
     will_wcp_config_t config;
     will_wcp_stats_t stats;
     peer_t peers[WILL_WCP_MAX_NODES + 1];
+#ifdef CONFIG_WILL_PMA_BUDDY
+    net_bulk_t *bulk;
+    tx_t *tx;
+    uint8_t (*payload)[WILL_WCP_MAX_MESSAGE];
+#else
     tx_t tx[TX_SLOTS];
     uint8_t payload[4][WILL_WCP_MAX_MESSAGE];
+#endif
     bool occupied[4];
     uint8_t expanded[WILL_WCP_MAX_FRAME + WILL_WCP_HEADER - WILL_WCP_SHORT_HEADER];
     control_t control[CONTROL_SLOTS];
+#ifdef CONFIG_WILL_PMA_BUDDY
+    assembly_t *rx;
+#else
     assembly_t rx[RX_SLOTS];
+#endif
     struct {
         will_wcp_handler_t fn;
         void *ctx;

@@ -17,3 +17,11 @@ config WILL_PMA_COPY_CHUNK
     default 1024 if WILL_PMA_CHUNK_1024
     default 512 if WILL_PMA_CHUNK_512
     default 256
+
+config WILL_PMA_BUDDY
+    bool "Experimental 16-page C61 sparse PMA window"
+    depends on WILL_PMA_WINDOW
+    default n
+    help
+        Use 16 logical 64 KiB pages at 0x43c00000. Each member must
+        use the same directory layout. Requires the WillOS lab SDK.

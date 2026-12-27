@@ -1,4 +1,7 @@
 #include "net_internal.h"
+#ifdef CONFIG_WILL_PMA_BUDDY
+#include "esp_heap_caps.h"
+#endif
 
 will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
     if (!c || !c->local_id || c->local_id > WILL_WCP_MAX_NODES || !c->epoch ||
@@ -11,7 +14,18 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
         (c->timeslots && (!c->time_reference ||
                           (c->slot_count && c->slot_count < c->local_id))))
         return NULL;
+#ifdef CONFIG_WILL_PMA_BUDDY
+    will_wcp_t *w = heap_caps_calloc(1, sizeof(*w), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (w) {
+        w->bulk = heap_caps_calloc(1, sizeof(*w->bulk), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!w->bulk) { free(w); return NULL; }
+        w->tx = w->bulk->tx;
+        w->payload = w->bulk->payload;
+        w->rx = w->bulk->rx;
+    }
+#else
     will_wcp_t *w = calloc(1, sizeof(*w));
+#endif
     if (!w)
         return NULL;
     w->config = *c;
@@ -50,6 +64,9 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
         goto invalid;
     return w;
 invalid:
+#ifdef CONFIG_WILL_PMA_BUDDY
+    free(w->bulk);
+#endif
     free(w);
     return NULL;
 }
@@ -99,6 +116,9 @@ void will_wcp_stop(will_wcp_t *w) {
 
 void will_wcp_destroy(will_wcp_t *w) {
     will_wcp_stop(w);
+#ifdef CONFIG_WILL_PMA_BUDDY
+    if (w) free(w->bulk);
+#endif
     free(w);
 }
 
