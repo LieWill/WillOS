@@ -4,7 +4,7 @@
 
 ## 对象与地址
 
-新应用通过 `will_runtime_memory(runtime)` 取得服务，使用 [will_mem 接口](../firmware/components/will_wdsm/include/willos/wdsm/memory.h)。每次声明一个对象，占用一个逻辑页。默认有 16 页，[PMA 实验配置](vmem.md)提供 4 个可独立保护的页组。长度为 1 至配置页大小，RAM 按声明长度清零分配。跨页对象需要应用拆分，拆分后各自独立迁移。
+新应用通过 `will_runtime_memory(runtime)` 取得服务，使用 [will_mem 接口](../firmware/components/will_wdsm/include/willos/wdsm/memory.h)。每次声明一个对象，占用一个逻辑页。默认有 256 个 4 KiB 逻辑页；每个节点初始化 1 MiB 后备池，一个对象独占一个本地 4 KiB 槽，但迁移仅传对象声明的有效长度。四个 64 KiB 软件驻留段不改变所有权；本地缺段只更新描述符，不发网络请求。详见[四段页池](memory-pool.md)。[旧 PMA 实验配置](vmem.md)仍有独立的 4 个硬件保护区。跨页对象需要应用拆分，拆分后各自独立迁移。
 
 引用 `will_mem_ref_t` 包含页基址和分配代次。跨节点传递时分别按小端编码 64 位地址和 32 位代次。分配和释放各递增一次代次。每次新分配从所有权版本 1 开始，迁移只递增所有权版本。所有节点通过 `will_gaddr_query` 查看 owner、generation、ownership、bytes 和 state。地址不能转换为本地指针。
 

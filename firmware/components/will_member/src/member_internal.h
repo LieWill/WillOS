@@ -6,7 +6,7 @@
 typedef struct {
     uint32_t version, serial;
     uint16_t size;
-    uint8_t body[1 + 8 * WILL_WCP_MAX_NODES + WILL_MEMBER_SNAPSHOT_MAX];
+    uint8_t body[1 + 8 * WILL_WCP_MAX_NODES + 224];
 } member_base_t;
 typedef struct {
     member_base_t base;

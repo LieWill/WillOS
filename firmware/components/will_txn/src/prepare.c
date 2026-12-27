@@ -8,13 +8,13 @@ static void sent(will_wcp_status_t result, void *ctx) {
         link->slot->failed = true;
 }
 
-will_wcp_status_t will_txn_begin(will_txn_t *txn, uint8_t page,
+will_wcp_status_t will_txn_begin(will_txn_t *txn, will_page_id_t page,
                                  uint8_t owner, uint32_t expected,
                                  uint32_t timeout) {
     return will_txn_change(txn, page, owner, expected, 0, 0, timeout);
 }
 
-will_wcp_status_t will_txn_change(will_txn_t *txn, uint8_t page,
+will_wcp_status_t will_txn_change(will_txn_t *txn, will_page_id_t page,
                                   uint8_t owner, uint32_t expected,
                                   uint32_t ownership, uint32_t bytes,
                                   uint32_t timeout) {
@@ -22,10 +22,10 @@ will_wcp_status_t will_txn_change(will_txn_t *txn, uint8_t page,
                             timeout, 0, 0);
 }
 
-will_wcp_status_t will_txn_request(will_txn_t *txn, uint8_t page,
+will_wcp_status_t will_txn_request(will_txn_t *txn, will_page_id_t page,
     uint8_t owner, uint32_t expected, uint32_t ownership, uint32_t bytes,
     uint32_t timeout, uint8_t requester, uint32_t request_id) {
-    if (!txn || !timeout || page >= WILL_TXN_RESOURCES)
+    if (!txn || !timeout || !will_txn_page_valid(page))
         return WILL_WCP_INVALID;
     uint64_t now = will_wcp_service_now_ms(txn->net, txn->now);
     if (timeout > UINT64_MAX - now)
@@ -99,7 +99,7 @@ static bool prepare(will_txn_t *txn, const will_wcp_message_t *msg, bool defer) 
     if (msg->length != 27 || msg->transaction <= txn->snapshot_sequence)
         return false;
     uint8_t page = msg->data[8], owner = msg->data[9];
-    if (page >= WILL_TXN_RESOURCES ||
+    if (!will_txn_page_valid(page) ||
         msg->transaction <= txn->records[page].sequence)
         return false;
     uint64_t now = will_wcp_service_now_ms(txn->net, txn->now);

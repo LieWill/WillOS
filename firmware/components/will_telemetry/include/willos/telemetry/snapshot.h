@@ -9,6 +9,8 @@ typedef struct {
     uint16_t scrub_queue_depth, poisoned_pages;
     will_member_stats_t views;
     bool storage_failed;
+    uint16_t backing_pages, allocated_pages, resident_pages, dirty_pages;
+    uint64_t segment_hits, segment_misses, segment_replacements;
 } will_telemetry_snapshot_t;
 
 bool will_telemetry_sample(const will_runtime_t *, will_telemetry_snapshot_t *);

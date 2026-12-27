@@ -12,6 +12,8 @@ typedef struct {
     uint64_t duplicate_batches, copied_bytes, scrubbed_bytes, nvs_commits;
     uint32_t max_migration_ms, max_service_gap_ms;
     uint16_t scrub_queue_depth, poisoned_pages;
+    uint16_t backing_pages, allocated_pages, resident_pages, dirty_pages;
+    uint64_t segment_hits, segment_misses, segment_replacements;
 } will_wdsm_stats_t;
 
 void will_wdsm_stats(const will_wdsm_memory_t *, will_wdsm_stats_t *);

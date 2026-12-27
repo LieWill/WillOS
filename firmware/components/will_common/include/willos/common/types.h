@@ -13,6 +13,23 @@ typedef uint32_t will_version_t;
 typedef uint64_t will_gaddr_t;
 typedef uint32_t will_page_id_t;
 typedef uint32_t will_capabilities_t;
+enum { WILL_PAGE_BITMAP_PAGES = 256, WILL_PAGE_BITMAP_WORDS = 8 };
+typedef struct { uint32_t words[WILL_PAGE_BITMAP_WORDS]; } will_page_bitmap_t;
+static inline bool will_page_bitmap_test(const will_page_bitmap_t *map,
+                                         will_page_id_t page) {
+    return page < WILL_PAGE_BITMAP_PAGES &&
+           (map->words[page / 32] & (UINT32_C(1) << (page % 32)));
+}
+static inline void will_page_bitmap_set(will_page_bitmap_t *map,
+                                        will_page_id_t page) {
+    if (page < WILL_PAGE_BITMAP_PAGES)
+        map->words[page / 32] |= UINT32_C(1) << (page % 32);
+}
+static inline void will_page_bitmap_clear(will_page_bitmap_t *map,
+                                          will_page_id_t page) {
+    if (page < WILL_PAGE_BITMAP_PAGES)
+        map->words[page / 32] &= ~(UINT32_C(1) << (page % 32));
+}
 
 typedef struct {
     uint32_t offset, length;

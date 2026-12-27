@@ -11,7 +11,7 @@ static bool decision(will_txn_t *txn, const will_wcp_message_t *msg,
     if (msg->length != (commit ? 10 : 5))
         return false;
     uint8_t page = msg->data[commit ? 9 : 4];
-    if (page >= WILL_TXN_RESOURCES)
+    if (!will_txn_page_valid(page))
         return false;
     txn_record_t *record = &txn->records[page];
     txn_slot_t *slot = txn_by_sequence(txn, msg->transaction);
@@ -61,7 +61,7 @@ static bool receive_batch(will_txn_t *txn, const will_wcp_message_t *msg,
     if (count < 2 || count > WILL_TXN_MAX_IN_FLIGHT ||
         msg->length != BATCH_HEADER + count * stride)
         return false;
-    unsigned pages = 0;
+    will_page_bitmap_t pages = {0};
     for (unsigned i = 0; i < count; ++i) {
         const uint8_t *entry = msg->data + BATCH_HEADER + i * stride;
         uint32_t seq = will_wcp_read_le(entry, 4);
@@ -72,9 +72,9 @@ static bool receive_batch(will_txn_t *txn, const will_wcp_message_t *msg,
                 return false;
         if (!votes) {
             uint8_t page = entry[prepares ? 8 : 5];
-            if (page >= WILL_TXN_RESOURCES || (pages & (1u << page)))
+            if (!will_txn_page_valid(page) || will_page_bitmap_test(&pages, page))
                 return false;
-            pages |= 1u << page;
+            will_page_bitmap_set(&pages, page);
         }
         if (!votes && !prepares &&
             (entry[4] > 1 || (!entry[4] &&
@@ -152,8 +152,12 @@ will_txn_t *txn_create(will_wcp_t *net, const will_txn_config_t *config,
         txn->store = *store;
     txn->use_store = store != NULL;
     txn->layout[1] = TXN_LAYOUT_VERSION;
+#if WILL_TXN_RESOURCES == 256
+    will_wcp_write_le(txn->layout + 2, WILL_TXN_RESOURCES, 2);
+#else
     txn->layout[2] = WILL_TXN_RESOURCES;
     txn->layout[3] = TXN_DIRECTORY_VERSION;
+#endif
     txn->store_ready = !store || txn->local != config->master;
     if (txn->local == config->master) {
         txn->master_epoch = will_wcp_epoch(net);
@@ -196,8 +200,12 @@ bool will_txn_bind_layout(will_txn_t *txn, will_wcp_t *net, uint64_t base,
     if (will_txn_view(txn)->version ||
         (txn->use_store && txn->local == txn->config.master && txn->store_ready))
         return false;
-    if ((!txn->store_ready && !txn_load(txn, layout)) ||
-        !will_member_bind_layout(txn->members, layout))
+    if (!txn->store_ready && !txn_load(txn, layout))
+        return false;
+    for (unsigned p = 0; p < WILL_TXN_RESOURCES; ++p)
+        if (txn->entries[p].bytes > page_size)
+            return false;
+    if (!will_member_bind_layout(txn->members, layout))
         return false;
     memcpy(txn->layout, layout, sizeof(layout));
     txn->layout_bound = true;
@@ -286,8 +294,8 @@ will_txn_state_t will_txn_state(const will_txn_t *txn) {
     return will_txn_has_pending(txn) ? WILL_TXN_PREPARING : txn->state;
 }
 
-will_txn_state_t will_txn_page_state(const will_txn_t *txn, uint8_t page) {
-    if (!txn || page >= WILL_TXN_RESOURCES)
+will_txn_state_t will_txn_page_state(const will_txn_t *txn, will_page_id_t page) {
+    if (!txn || !will_txn_page_valid(page))
         return WILL_TXN_IDLE;
     const txn_slot_t *slot = txn_by_page(txn, page);
     return slot ? slot->record.state : txn->records[page].state;
@@ -589,8 +597,8 @@ void will_txn_poll(will_txn_t *txn, uint64_t now) {
 }
 
 bool will_txn_committed(const will_txn_t *txn, uint8_t requester, uint32_t id,
-                        uint8_t page, uint32_t view) {
-    if (!txn || page >= WILL_TXN_RESOURCES || txn->storage_failed ||
+                        will_page_id_t page, uint32_t view) {
+    if (!txn || !will_txn_page_valid(page) || txn->storage_failed ||
         will_txn_view(txn)->version != view)
         return false;
     const txn_record_t *record = &txn->records[page];

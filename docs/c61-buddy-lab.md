@@ -1,6 +1,6 @@
 # ESP32-C61：稀疏 PSRAM 窗口与 PMA 区域合并实验
 
-本实验为可选配置，不改变默认 WDSM 页数、线协议或持久化格式。不要把不同目录布局的节点混入同一集群。测试使用 ESP-IDF v6.1.1、WillOS 对应的独立实验 SDK 补丁、ESP32-C61HR2 rev 1.0（8 MiB Flash、2 MiB PSRAM）。不是任意 C61 固件、任意 Flash 布局或多核目标的通用保证。
+此为保留的历史独立实验，不是默认生产 WDSM 页池；普通配置已改为 256×4 KiB 和 1 MiB 四软件段后备池，参见[新内存模型](memory-pool.md)。旧 Buddy 实验维护自身 16×64 KiB 布局和原目录格式。不要把不同目录布局的节点混入同一集群。测试使用 ESP-IDF v6.1.1、WillOS 对应的独立实验 SDK 补丁、ESP32-C61HR2 rev 1.0（8 MiB Flash、2 MiB PSRAM）。不是任意 C61 固件、任意 Flash 布局或多核目标的通用保证。
 
 ## 工作机制
 

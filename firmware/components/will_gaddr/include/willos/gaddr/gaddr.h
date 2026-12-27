@@ -44,7 +44,7 @@ bool will_gaddr_locate(const will_gaddr_space_t *space, will_gaddr_t address,
 will_status_t will_gaddr_query(const will_gaddr_space_t *space,
                                will_page_id_t page, will_page_entry_t *out);
 will_status_t will_gaddr_free_bitmap(const will_gaddr_space_t *space,
-                                     uint16_t *out);
+                                     will_page_bitmap_t *out);
 
 typedef void (*will_gaddr_done_t)(will_status_t result, will_page_id_t page,
                                   void *ctx);

@@ -1,6 +1,9 @@
 #pragma once
 #ifdef ESP_PLATFORM
 #include "sdkconfig.h"
+#if defined(CONFIG_WILL_PMA_BUDDY) || (defined(CONFIG_SPIRAM) && !defined(CONFIG_WILL_PSRAM_WINDOW))
+#define WILL_WCP_EXTERNAL_BULK 1
+#endif
 #endif
 #include "willos/net/wcp.h"
 #include <limits.h>
@@ -59,7 +62,7 @@ typedef struct {
     uint8_t data[WILL_WCP_MAX_MESSAGE];
 } assembly_t;
 
-#ifdef CONFIG_WILL_PMA_BUDDY
+#ifdef WILL_WCP_EXTERNAL_BULK
 /* Task-owned transport queues, not DMA descriptors. Keep peer configuration
  * and authentication keys in the internal WCP object. */
 typedef struct {
@@ -74,7 +77,7 @@ struct will_wcp {
     will_wcp_config_t config;
     will_wcp_stats_t stats;
     peer_t peers[WILL_WCP_MAX_NODES + 1];
-#ifdef CONFIG_WILL_PMA_BUDDY
+#ifdef WILL_WCP_EXTERNAL_BULK
     net_bulk_t *bulk;
     tx_t *tx;
     uint8_t (*payload)[WILL_WCP_MAX_MESSAGE];
@@ -85,7 +88,7 @@ struct will_wcp {
     bool occupied[4];
     uint8_t expanded[WILL_WCP_MAX_FRAME + WILL_WCP_HEADER - WILL_WCP_SHORT_HEADER];
     control_t control[CONTROL_SLOTS];
-#ifdef CONFIG_WILL_PMA_BUDDY
+#ifdef WILL_WCP_EXTERNAL_BULK
     assembly_t *rx;
 #else
     assembly_t rx[RX_SLOTS];

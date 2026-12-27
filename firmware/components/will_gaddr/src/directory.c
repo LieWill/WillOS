@@ -1,5 +1,5 @@
 #include "gaddr_internal.h"
-_Static_assert(WILL_TXN_RESOURCES <= 16, "Free bitmap too small");
+_Static_assert(WILL_TXN_RESOURCES <= WILL_PAGE_BITMAP_PAGES, "Free bitmap too small");
 
 will_status_t will_gaddr_query(const will_gaddr_space_t *space,
                                will_page_id_t page, will_page_entry_t *out) {
@@ -33,17 +33,17 @@ will_status_t will_gaddr_query(const will_gaddr_space_t *space,
 }
 
 will_status_t will_gaddr_free_bitmap(const will_gaddr_space_t *space,
-                                     uint16_t *out) {
+                                     will_page_bitmap_t *out) {
     if (!space || !out)
         return WILL_ERR_INVALID;
-    uint16_t mask = 0;
+    will_page_bitmap_t mask = {0};
     for (will_page_id_t page = 0; page < WILL_TXN_RESOURCES; ++page) {
         will_page_entry_t entry;
         will_status_t status = will_gaddr_query(space, page, &entry);
         if (status != WILL_OK)
             return status;
         if (entry.state == WILL_PAGE_FREE && entry.generation != UINT32_MAX)
-            mask |= (uint16_t)(1u << page);
+            will_page_bitmap_set(&mask, page);
     }
     *out = mask;
     return WILL_OK;

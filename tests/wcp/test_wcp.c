@@ -926,6 +926,8 @@ static void test_addresses(void) {
     assert(will_gaddr_page_base(first, 15, &address) && address == 0x1000f000);
     assert(will_gaddr_locate(first, address + 4095, &page, &offset) &&
            page == 15 && offset == 4095);
+    assert(will_gaddr_locate(first, address + 4096, &page, &offset) && page == 16 && !offset);
+    assert(will_gaddr_page_base(first, WILL_TXN_RESOURCES - 1, &address));
     assert(!will_gaddr_locate(first, address + 4096, &page, &offset));
     assert(!will_gaddr_locate(first, 0x0fffffff, &page, &offset));
     assert(!will_gaddr_page_base(first, WILL_TXN_RESOURCES, &address));
@@ -942,10 +944,11 @@ static void test_addresses(void) {
     advance(6);
     assert(will_gaddr_query(nodes[master].addresses, 3, &current) == WILL_OK);
     assert(current.state == WILL_PAGE_RESERVED && current.generation == 0);
-    uint16_t free_pages;
+    will_page_bitmap_t free_pages;
     assert(will_gaddr_free_bitmap(nodes[master].addresses, &free_pages) ==
            WILL_OK);
-    assert(free_pages == (uint16_t)~(1u << 3));
+    for (unsigned i = 0; i < WILL_TXN_RESOURCES; ++i)
+        assert(will_page_bitmap_test(&free_pages, i) == (i != 3));
     advance(400);
     duplicate_type = 0;
     assert(a.calls == 1 && b.calls == 1 &&
@@ -998,9 +1001,9 @@ static void test_addresses(void) {
     advance(300);
     assert(a.calls == 1 && a.status == WILL_OK);
     check_cluster(0, 2);
-    assert(will_gaddr_free_bitmap(nodes[master].addresses, &free_pages) ==
-               WILL_OK &&
-           free_pages == UINT16_MAX);
+    assert(will_gaddr_free_bitmap(nodes[master].addresses, &free_pages) == WILL_OK);
+    for (unsigned i = 0; i < WILL_TXN_RESOURCES; ++i)
+        assert(will_page_bitmap_test(&free_pages, i));
 }
 
 static void memory_done(will_status_t status, void *ctx) {
@@ -2090,7 +2093,7 @@ static void test_runtime(void) {
     assert(will_telemetry_sample(nodes[1].runtime, &sample));
     assert(sample.tx_frames && sample.rpc_ok >= 6 && !sample.storage_failed);
     int written = will_telemetry_csv(csv, sizeof(csv), now, &sample);
-    assert(written > 0 && written < (int)sizeof(csv) && !strncmp(csv, "will_v1,", 8));
+    assert(written > 0 && written < (int)sizeof(csv) && !strncmp(csv, "will_v2,", 8));
     duplicate_type = 0;
     isolated = 2;
     advance(650);
@@ -2124,6 +2127,8 @@ void test_pma_transport(void);
 #include "member_cases.inc"
 #include "runtime_cases.inc"
 #include "txn_cases.inc"
+#include "directory256_cases.inc"
+#include "pool256_cases.inc"
 #include "wdsm_cases.inc"
 #include "profile_cases.inc"
 #include "fetch_pressure_cases.inc"
@@ -2192,6 +2197,12 @@ int main(int argc, char **argv) {
         test_txn_store_fault();
     else if (!strcmp(argv[1], "txn_store_bootstrap"))
         test_txn_store_bootstrap();
+    else if (!strcmp(argv[1], "directory256"))
+        test_directory256(false);
+    else if (!strcmp(argv[1], "directory256_wide8"))
+        test_directory256(true);
+    else if (!strcmp(argv[1], "pool256"))
+        test_pool256();
     else if (!strcmp(argv[1], "txn_store_group"))
         test_txn_store_group();
     else if (!strncmp(argv[1], "v2_", 3))

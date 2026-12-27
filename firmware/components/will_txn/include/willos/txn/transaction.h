@@ -5,10 +5,17 @@
 #include "sdkconfig.h"
 #endif
 #if defined(CONFIG_WILL_PMA_WINDOW) && !defined(CONFIG_WILL_PMA_BUDDY)
-enum { WILL_TXN_RESOURCES = 4 };
+#define WILL_TXN_RESOURCES 4
+#elif defined(CONFIG_WILL_PSRAM_WINDOW) || defined(CONFIG_WILL_PMA_BUDDY)
+#define WILL_TXN_RESOURCES 16
 #else
-enum { WILL_TXN_RESOURCES = 16 };
+#define WILL_TXN_RESOURCES 256
 #endif
+/* A one-byte wire index represents every page, including 255. Counts are
+ * wider, and callers validate before converting to an on-wire index. */
+static inline bool will_txn_page_valid(uint32_t page) {
+    return page < WILL_TXN_RESOURCES;
+}
 enum { WILL_TXN_MAX_IN_FLIGHT = 3 };
 enum { WILL_TXN_STORE_SIZE = 13 * WILL_TXN_RESOURCES };
 typedef struct will_txn will_txn_t;
@@ -27,7 +34,7 @@ typedef struct {
     void (*finish)(void *, uint32_t sequence, uint8_t page, will_resource_t committed);
 } will_txn_participant_t;
 bool will_txn_participant(will_txn_t *, const will_txn_participant_t *);
-will_wcp_status_t will_txn_change(will_txn_t *, uint8_t page, uint8_t owner,
+will_wcp_status_t will_txn_change(will_txn_t *, will_page_id_t page, uint8_t owner,
                                   uint32_t generation, uint32_t ownership,
                                   uint32_t bytes, uint32_t timeout_ms);
 
@@ -82,16 +89,16 @@ void will_txn_destroy(will_txn_t *);
 void will_txn_poll(will_txn_t *, uint64_t now_ms);
 bool will_txn_ready(const will_txn_t *);
 const will_member_view_t *will_txn_view(const will_txn_t *);
-will_wcp_status_t will_txn_begin(will_txn_t *, uint8_t resource, uint8_t owner,
+will_wcp_status_t will_txn_begin(will_txn_t *, will_page_id_t resource, uint8_t owner,
                                  uint32_t expected_generation,
                                  uint32_t timeout_ms);
-will_wcp_status_t will_txn_request(will_txn_t *, uint8_t page, uint8_t owner,
+will_wcp_status_t will_txn_request(will_txn_t *, will_page_id_t page, uint8_t owner,
     uint32_t generation, uint32_t ownership, uint32_t bytes, uint32_t timeout_ms,
     uint8_t requester, uint32_t request_id);
 bool will_txn_committed(const will_txn_t *, uint8_t requester, uint32_t id,
-                        uint8_t page, uint32_t view);
+                        will_page_id_t page, uint32_t view);
 uint64_t will_txn_deadline(const will_txn_t *);
-uint64_t will_txn_page_deadline(const will_txn_t *, uint8_t page);
+uint64_t will_txn_page_deadline(const will_txn_t *, will_page_id_t page);
 bool will_txn_has_pending(const will_txn_t *);
 uint8_t will_txn_participants(const will_txn_t *);
 void will_txn_sync_stats(const will_txn_t *, will_member_stats_t *);
@@ -99,11 +106,11 @@ uint64_t will_txn_service_deadline_ms(const will_txn_t *);
 uint64_t will_txn_saves(const will_txn_t *);
 bool will_txn_abort(will_txn_t *);
 will_txn_state_t will_txn_state(const will_txn_t *);
-will_txn_state_t will_txn_page_state(const will_txn_t *, uint8_t page);
-bool will_txn_page_ready(const will_txn_t *, uint8_t page);
-bool will_txn_get(const will_txn_t *, uint8_t resource, will_resource_t *out);
+will_txn_state_t will_txn_page_state(const will_txn_t *, will_page_id_t page);
+bool will_txn_page_ready(const will_txn_t *, will_page_id_t page);
+bool will_txn_get(const will_txn_t *, will_page_id_t resource, will_resource_t *out);
 /* View readiness is independent of a transaction being in flight.
  * A pending resource retains its committed value until the decision. */
 bool will_txn_view_ready(const will_txn_t *);
-bool will_txn_pending(const will_txn_t *, uint8_t resource,
+bool will_txn_pending(const will_txn_t *, will_page_id_t resource,
                       will_resource_t *current, uint8_t *next_owner);

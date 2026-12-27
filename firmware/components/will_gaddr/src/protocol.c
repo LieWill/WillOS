@@ -144,7 +144,7 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
     const will_member_view_t *view = will_txn_view(space->txn);
     if (space->local != view->leader.leader_id || msg->length != REQUEST_BYTES || !msg->transaction ||
         !(will_member_bit(msg->peer) & view->roster) ||
-        msg->data[10] >= WILL_TXN_RESOURCES || msg->data[11] > WILL_ADDR_MOVE)
+        !will_txn_page_valid(msg->data[10]) || msg->data[11] > WILL_ADDR_MOVE)
         return false;
     will_wcp_node_status_t node;
     if (!will_wcp_node_status(net, msg->peer, &node) || !node.online ||
@@ -349,7 +349,7 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
                                 uint16_t timeout, will_gaddr_done_t done,
                                 void *ctx) {
     if (!space || bytes > space->page_size || !expected || !timeout || !done ||
-        page >= WILL_TXN_RESOURCES)
+        !will_txn_page_valid(page))
         return WILL_ERR_INVALID;
     uint64_t now = will_wcp_service_now_ms(space->net, space->now);
     if (UINT64_MAX - now < timeout)

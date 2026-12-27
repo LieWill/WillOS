@@ -20,9 +20,11 @@ menu "WillOS WCP"
         int "Logical page size in bytes"
         depends on WILL_CLUSTER_ENABLE
         default 4096
-        range 256 262144
+        range 4096 4096 if !WILL_PSRAM_WINDOW
+        range 256 262144 if WILL_PSRAM_WINDOW
         help
-            Power of two. All nodes must use the same logical page size.
+            Default software page pool uses 256 independent 4096-byte pages.
+            Other sizes are for the separate legacy fixed window experiments.
 
     config WILL_PSRAM_WINDOW
         bool "Require a fixed PSRAM window for managed objects"

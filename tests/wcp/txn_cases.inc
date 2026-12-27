@@ -1,7 +1,7 @@
 typedef struct {
     char key[16];
     size_t size;
-    uint8_t data[256];
+    uint8_t data[WILL_TXN_STORE_SIZE + 64];
 } txn_test_record_t;
 
 typedef struct {
@@ -74,7 +74,7 @@ static will_txn_t *txn_test_create(uint8_t id, uint64_t epoch,
     will_txn_destroy(nodes[id].txn);
     will_wcp_destroy(nodes[id].wcp);
     start_node(id, epoch, false);
-    const will_txn_config_t config = {.master = master, .roster = 3};
+    const will_txn_config_t config = {.master = master, .roster = (1u << size) - 1};
     const will_txn_store_ops_t ops = {.ctx = backend,
                                      .read = txn_test_read,
                                      .write = txn_test_write,
@@ -103,9 +103,8 @@ static void test_txn_store(void) {
     txn_test_record_t *legacy = txn_test_record(&store, "directory", true);
     strcpy(legacy->key, "directory");
     legacy->size = WILL_MEMBER_LAYOUT_BYTES + WILL_TXN_STORE_SIZE;
-    legacy->data[1] = 1;
-    legacy->data[2] = WILL_TXN_RESOURCES;
-    legacy->data[3] = 1;
+    legacy->data[1] = 2;
+    will_wcp_write_le(legacy->data + 2, WILL_TXN_RESOURCES, 2);
     will_wcp_write_le(legacy->data + 4, 0x10000000, 8);
     will_wcp_write_le(legacy->data + 12, 4096, 4);
     legacy->data[WILL_MEMBER_LAYOUT_BYTES + 3 * 13] = 1;

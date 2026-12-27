@@ -12,7 +12,7 @@ WillOS 基于 ESP-IDF / FreeRTOS，为 ESP32-C61（目标模组 N8R2）提供统
 | --- | --- |
 | 网络 | 可靠单播、加密与认证、重传、分片、去重、优先级调度、ACK/NACK 聚合 |
 | 成员与一致性 | 会话启动代次、任期/视图检查、差量 VIEW、全员或可选严格多数（Quorum）就绪策略 |
-| 分布式内存 | 默认 16 个逻辑页、每页默认 4 KiB；分配、释放、独占所有权迁移、只读远端 Fetch、持有者本地计算 |
+| 分布式内存 | 默认 256 × 4 KiB 全局逻辑页；每节点 1 MiB 私有 PSRAM 后备池；四个 64 KiB 软件驻留段、逐页独占迁移与只读 Fetch |
 | 并发 | 不同页最多 3 笔所有权事务；每节点 3 条 Fetch 和 2 个目录请求槽；同对端控制消息合批 |
 | 持久化 | 领导者的归属目录采用 NVS 增量 WAL、组提交和双槽快照；可恢复目录，不保存 RAM 中的业务数据 |
 | 分布式代码 | 函数 ID、依赖闭包、ELF32/RV32 离线解析与重定位、校验、缓存和分页请求 |
@@ -21,7 +21,7 @@ WillOS 基于 ESP-IDF / FreeRTOS，为 ESP32-C61（目标模组 N8R2）提供统
 
 **边界：** 当前 WDSM 托管对象同页独占写，不支持多个节点同时写同一页的不同字节；Fetch 返回只读副本。Quorum 仍要求领导者在线，任期领导者接口不是自动选主协议；唯一持有者断电后 RAM 数据丢失，无数据副本或自动故障转移。透明取指缺页、固定地址 PMA/XIP 等属于独立实验，不能当作生产固件已经稳定支持的通用动态执行。常规端到端主机测试和交叉编译已通过，实际射频性能、生产部署和物理掉电恢复仍需要实机验证。
 
-详见 [内存模型](docs/memory-model.md)、[运行时](docs/runtime.md) 和 [实施状态](docs/implementation-status.md)。
+详见 [256 页与四段驻留](docs/memory-pool.md)、[内存模型](docs/memory-model.md)、[运行时](docs/runtime.md) 和 [实施状态](docs/implementation-status.md)。
 
 ## 系统架构
 
@@ -148,7 +148,7 @@ idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluste
 idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluster-idf611/sdkconfig -p /dev/ttyACM0 flash monitor
 ```
 
-对应日志从 `SYNCHRONIZING` 进入 `ACTIVE`；成员状态失效会重新同步。启用遥测后出现 `will_v1,...` CSV 行（迁移、存储提交、清零、重传、RPC 等）。详见 [遥测字段](firmware/components/will_telemetry/README.md)。先用 [硬件功能自测](tests/wcp/esp32c61/README.md) 获取每板 STA MAC、核对安全配置、PASS/FAIL 及 `BENCH_CLUSTER` / `BENCH_RUNTIME` 流程，再部署应用。
+对应日志从 `SYNCHRONIZING` 进入 `ACTIVE`；成员状态失效会重新同步。启用遥测后出现 `will_v2,...` CSV 行（迁移、存储提交、清零、重传、RPC 等）。详见 [遥测字段](firmware/components/will_telemetry/README.md)。先用 [硬件功能自测](tests/wcp/esp32c61/README.md) 获取每板 STA MAC、核对安全配置、PASS/FAIL 及 `BENCH_CLUSTER` / `BENCH_RUNTIME` 流程，再部署应用。
 
 ### 5. 开发应用
 

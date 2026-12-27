@@ -1,6 +1,6 @@
 #include "txn_internal.h"
 
-_Static_assert(12 + WILL_TXN_STORE_SIZE <= WILL_MEMBER_SNAPSHOT_MAX,
+_Static_assert(12 + WILL_TXN_STORE_SIZE + 32 <= WILL_MEMBER_SNAPSHOT_MAX,
                "Directory exceeds member snapshot capacity");
 
 enum {
@@ -60,13 +60,18 @@ static void encode(const will_txn_t *txn, uint8_t *data) {
 }
 
 static bool decode(uint8_t roster, will_resource_t *entries,
-                   const uint8_t *data) {
-    will_resource_t decoded[WILL_TXN_RESOURCES];
-    for (unsigned index = 0; index < WILL_TXN_RESOURCES; ++index)
+                   const uint8_t *data, uint32_t max_bytes) {
+    /* First validate all entries; then publish them without an extra table
+     * on the service stack. No intervening callbacks or state changes. */
+    for (unsigned index = 0; index < WILL_TXN_RESOURCES; ++index) {
+        will_resource_t decoded;
         if (!decode_entry(roster, data + index * ENTRY_BYTES, entries[index],
-                          &decoded[index]))
+                          &decoded) || decoded.bytes > max_bytes)
             return false;
-    memcpy(entries, decoded, sizeof(decoded));
+    }
+    for (unsigned index = 0; index < WILL_TXN_RESOURCES; ++index)
+        (void)decode_entry(roster, data + index * ENTRY_BYTES, entries[index],
+                           &entries[index]);
     return true;
 }
 
@@ -111,15 +116,17 @@ static unsigned wal_index(uint64_t sequence) {
     return (sequence - 1) % WAL_SLOTS;
 }
 
-static bool load_store(will_txn_t *txn, const uint8_t *layout) {
+static bool load_store_into(will_txn_t *txn, const uint8_t *layout,
+                            will_resource_t *entries, uint8_t *record) {
     const will_txn_store_ops_t *store = &txn->store;
-    will_resource_t entries[WILL_TXN_RESOURCES] = {0};
+    uint32_t max_bytes = will_wcp_read_le(layout + TXN_LAYOUT_PAGE_SIZE, 4);
+    if (!max_bytes)
+        return false;
     uint64_t sequence = 0;
     unsigned bad_slots = 0;
     bool first_snapshot_header = false;
-    uint8_t record[SNAPSHOT_BYTES];
     for (unsigned slot = 0; slot < 2; ++slot) {
-        size_t length = sizeof(record);
+        size_t length = SNAPSHOT_BYTES;
         will_txn_store_result_t result =
             store->read(store->ctx, snapshots[slot], record, &length);
         if (result == WILL_TXN_STORE_MISSING)
@@ -141,8 +148,8 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
             saved % SNAPSHOT_PERIOD || (saved / SNAPSHOT_PERIOD) % 2 != slot)
             return false;
         if (saved > sequence) {
-            memset(entries, 0, sizeof(entries));
-            if (!decode(txn->config.roster, entries, record + STORE_HEADER))
+            memset(entries, 0, sizeof(txn->entries));
+            if (!decode(txn->config.roster, entries, record + STORE_HEADER, max_bytes))
                 return false;
             sequence = saved;
         }
@@ -150,7 +157,7 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
     if (!sequence) {
         if (bad_slots && (bad_slots != (1u << 1) || !first_snapshot_header))
             return false;
-        size_t length = sizeof(record);
+        size_t length = SNAPSHOT_BYTES;
         will_txn_store_result_t result =
             store->read(store->ctx, "directory", record, &length);
         if (result != WILL_TXN_STORE_MISSING &&
@@ -158,7 +165,7 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
              length != WILL_MEMBER_LAYOUT_BYTES + WILL_TXN_STORE_SIZE ||
              memcmp(record, layout, WILL_MEMBER_LAYOUT_BYTES) ||
              !decode(txn->config.roster, entries,
-                     record + WILL_MEMBER_LAYOUT_BYTES)))
+                     record + WILL_MEMBER_LAYOUT_BYTES, max_bytes)))
             return false;
     }
     uint64_t versions[WAL_SLOTS] = {0};
@@ -189,12 +196,12 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
         uint64_t saved = will_wcp_read_le(record + STORE_SEQUENCE, 8);
         if (!saved || wal_index(saved) != slot)
             return false;
-        unsigned seen = 0;
+        will_page_bitmap_t seen = {0};
         for (unsigned i = 0; i < count; ++i, body += WAL_CHANGE_BYTES) {
             uint8_t page = body[0];
-            if (page >= WILL_TXN_RESOURCES || (seen & (1u << page)))
+            if (!will_txn_page_valid(page) || will_page_bitmap_test(&seen, page))
                 return false;
-            seen |= 1u << page;
+            will_page_bitmap_set(&seen, page);
             memcpy(changes[slot][i], body, WAL_CHANGE_BYTES);
         }
         versions[slot] = saved;
@@ -219,7 +226,7 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
             will_resource_t old = entries[page];
             will_resource_t next;
             if (!decode_entry(txn->config.roster, change + 1, old, &next) ||
-                next.owner == old.owner ||
+                next.bytes > max_bytes || next.owner == old.owner ||
                 (next.owner && old.owner
                      ? next.generation != old.generation ||
                            next.ownership - old.ownership != 1
@@ -229,9 +236,18 @@ static bool load_store(will_txn_t *txn, const uint8_t *layout) {
             entries[page] = next;
         }
     }
-    memcpy(txn->entries, entries, sizeof(entries));
+    memcpy(txn->entries, entries, sizeof(txn->entries));
     txn->store_sequence = latest;
     return true;
+}
+
+static bool load_store(will_txn_t *txn, const uint8_t *layout) {
+    will_resource_t *entries = calloc(WILL_TXN_RESOURCES, sizeof(*entries));
+    uint8_t *record = malloc(SNAPSHOT_BYTES);
+    bool ok = entries && record && load_store_into(txn, layout, entries, record);
+    free(record);
+    free(entries);
+    return ok;
 }
 
 bool txn_load(will_txn_t *txn, const uint8_t *layout) {
@@ -241,30 +257,37 @@ bool txn_load(will_txn_t *txn, const uint8_t *layout) {
         txn->storage_failed = !load_store(txn, layout);
         return !txn->storage_failed;
     }
-    uint8_t data[WILL_TXN_STORE_SIZE] = {0};
-    return !txn->config.load ||
-           (txn->config.load(txn->config.ctx, data, sizeof(data)) &&
-            decode(txn->config.roster, txn->entries, data));
+    if (!txn->config.load)
+        return true;
+    uint8_t *data = calloc(1, WILL_TXN_STORE_SIZE);
+    bool ok = data && txn->config.load(txn->config.ctx, data, WILL_TXN_STORE_SIZE) &&
+              decode(txn->config.roster, txn->entries, data, UINT32_MAX);
+    free(data);
+    return ok;
 }
 
 bool txn_save_batch(will_txn_t *txn, const uint8_t *pages,
                     const will_resource_t *previous, unsigned count) {
     if (txn->storage_failed)
         return false;
-    unsigned seen = 0;
+    will_page_bitmap_t seen = {0};
     if (!count || count > WAL_GROUP_MAX || !pages || !previous)
         goto failed;
     for (unsigned i = 0; i < count; ++i) {
-        if (pages[i] >= WILL_TXN_RESOURCES || (seen & (1u << pages[i])))
+        if (!will_txn_page_valid(pages[i]) || will_page_bitmap_test(&seen, pages[i]))
             goto failed;
-        seen |= 1u << pages[i];
+        will_page_bitmap_set(&seen, pages[i]);
     }
     if (!txn->use_store) {
         if (!txn->config.save)
             return true;
-        uint8_t data[WILL_TXN_STORE_SIZE];
+        uint8_t *data = malloc(WILL_TXN_STORE_SIZE);
+        if (!data)
+            goto failed;
         encode(txn, data);
-        return txn->config.save(txn->config.ctx, data, sizeof(data));
+        bool ok = txn->config.save(txn->config.ctx, data, WILL_TXN_STORE_SIZE);
+        free(data);
+        return ok;
     }
     uint64_t sequence = txn->store_sequence;
     if (sequence == UINT64_MAX)
@@ -273,14 +296,18 @@ bool txn_save_batch(will_txn_t *txn, const uint8_t *pages,
      * tentative change in this batch; only the following atomic WAL group
      * publishes them. Sequence counts durable groups, not page decisions. */
     if (sequence && !(sequence % SNAPSHOT_PERIOD)) {
-        uint8_t snapshot[SNAPSHOT_BYTES];
+        uint8_t *snapshot = malloc(SNAPSHOT_BYTES);
+        if (!snapshot)
+            goto failed;
         encode(txn, snapshot + STORE_HEADER);
         for (unsigned i = 0; i < count; ++i)
             encode_entry(snapshot + STORE_HEADER + pages[i] * ENTRY_BYTES,
                          previous[i]);
         unsigned slot = (sequence / SNAPSHOT_PERIOD) % 2;
-        if (!write_record(txn, snapshots[slot], snapshot, sizeof(snapshot),
-                          sequence, STORE_VERSION))
+        bool saved = write_record(txn, snapshots[slot], snapshot, SNAPSHOT_BYTES,
+                                  sequence, STORE_VERSION);
+        free(snapshot);
+        if (!saved)
             goto failed;
     }
     uint8_t record[WAL_GROUP_BYTES];
@@ -333,13 +360,79 @@ size_t txn_snapshot(void *ctx, uint8_t *data, size_t capacity) {
         return SIZE_MAX;
     will_wcp_write_le(data, txn->master_epoch, 8);
     will_wcp_write_le(data + 8, txn->sequence, 4);
+#if WILL_TXN_RESOURCES == 256
+    // Canonical sparse full-directory snapshot. Free pages that were ever
+    // allocated retain their nonzero generations, so stale references fence.
+    if (capacity < 12 + 32 + WILL_TXN_STORE_SIZE)
+        return SIZE_MAX;
+    memset(data + 12, 0, 32);
+    size_t used = 44;
+    for (unsigned p = 0; p < WILL_TXN_RESOURCES; ++p) {
+        if (!txn->entries[p].generation)
+            continue;
+        data[12 + p / 8] |= 1u << (p % 8);
+        encode_entry(data + used, txn->entries[p]);
+        used += ENTRY_BYTES;
+    }
+    // Stable short length enables the existing byte-delta protocol across
+    // early allocations. Larger snapshots fall back to authenticated fulls.
+    const size_t minimum = 44 + 12 * ENTRY_BYTES;
+    if (used < minimum) {
+        memset(data + used, 0, minimum - used);
+        used = minimum;
+    }
+    return used;
+#else
     encode(txn, data + 12);
     return 12 + WILL_TXN_STORE_SIZE;
+#endif
+}
+
+static bool restore_directory(will_txn_t *txn, const uint8_t *data, size_t size) {
+    uint32_t max_bytes = txn->layout_bound
+        ? will_wcp_read_le(txn->layout + TXN_LAYOUT_PAGE_SIZE, 4) : UINT32_MAX;
+#if WILL_TXN_RESOURCES == 256
+    if (size < 44)
+        return false;
+    /* Validate all encoded and omitted entries before changing any entry. */
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        size_t pos = 44;
+        for (unsigned p = 0; p < WILL_TXN_RESOURCES; ++p) {
+            bool present = data[12 + p / 8] & (1u << (p % 8));
+            const uint8_t zero[ENTRY_BYTES] = {0};
+            if (present && (size - pos < ENTRY_BYTES ||
+                            !will_wcp_read_le(data + pos + 1, 4)))
+                return false;
+            const uint8_t *body = present ? data + pos : zero;
+            will_resource_t entry;
+            if (!decode_entry(txn->config.roster, body, txn->entries[p], &entry) ||
+                entry.bytes > max_bytes)
+                return false;
+            if (pass)
+                txn->entries[p] = entry;
+            pos += present ? ENTRY_BYTES : 0;
+        }
+        const size_t minimum = 44 + 12 * ENTRY_BYTES;
+        if (pos < minimum) {
+            if (size != minimum)
+                return false;
+            for (; pos < minimum; ++pos)
+                if (data[pos])
+                    return false;
+        }
+        if (pos != size)
+            return false;
+    }
+    return true;
+#else
+    return size == 12 + WILL_TXN_STORE_SIZE &&
+           decode(txn->config.roster, txn->entries, data + 12, max_bytes);
+#endif
 }
 
 bool txn_restore(void *ctx, const uint8_t *data, size_t size) {
     will_txn_t *txn = ctx;
-    if (size != 12 + WILL_TXN_STORE_SIZE || txn->storage_failed)
+    if (size < 12 || txn->storage_failed)
         return false;
     uint64_t epoch = will_wcp_read_le(data, 8);
     uint32_t sequence = will_wcp_read_le(data + 8, 4);
@@ -348,7 +441,7 @@ bool txn_restore(void *ctx, const uint8_t *data, size_t size) {
                              &status) ||
         epoch != status.epoch ||
         (epoch == txn->master_epoch && sequence < txn->sequence) ||
-        !decode(txn->config.roster, txn->entries, data + 12))
+        !restore_directory(txn, data, size))
         return false;
     txn_recover_slots(txn, epoch, sequence);
     txn->master_epoch = epoch;

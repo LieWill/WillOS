@@ -49,8 +49,8 @@ bool will_txn_ready(const will_txn_t *txn) {
     return true;
 }
 
-bool will_txn_page_ready(const will_txn_t *txn, uint8_t page) {
-    if (!will_txn_view_ready(txn) || page >= WILL_TXN_RESOURCES || txn_by_page(txn, page))
+bool will_txn_page_ready(const will_txn_t *txn, will_page_id_t page) {
+    if (!will_txn_view_ready(txn) || !will_txn_page_valid(page) || txn_by_page(txn, page))
         return false;
     for (unsigned i = 0; i < WILL_TXN_MAX_IN_FLIGHT; ++i)
         if (!busy(&txn->slots[i]))
@@ -58,9 +58,9 @@ bool will_txn_page_ready(const will_txn_t *txn, uint8_t page) {
     return false;
 }
 
-bool will_txn_get(const will_txn_t *txn, uint8_t page, will_resource_t *out) {
+bool will_txn_get(const will_txn_t *txn, will_page_id_t page, will_resource_t *out) {
     if (!txn || !out || !txn->store_ready || txn->storage_failed ||
-        page >= WILL_TXN_RESOURCES)
+        !will_txn_page_valid(page))
         return false;
     if (txn->local != will_txn_view(txn)->leader.leader_id &&
         (!will_txn_view_ready(txn) ||
@@ -72,7 +72,8 @@ bool will_txn_get(const will_txn_t *txn, uint8_t page, will_resource_t *out) {
 
 bool txn_plan(will_txn_t *txn, uint8_t page, uint8_t owner, uint32_t generation,
               uint32_t ownership, uint32_t bytes, will_resource_t *next) {
-    if (page >= WILL_TXN_RESOURCES ||
+    if (!will_txn_page_valid(page) ||
+        (txn->layout_bound && bytes > will_wcp_read_le(txn->layout + TXN_LAYOUT_PAGE_SIZE, 4)) ||
         (owner && !(txn->config.roster & will_member_bit(owner))))
         return false;
     will_resource_t old = txn->entries[page];
@@ -140,10 +141,10 @@ bool will_txn_view_ready(const will_txn_t *txn) {
            will_member_ready(txn->members);
 }
 
-bool will_txn_pending(const will_txn_t *txn, uint8_t page,
+bool will_txn_pending(const will_txn_t *txn, will_page_id_t page,
                       will_resource_t *current, uint8_t *next_owner) {
     if (!current || !next_owner || !will_txn_view_ready(txn) ||
-        page >= WILL_TXN_RESOURCES)
+        !will_txn_page_valid(page))
         return false;
     const txn_slot_t *slot = txn_by_page(txn, page);
     if (!slot || slot->record.state != WILL_TXN_PREPARING ||
@@ -154,7 +155,7 @@ bool will_txn_pending(const will_txn_t *txn, uint8_t page,
     return true;
 }
 
-uint64_t will_txn_page_deadline(const will_txn_t *txn, uint8_t page) {
-    const txn_slot_t *slot = txn ? txn_by_page(txn, page) : NULL;
+uint64_t will_txn_page_deadline(const will_txn_t *txn, will_page_id_t page) {
+    const txn_slot_t *slot = txn && will_txn_page_valid(page) ? txn_by_page(txn, page) : NULL;
     return slot && slot->record.state == WILL_TXN_PREPARING ? slot->deadline : UINT64_MAX;
 }

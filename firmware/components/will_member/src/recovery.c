@@ -143,6 +143,10 @@ uint64_t will_member_deadline(const will_member_t *m) {
 
 static void remember(member_base_t *b, const uint8_t *body, size_t size,
                      uint32_t version, bool diff) {
+    if (size > sizeof(b->body)) {
+        b->size = 0; // Full-view fallback keeps per-peer baseline bounded.
+        return;
+    }
     memcpy(b->body, body, size);
     b->version = version;
     b->size = size;
@@ -195,7 +199,32 @@ void member_recover(will_member_t *members) {
         !(view->reachable & ~view->synchronized) ||
         !view->version)
         return;
-    uint8_t data[WILL_MEMBER_LAYOUT_BYTES + TOKEN_BYTES + VIEW_BYTES + SNAPSHOT_MAX] = {0};
+    /* A large production VIEW needs a temporary heap buffer. Do not allocate
+     * it on every poll while links are in flight or backing off. */
+    bool due = false;
+    for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
+        member_link_t *link = &members->links[id];
+        if (id != members->local && (view->reachable & link->bit) &&
+            !(view->synchronized & link->bit) && !link->ticket &&
+            members->now >= link->retry) {
+            due = true;
+            break;
+        }
+    }
+    if (!due)
+        return;
+    const size_t capacity = WILL_MEMBER_LAYOUT_BYTES + TOKEN_BYTES + VIEW_BYTES + SNAPSHOT_MAX;
+    uint8_t *data = calloc(1, capacity);
+    if (!data) {
+        for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
+            member_link_t *link = &members->links[id];
+            if (id != members->local && (view->reachable & link->bit) &&
+                !(view->synchronized & link->bit) && !link->ticket &&
+                members->now >= link->retry)
+                link->retry = members->now + 50;
+        }
+        return;
+    }
     memcpy(data, members->layout, prefix);
     size_t body_offset = prefix + (quorum ? TOKEN_BYTES : 0);
     uint8_t *body = data + body_offset;
@@ -207,8 +236,10 @@ void member_recover(will_member_t *members) {
             ? members->hooks.snapshot(members->hooks.ctx, body + VIEW_BYTES,
                                       SNAPSHOT_MAX)
             : 0;
-    if (length > SNAPSHOT_MAX)
+    if (length > SNAPSHOT_MAX) {
+        free(data);
         return;
+    }
     will_wcp_options_t options = request;
     options.transaction = view->version;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
@@ -217,7 +248,7 @@ void member_recover(will_member_t *members) {
             link->ticket || members->now < link->retry || id == members->local)
             continue;
         link->version = view->version;
-        uint8_t patch[sizeof(data)];
+        uint8_t patch[WILL_MEMBER_LAYOUT_BYTES + TOKEN_BYTES + sizeof(link->base.body)];
         size_t size = VIEW_BYTES + length;
         if (quorum) {
             if (members->snapshot_serial == UINT32_MAX)
@@ -239,6 +270,7 @@ void member_recover(will_member_t *members) {
         members->stats.diff += link->diff;
         members->stats.full += !link->diff;
     }
+    free(data);
 }
 bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     will_member_t *members = ctx;

@@ -18,7 +18,7 @@ typedef struct {
     uint8_t peer;
 } txn_link_t;
 enum {
-    TXN_LAYOUT_VERSION = 1,
+    TXN_LAYOUT_VERSION = WILL_TXN_RESOURCES == 256 ? 2 : 1,
     TXN_DIRECTORY_VERSION = 1,
     TXN_LAYOUT_BASE = 4,
     TXN_LAYOUT_PAGE_SIZE = 12

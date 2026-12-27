@@ -50,7 +50,7 @@ static void cluster_tick(will_wcp_t *net, uint64_t now, void *ctx) {
     }
 #if CONFIG_WILL_TELEMETRY_PERIOD_MS > 0
     if (will_cluster_due(loop->periodic.telemetry, now)) {
-        char csv[384];
+        char csv[512];
         will_telemetry_snapshot_t sample;
         if (will_telemetry_sample(loop->runtime, &sample)) {
             int n = will_telemetry_csv(csv, sizeof(csv), now, &sample);
