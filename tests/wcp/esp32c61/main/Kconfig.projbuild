@@ -1,1 +1,11 @@
 rsource "../../../../firmware/main/Kconfig.projbuild"
+
+config WILL_TEST_POOL256
+    bool "Run the two-board 256-page WDSM probe in BENCH_RUNTIME"
+    depends on !WILL_PSRAM_WINDOW
+    default n
+
+config WILL_TEST_PERF
+    bool "Benchmark WDSM and WCODE on two dedicated C61 boards"
+    depends on !WILL_PSRAM_WINDOW && !WILL_TEST_POOL256
+    default n

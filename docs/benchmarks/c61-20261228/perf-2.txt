@@ -1,0 +1,8 @@
+perf,start,2
+perf,local,n=32,size=4096,write_us=1583,read_us=1024
+perf,move,2,53098
+perf,move,2,44075
+perf,move,2,39531
+perf,move,2,55492
+perf,move,2,79366
+perf,result,2,PASS,reason=0,tx=198,rx=162,retries=40,mac_failed=0,min_internal=35528,min_psram=843164

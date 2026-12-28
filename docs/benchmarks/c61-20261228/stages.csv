@@ -1,0 +1,9 @@
+operation,count,total_payload_bytes,total_us,mean_us
+local_write,32,131072,1583,49.46875
+local_read,32,131072,1024,32
+code_open_cold,1,0,4833,4833
+code_remote_pulls,16,65536,391386,24461.625
+code_acquire_cold_includes_pulls,1,65536,648568,648568
+code_open_warm,1,0,4580,4580
+code_acquire_flash,1,65536,22783,22783
+code_hot_scope,1000,0,5187,5.187

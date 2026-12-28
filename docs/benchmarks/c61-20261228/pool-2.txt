@@ -1,0 +1,4 @@
+pool256,start,2
+pool256,worker_first,32
+pool256,acquired,2,page=255,us=38577
+pool256,result,2,PASS,phase=10,index=32,reason=0,min_internal=9192,min_psram=974668

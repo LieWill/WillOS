@@ -68,3 +68,53 @@ idf.py -B "$build" -DSDKCONFIG="$build/sdkconfig" \
 ### 可选：双 C61 稀疏 Buddy 实验
 
 仅当 `CONFIG_WILL_PMA_BUDDY=y` 时，`BENCH_RUNTIME` 使用专用双板探针，普通 Runtime 例程保持不变。构建步骤、验收条件、实测延迟与限制见 [C61 Buddy 实验](../../../docs/c61-buddy-lab.md)。
+
+### 双 C61 普通内存池专项（WCP v7）
+
+仅用于两块带 2 MiB PSRAM 的 C61。按上面的加密配置设置 BENCH_RUNTIME、master=1、
+roster=3、frame_limit=1470，节点 ID 为 1 和 2。使用普通 ESP-IDF v6.1.1，
+不启用 PMA。每次切换本地配置都使用独立构建目录。在本目录执行下列命令。
+
+```sh
+build="$HOME/will-pool256-node1"
+idf.py -B "$build" -DSDKCONFIG="$build/sdkconfig" \
+  -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.pool256" build
+```
+
+确认生成的 sdkconfig 含 CONFIG_WILL_TEST_POOL256=y。两板使用内存目录，
+一起启动，保留双方串口输出。探针只在该选项启用时替换普通 Runtime 例程。
+
+1. 节点 2 首配第 32 页，节点 1 从页 0 开始填满其余 255 页。每页写入 4096 B
+   独立模式。节点 1 扫描本地页，逐字节校验并确认第 257 次分配返回 NO_SPACE。
+2. 预期 scan 行 allocated=255、resident=64、dirty=255、hits=239、
+   misses=16、replacements=16。计数仅包含扫描阶段的本地段访问。
+3. 节点 1 释放页 0 作为就绪标记。节点 2 取得页 255，核对数据和原有页 32，
+   对页 255 逐字节取反，再释放页 32。节点 1 重新取得页 255，核对全部修改并释放。
+   acquired 行计时从提交取得请求到本地完成回调，包括通信和事务等待。
+4. 90 秒内两端都应输出 pool256,result,<ID>,PASS。两端同时检查旧引用不可读。
+   失败时保留 phase、index、reason 以及启动日志。最低空闲堆单位为字节。
+
+本例覆盖主节点分别充当源、目标的两种迁移，未覆盖独立第三方协调者、
+目标投票丢失或掉电恢复。四个驻留段由软件管理。
+
+### 一轮双板性能测试
+
+使用独立测试板，沿用上节的双板加密 BENCH_RUNTIME 配置。
+**测试会修改分区表并擦写专用代码区**。先备份每板的 [0,0x120000) 和
+[0x700000,0x800000)，核对分区及设备标识，结束后恢复并回读校验。
+用新的构建目录和 sdkconfig，将 defaults 改为
+`sdkconfig.defaults;sdkconfig.perf`，确认 CONFIG_WILL_TEST_PERF、
+CONFIG_SPIRAM_USE_MALLOC 和自定义 perf.csv 生效。使用对应的引导、分区表和应用。
+两端均须出现 perf,result,<ID>,PASS。
+
+- 节点 2 在同一页执行 32 次 4 KiB 写及 32 次读，输出每批总耗时。
+- 节点 1 对该页各取 10 次 4 B 和 4096 B 快照，双方交替取得所有权共 10 次。
+  耗时从调用前至回调进入，结果校验与打印在计时外。每方向仅 5 次。
+- 节点 1 显式请求一个 64 KiB RV32 测试页，含加一函数和 NOP 填充。独立加载任务
+  通过 WCP 拉取 16 批，使用 WCODE 的真实 Flash 后端、摘要校验及固定地址 RX 映射。
+  清空测试索引的时间不计入冷加载。重开加载器时不提供下载函数，随后测量
+  1000 次获取映射、调用、释放的总时间。未测硬件取指异常或断电启动。
+- 执行 python perf_summary.py node1.log node2.log > perf.csv.txt 汇总内存延迟。
+  P95 用最近秩，小样本时等于最大值。吞吐仅计业务载荷除以各操作累计耗时。
+  原日志另含代码分阶段计时、WCP 帧及重试计数、堆最低水位。两板计数从各自
+  首次服务到各自完成，含同步和结束信号，不能视为单次请求的精确帧数。

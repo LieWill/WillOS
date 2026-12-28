@@ -1,0 +1,4 @@
+pool256,start,1
+pool256,scan,allocated=255,resident=64,dirty=255,hits=239,misses=16,replacements=16
+pool256,acquired,1,page=255,us=27028
+pool256,result,1,PASS,phase=10,index=256,reason=0,min_internal=9008,min_psram=974668
