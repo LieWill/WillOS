@@ -41,7 +41,7 @@ runtime owner 可通过 `will_runtime_background_sample` 采样并发布后台�
 
 启用 CONFIG_WILL_CODE_FAULT 后，可在独立加载任务的空闲回合调用 will_runtime_code_background_step(runtime, demand)。每个有需求的回合通过 will_runtime_post 请求一次压力快照，网络任务只负责采样，擦除发生在调用任务。网络服务必须保持运行，关闭 Runtime 前先停止调用。没有后续加载需求时传入 false 以撤销令牌。
 
-- fault_total_us 是异常加载入口查找到完成映射的累计墙钟时间，包括失败路径。lookup_us、plan_wait_us、verify_us、write_us 用于分段归因。流水化时 pull_us 与写入重叠，不能直接相加。
+- fault_total_us 是 lazy acquire 进入慢路径至完成映射的累计墙钟时间，包括慢路径失败；lookup_us 统计慢路径查找（均不包括可能发生的短暂热命中探测）。已经校验且仍处于映射态的页只更新 mapping_hits 等计数，不读取计时器、不重复哈希；仍核对 manifest 身份及显式 plan 的有效性。不计时热命中须由外层基准统一批量测量。plan_wait_us、verify_us、write_us 用于分段归因；流水化时 pull_us 与写入重叠，不能直接相加。
 - erase_sector_count 以数据区 4 KiB 为单位，整页成功计 16。erase_page_count 只统计整页擦除调用成功数。preerase_discarded 记录预擦令牌丢弃。正常索引提交时把各槽新增擦除量向上折算成页写入 wear。重启会丢失尚未提交的增量，后端失败且实际擦除量未知的操作不计入。
 - install_success_count 以索引提交为界。read_errors、hash_errors、corrupt 分别表示读回失败、摘要计算失败和摘要不匹配。min_internal_free 和 min_largest_internal 是尝试内部中转时的采样低值。
 - WCP 的 credit_wait_ms 按控制组与数据组累计 owner 观察到的等待区间，两个区间可能重叠。2 和 4 是共享在途计数的两条准入阈值，不能相加。

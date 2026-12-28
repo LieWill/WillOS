@@ -852,9 +852,9 @@ static will_code_pull_plan_t resolve_transfer_plan(const will_wcode_loader_confi
     unsigned n = c->batch ? c->batch(c->ctx, p) : 0;
     return (will_code_pull_plan_t){.batch = n ? (n > 8192 ? 8192 : n) : 4096};
 }
-static will_status_t acquire(will_code_space_t *s, uintptr_t pc,
-                             const will_wcode_loader_config_t *c,
-                             const will_code_pull_plan_t *fixed) {
+static will_status_t acquire_slow(will_code_space_t *s, uintptr_t pc,
+                                  const will_wcode_loader_config_t *c,
+                                  const will_code_pull_plan_t *fixed) {
     uint64_t start = now_us();
     const will_code_page_t *p = will_wcode_lookup(s->manifest, pc);
     if (!p) return WILL_ERR_NOT_FOUND;
@@ -886,13 +886,34 @@ static will_status_t acquire(will_code_space_t *s, uintptr_t pc,
     ++s->stats.install_success_count;
     return publish_mapping(s, i, p, false);
 }
+static will_status_t acquire(will_code_space_t *s, uintptr_t pc,
+                             const will_wcode_loader_config_t *c,
+                             const will_code_pull_plan_t *fixed) {
+    /* A verified, live mapping still needs the same manifest identity and
+     * fixed plan validation as every other acquire. It needs no clock read,
+     * digest, planner, I/O, or remap. Preserve the existing hit and pin path.
+     * Single loader ownership means the probe cannot race a detach. */
+    if (s->mapped) {
+        const will_code_page_t *p = will_wcode_lookup(s->manifest, pc);
+        if (p && (!fixed || plan_valid(fixed, p->unit.byte_size))) {
+            int i = lookup_resident(s, p);
+            if (i != N && s->live[i].verified && s->live[i].mapped)
+                return publish_mapping(s, i, p, true);
+        }
+    }
+    /* Measure the complete slow path (including errors) rather than charging
+     * timer reads to every mapped hit. A cold lookup is timed here, after
+     * the optional, untimed mapping probe above. */
+    if (fixed) return acquire_slow(s, pc, c, fixed);
+    uint64_t start = now_us();
+    will_status_t rc = acquire_slow(s, pc, c, NULL);
+    s->stats.fault_total_us += now_us() - start;
+    return rc;
+}
 will_status_t will_wcode_acquire_lazy(will_code_space_t *s, uintptr_t pc,
                                       const will_wcode_loader_config_t *c) {
     if (!s || !c) return WILL_ERR_INVALID;
-    uint64_t start = now_us();
-    will_status_t rc = acquire(s, pc, c, NULL);
-    s->stats.fault_total_us += now_us() - start;
-    return rc;
+    return acquire(s, pc, c, NULL);
 }
 will_status_t will_wcode_acquire_page_planned(will_code_space_t *s, uintptr_t pc,
     will_code_pull_t pull, void *ctx, const will_code_pull_plan_t *plan,

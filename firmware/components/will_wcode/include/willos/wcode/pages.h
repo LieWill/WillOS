@@ -51,6 +51,10 @@ typedef struct {
      * completed tokens, spent tokens, discarded tokens and failed commands. */
     uint64_t preerase_units, preerase_us, preerase_prepared, preerase_used,
         preerase_discarded, preerase_failed;
+    /* Slow lookup and lazy fault path only, after an optional untimed
+     * mapped-hit probe. Verified resident mappings update mapping_hits,
+     * but incur no timer reads. Fault total includes slow-path errors;
+     * plan_wait_us is the lazy planner/fallback on a verified miss. */
     uint64_t lookup_us, plan_wait_us, fault_total_us, background_us;
     uint64_t read_errors, hash_errors, erase_sector_count, erase_page_count;
     uint64_t install_success_count, install_failure_count;

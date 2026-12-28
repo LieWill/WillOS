@@ -132,6 +132,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
     endif()
     add_test(NAME wcode_pages COMMAND test_pages)
     set_tests_properties(wcode_pages PROPERTIES TIMEOUT 15)
+
+    add_executable(test_hot wcode/test_hot.c "${parts}/will_wcode/src/pages.c")
+    target_include_directories(test_hot PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_options(test_hot PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_options(test_hot PRIVATE -Wl,--wrap=clock_gettime)
+    target_link_libraries(test_hot PRIVATE OpenSSL::Crypto)
+    if(WCP_SANITIZE)
+        target_compile_options(test_hot PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(test_hot PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_hot COMMAND test_hot)
 endif()
 
 add_executable(test_buddy buddy.c)
