@@ -49,6 +49,8 @@ void will_gaddr_destroy(will_gaddr_space_t *space) {
     for (unsigned i = 0; i < GADDR_CALLS; ++i) {
         gaddr_call_t *call = &space->calls[i];
         will_wcp_cancel(space->net, call->ticket);
+        if (call->done && call->pending.staged && space->discard)
+            space->discard(space->publisher, call->pending.page);
         if (call->done)
             call->done(WILL_ERR_CANCELLED, call->pending.page, call->done_ctx);
     }

@@ -45,6 +45,7 @@ static will_port_store_t store;
 static will_code_space_t *space;
 static const will_code_manifest_t *directory;
 static will_code_pull_t pull;
+static will_code_batch_t batch_limit;
 static _Atomic(void *) source;
 #ifdef CONFIG_WILL_CODE_TRAP
 enum { LIMIT = WILL_CODE_SLOTS - 1 };
@@ -175,14 +176,20 @@ static will_status_t start_loader(const will_code_manifest_t *m,
     ready = true;
     return WILL_OK;
 }
-will_status_t will_wcode_start(const will_code_manifest_t *m,
-                               will_code_pull_t fetch, void *ctx) {
+will_status_t will_wcode_start_with_batch(const will_code_manifest_t *m,
+                                          will_code_pull_t fetch, void *ctx,
+                                          will_code_batch_t batch) {
     unsigned idle = IDLE;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
     will_status_t rc = start_loader(m, fetch, ctx);
+    if (!rc) batch_limit = batch;
     phase = IDLE;
     return rc;
+}
+will_status_t will_wcode_start(const will_code_manifest_t *m,
+                               will_code_pull_t fetch, void *ctx) {
+    return will_wcode_start_with_batch(m, fetch, ctx, NULL);
 }
 will_status_t will_wcode_stop(void *ctx) {
     /* An unrelated loader must not block runtime rollback. */
@@ -216,6 +223,7 @@ will_status_t will_wcode_stop(void *ctx) {
         space = NULL;
         directory = NULL;
         pull = NULL;
+        batch_limit = NULL;
         source = NULL;
     }
     phase = IDLE;
@@ -247,7 +255,11 @@ void __attribute__((used, noinline)) will_code_wait(void) {
             error = WILL_ERR_IO;
             longjmp(unwind, 1);
         }
-    error = will_wcode_acquire_page(space, pc, pull, source, 4096);
+    const will_code_page_t *page = will_wcode_lookup(directory, pc);
+    unsigned batch = batch_limit && page ? batch_limit(source, page) : 0;
+    if (!batch) batch = 4096;
+    if (batch > 8192) batch = 8192;
+    error = will_wcode_acquire_page(space, pc, pull, source, batch);
     if (error)
         longjmp(unwind, 1);
 #ifdef CONFIG_WILL_CODE_TRAP

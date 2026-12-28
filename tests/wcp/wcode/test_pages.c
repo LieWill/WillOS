@@ -50,7 +50,7 @@ static will_status_t pull(void *c, const will_code_page_t *p, unsigned k,
         ++*(unsigned *)c;
         return WILL_ERR_OFFLINE;
     }
-    assert(n && n <= 4096 && k + n <= p->unit.byte_size);
+    assert(n && n <= 8192 && k + n <= p->unit.byte_size);
     calls++;
     memcpy(b, image + k, n);
     return WILL_OK;
@@ -216,7 +216,29 @@ int main(void) {
     calls = 0;
     s = will_wcode_open(&m, io);
     assert(s && !will_wcode_acquire_page(s, B, pull, NULL, 3000));
-    assert(calls == 7 && will_wcode_stats(s).writes == 8);
+    assert(calls == 6);
+    assert(!memcmp((void *)(uintptr_t)B, image, P));
+    assert(!will_wcode_release_page(s, B));
+    assert(!will_wcode_close(s));
+    /* A full page uses nine requests at the 8184-byte wire limit. */
+    memset(flash, 255, sizeof flash);
+    pages[0].unit.byte_size = P;
+    for (unsigned i = 0; i < P; i++) image[i] = (unsigned char)(i * 37u);
+    SHA256(image, P, pages[0].unit.sha256);
+    calls = 0;
+    s = will_wcode_open(&m, io);
+    assert(s && !will_wcode_acquire_page(s, B, pull, NULL, 8184));
+    assert(calls == 9 && will_wcode_stats(s).bytes == P);
+    assert(!memcmp((void *)(uintptr_t)B, image, P));
+    assert(!will_wcode_release_page(s, B));
+    assert(!will_wcode_close(s));
+    /* Small transport batches must still coalesce flash writes. */
+    memset(flash, 255, sizeof flash);
+    calls = 0;
+    s = will_wcode_open(&m, io);
+    assert(s && !will_wcode_acquire_page(s, B, pull, NULL, 31));
+    assert(calls == (P + 30) / 31);
+    assert(will_wcode_stats(s).writes <= 9);
     assert(!memcmp((void *)(uintptr_t)B, image, P));
     assert(!will_wcode_release_page(s, B));
     assert(!will_wcode_close(s));

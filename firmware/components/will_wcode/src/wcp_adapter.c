@@ -14,6 +14,7 @@ typedef struct {
     const will_code_page_t *page;
     void *dest;
     unsigned offset, length;
+    bool query_batch;
     will_status_t status;
     TaskHandle_t owner;
     StaticSemaphore_t storage;
@@ -201,9 +202,12 @@ unsigned will_wcode_wcp_page_batch(const will_wcode_wcp_t *r, uint8_t peer) {
     will_wcp_peer_limits_t l;
     if (!r || !will_wcp_peer_limits(r->net, peer, &l) || l.max_message <= 5)
         return 0;
+    /* max_message is constrained by the negotiated payload stride, the
+     * 64-fragment reassembly limit and WCP's message buffer. Reserve the
+     * larger RPC response header even for compact peers, and align writes. */
     unsigned n = l.max_message - 5;
-    if (l.frame_limit <= 250 && n > 4096)
-        n = 4096;
+    if (n > 8192)
+        n = 8192;
     return n & ~3u;
 }
 will_wcp_status_t
@@ -259,6 +263,11 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *r) {
     if (r->closing || q->phase != QUEUED)
         return;
     q->phase = WAITING;
+    if (q->query_batch) {
+        q->length = will_wcode_wcp_page_batch(r, q->page->unit.provider);
+        page_done(q, WILL_OK);
+        return;
+    }
     will_wcp_status_t rc = will_wcode_wcp_page_request(
         r, q->page, q->offset, q->length, 3000, page_reply, r);
     if (rc != WILL_WCP_OK)
@@ -297,6 +306,7 @@ will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
             return WILL_OK;
         }
     }
+    q->query_batch = false;
     q->page = p;
     q->dest = out;
     q->offset = offset;
@@ -307,6 +317,32 @@ will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
     while (xSemaphoreTake(q->signal, portMAX_DELAY) != pdTRUE) {
     }
     will_status_t result = q->status;
+    q->phase = EMPTY;
+    return result;
+}
+
+unsigned will_wcode_wcp_page_batch_blocking(void *ctx,
+                                           const will_code_page_t *p) {
+    will_wcode_wcp_t *r = ctx;
+    if (!r || !p || xPortInIsrContext() ||
+        xTaskGetCurrentTaskHandle() == r->request.owner || r->closing)
+        return 0;
+    page_request_t *q = &r->request;
+    unsigned idle = EMPTY;
+    if (!atomic_compare_exchange_strong(&q->phase, &idle, CLAIMED))
+        return 0;
+    if (r->closing) {
+        q->phase = EMPTY;
+        return 0;
+    }
+    q->page = p;
+    q->query_batch = true;
+    q->length = 0;
+    q->phase = QUEUED;
+    if (r->config.wake)
+        r->config.wake(r->config.ctx);
+    while (xSemaphoreTake(q->signal, portMAX_DELAY) != pdTRUE) {}
+    unsigned result = q->status == WILL_OK ? q->length : 0;
     q->phase = EMPTY;
     return result;
 }

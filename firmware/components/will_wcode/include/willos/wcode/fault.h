@@ -6,6 +6,12 @@ bool will_wcode_faultable(void);
  * The pull callback runs in task context with interrupts enabled. */
 will_status_t will_wcode_start(const will_code_manifest_t *, will_code_pull_t,
                                void *);
+/* Optional per-page transport limit, called in the loader task. Return zero
+ * when unavailable to retain the default 4096-byte batch. */
+typedef unsigned (*will_code_batch_t)(void *, const will_code_page_t *);
+will_status_t will_wcode_start_with_batch(const will_code_manifest_t *,
+                                          will_code_pull_t, void *,
+                                          will_code_batch_t);
 /* Stop producers first. Only the matching pull context is detached.
  * Retry BUSY after the active execution scope exits. */
 will_status_t will_wcode_stop(void *ctx);

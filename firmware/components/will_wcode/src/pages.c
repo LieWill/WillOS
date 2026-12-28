@@ -3,9 +3,11 @@
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include "esp_rom_crc.h"
+#include "esp_timer.h"
 #include "willos/idf_crypto.h"
 #else
 #include <openssl/evp.h>
+#include <time.h>
 #endif
 enum {
     PAGE = WILL_CODE_SIZE,
@@ -40,6 +42,15 @@ struct will_code_space {
     will_code_stats_t stats;
     uint8_t buffer[8192];
 };
+static uint64_t now_us(void) {
+#ifdef ESP_PLATFORM
+    return (uint64_t)esp_timer_get_time();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+#endif
+}
 static uint32_t checksum(const index_t *idx) {
 #ifdef ESP_PLATFORM
     return esp_rom_crc32_le(0, (const uint8_t *)idx, offsetof(index_t, crc));
@@ -307,37 +318,59 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
     if (!pull)
         return WILL_ERR_OFFLINE;
     unsigned base = (target + 1) * PAGE;
-    for (unsigned k = 0; k < PAGE;) {
-        /* Network chunks may be smaller than a physical write buffer. */
-        const unsigned len = sizeof s->buffer;
-        _Static_assert(PAGE % sizeof s->buffer == 0, "partial code page");
-        unsigned filled = 0;
-        while (filled < len && k + filled < p->unit.byte_size) {
-            unsigned n = p->unit.byte_size - k - filled;
-            if (n > batch)
-                n = batch;
-            if (n > len - filled)
-                n = len - filled;
-            will_status_t rc = pull(ctx, p, k + filled, s->buffer + filled, n);
-            if (rc)
-                return rc;
+    unsigned received = 0, written = 0, pending = 0;
+    bool erased = false;
+    while (written < PAGE) {
+        if (received < p->unit.byte_size) {
+            unsigned n = p->unit.byte_size - received;
+            if (n > batch) n = batch;
+            if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
+            uint64_t started = now_us();
+            will_status_t rc = pull(ctx, p, received, s->buffer + pending, n);
+            s->stats.pull_us += now_us() - started;
+            if (rc) return rc;
             s->stats.bytes += n;
-            filled += n;
+            received += n;
+            pending += n;
+        } else {
+            unsigned n = PAGE - written - pending;
+            if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
+            memset(s->buffer + pending, 0, n);
+            pending += n;
         }
-        if (filled < len)
-            memset(s->buffer + filled, 0, len - filled);
-        /* A miss while offline must not consume an erase cycle. */
-        if (!k) {
-            if (!s->io.erase(s->io.ctx, base, PAGE))
-                return WILL_ERR_IO;
+        /* Fill the buffer where possible; flush before the next full pull
+         * would be split across it. Final padding fills the remaining page. */
+        unsigned remaining = p->unit.byte_size - received;
+        unsigned next = remaining < batch ? remaining : batch;
+        if (remaining && next <= sizeof s->buffer - pending)
+            continue;
+        if (!remaining && pending < sizeof s->buffer &&
+            written + pending < PAGE)
+            continue;
+        if (!erased) {
+            uint64_t started = now_us();
+            bool ok = s->io.erase(s->io.ctx, base, PAGE);
+            s->stats.erase_us += now_us() - started;
+            if (!ok) return WILL_ERR_IO;
             s->stats.erases++;
+            erased = true;
         }
-        if (!s->io.write(s->io.ctx, base + k, s->buffer, len))
-            return WILL_ERR_IO;
-        k += len;
-        s->stats.writes++;
+        unsigned n = pending & ~3u;
+        if (n) {
+            uint64_t started = now_us();
+            bool ok = s->io.write(s->io.ctx, base + written, s->buffer, n);
+            s->stats.write_us += now_us() - started;
+            if (!ok) return WILL_ERR_IO;
+            s->stats.writes++;
+            written += n;
+            pending -= n;
+            memmove(s->buffer, s->buffer + n, pending);
+        }
     }
-    if (!verify(s, target, p->unit.sha256)) {
+    uint64_t started = now_us();
+    bool verified = verify(s, target, p->unit.sha256);
+    s->stats.verify_us += now_us() - started;
+    if (!verified) {
         s->stats.corrupt++;
         return WILL_ERR_REJECTED;
     }
@@ -354,7 +387,10 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
             return WILL_ERR_IO;
         next.slot[victim].id = 0;
     }
-    if (!commit(s, &next))
+    started = now_us();
+    bool committed = commit(s, &next);
+    s->stats.commit_us += now_us() - started;
+    if (!committed)
         return WILL_ERR_IO;
     if (used >= N - 1) {
         s->history[s->ghost++ % (N - 1)] =
@@ -380,7 +416,10 @@ will_status_t will_wcode_acquire_page(will_code_space_t *s, uintptr_t pc,
         if (matches(s->index.slot + i, p))
             break;
     if (i < N && !s->live[i].verified) {
-        if (!verify(s, i, p->unit.sha256)) {
+        uint64_t started = now_us();
+        bool verified = verify(s, i, p->unit.sha256);
+        s->stats.verify_us += now_us() - started;
+        if (!verified) {
             s->stats.corrupt++;
             s->index.slot[i].id = 0;
             s->live[i] = (live_t){0};
@@ -413,7 +452,10 @@ will_status_t will_wcode_acquire_page(will_code_space_t *s, uintptr_t pc,
         }
         if (s->mapped >= s->io.mappings)
             return WILL_ERR_NO_SPACE;
-        if (!s->io.map_rx(s->io.ctx, (i + 1) * PAGE, p->unit.logical_address))
+        uint64_t started = now_us();
+        bool mapped = s->io.map_rx(s->io.ctx, (i + 1) * PAGE, p->unit.logical_address);
+        s->stats.map_us += now_us() - started;
+        if (!mapped)
             return WILL_ERR_IO;
         l->mapped = true;
         s->mapped++;

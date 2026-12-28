@@ -77,6 +77,7 @@ bool __wrap_will_mmu_access(will_mmu_window_t *window, unsigned page, bool enabl
     }
     return __real_will_mmu_access(window, page, enable);
 }
+static unsigned combined_frames;
 static unsigned transfers, batches, payload, ready_reports, fragments[64];
 static unsigned managed_page = 4096;
 static unsigned delay_fragment = 64;
@@ -123,6 +124,7 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
         air_last[h.type] = now;
         air_type_bytes[h.type] += length;
     }
+    if (h.type == WILL_WCP_MOVE_PREPARED) ++combined_frames;
     if (h.type == WILL_WCP_MOVE_DATA) {
         data_frames++;
         if (missing_fragment == h.fragment) {
@@ -368,20 +370,15 @@ static void test_codec(void) {
            data[11] == 0x90);
     will_wcp_header_t decoded;
     assert(will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    assert(data[2] == 7);
-    data[2] = 6;
-    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    data[2] = 5;
-    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    data[2] = 4;
-    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    data[2] = 3;
-    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    data[2] = 2;
-    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
-    data[2] = 1;
-    assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
+    assert(data[2] == WILL_WCP_VERSION);
+    for (unsigned version = 0; version <= 255; ++version) {
+        if (version == WILL_WCP_VERSION)
+            continue;
+        data[2] = (uint8_t)version;
+        assert(!will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
+    }
     data[2] = WILL_WCP_VERSION;
+    assert(will_wcp_decode(data, WILL_WCP_HEADER, &decoded));
     assert(decoded.sequence == h.sequence && decoded.transaction == 9 &&
            decoded.target_epoch == 5);
     for (size_t length = 0; length < sizeof(data); ++length)
@@ -412,8 +409,14 @@ static void test_wide_contention(void) {
     will_wcp_stats(nodes[4].wcp, &stats);
     assert(busy_reports && stats.reassembly_peak == 2 && !stats.reassembly_used);
     assert(nodes[4].received == 3);
-    for (unsigned i = 0; i < 3; ++i)
+    uint64_t busy_seen = 0;
+    for (unsigned i = 0; i < 3; ++i) {
         assert(results[i].calls == 1 && results[i].status == WILL_WCP_OK);
+        will_wcp_stats(nodes[i + 1].wcp, &stats);
+        busy_seen += stats.busy_windows;
+        assert(stats.fragment_retries == stats.retries);
+    }
+    assert(busy_seen && busy_seen <= busy_reports);
 }
 
 static void test_wide_loss(void) {
@@ -428,6 +431,7 @@ static void test_wide_loss(void) {
     will_wcp_stats_t stats;
     will_wcp_stats(nodes[1].wcp, &stats);
     assert(c.calls == 1 && c.status == WILL_WCP_OK && stats.fast_retries == 1);
+    assert(stats.fragment_retries == 1 && stats.retries == 1 && !stats.busy_windows);
     assert(nodes[2].received == 1);
     c = (completion_t){0};
     assert(will_wcp_send(nodes[1].wcp, 2, WILL_WCP_ECHO, sample, 32, NULL,
@@ -1962,6 +1966,15 @@ static void code_seen(will_wcp_rpc_result_t result, const uint8_t *data,
     ++*count;
 }
 
+static void code_batch_seen(will_wcp_rpc_result_t result, const uint8_t *data,
+                            size_t size, void *ctx) {
+    unsigned *count = ctx;
+    assert(result == WILL_WCP_RPC_OK && size == 8184);
+    for (unsigned i = 0; i < size; ++i)
+        assert(data[i] == (uint8_t)i);
+    ++*count;
+}
+
 static uint32_t local_worker(will_sched_control_t *control, void *arg) {
     assert(will_sched_checkpoint(control));
     return *(const uint32_t *)arg;
@@ -2010,7 +2023,7 @@ static void test_runtime(void) {
 
     master = 1;
     size = 2;
-    uint8_t data[1200];
+    static uint8_t data[8192];
     for (unsigned i = 0; i < sizeof(data); ++i)
         data[i] = (uint8_t)i;
     will_code_unit_t unit = {
@@ -2097,9 +2110,15 @@ static void test_runtime(void) {
                              &count) == WILL_WCP_OK);
     advance(200);
     assert(count == 1);
-    assert(will_runtime_page_batch(nodes[1].runtime,2)>=1024);
+    will_wcp_peer_limits_t code_limits;
+    assert(will_wcp_peer_limits(nodes[1].wcp, 2, &code_limits));
+    assert(code_limits.frame_limit == (wide ? 1470u : 250u) && code_limits.max_message == 8192);
+    assert(will_runtime_page_batch(nodes[1].runtime, 2) == 8184);
     assert(will_runtime_page_request(nodes[1].runtime,&page,0,1024,300,code_seen,&count)==WILL_WCP_OK);
-    advance(200);assert(count==2);count=1;
+    advance(200);assert(count==2);
+    assert(will_runtime_page_request(nodes[1].runtime,&page,0,8185,300,code_batch_seen,&count)==WILL_WCP_INVALID);
+    assert(will_runtime_page_request(nodes[1].runtime,&page,0,8184,3000,code_batch_seen,&count)==WILL_WCP_OK);
+    advance(2500);assert(count==3);count=1;
     thread_report_t report = {0};
     const uint8_t args[] = {42, 0, 0, 0};
     assert(will_runtime_thread(nodes[1].runtime, 2, 1, WILL_DTHREAD_CREATE, 1,
@@ -2188,6 +2207,8 @@ int main(int argc, char **argv) {
         test_profile();
     else if (!strcmp(argv[1], "direct_batch_gate"))
         test_direct_batch_gate();
+    else if (!strcmp(argv[1], "staged_move"))
+        test_staged_move();
     else if (!strcmp(argv[1], "direct_fence"))
         test_direct_fence();
     else if (!strcmp(argv[1], "distributed_alloc"))

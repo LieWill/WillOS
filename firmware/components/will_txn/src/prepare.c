@@ -75,6 +75,52 @@ will_wcp_status_t will_txn_request(will_txn_t *txn, will_page_id_t page,
     return WILL_WCP_OK;
 }
 
+/* Only the authenticated new owner can offer its preallocated pool page.
+ * Carry PREPARE with the complete copy instead of waiting a round trip for
+ * the vote. The normal voter and READY gates still govern commit. */
+will_wcp_status_t will_txn_staged_request(will_txn_t *txn, will_page_id_t page,
+    uint8_t owner, uint32_t expected, uint32_t ownership, uint32_t bytes,
+    uint32_t timeout, uint8_t requester, uint32_t request_id) {
+    will_wcp_peer_limits_t limits;
+    if (!txn || !txn->direct_capable || !will_txn_page_valid(page) ||
+        !request_id || !owner || owner != requester || owner == txn->local ||
+        txn->entries[page].owner != txn->local || !bytes || bytes > 4096 ||
+        !will_wcp_peer_limits(txn->net, owner, &limits) || !limits.secure ||
+        bytes + WILL_TXN_PREPARE_BYTES + 20 > limits.max_message)
+        return WILL_WCP_REJECTED;
+    will_wcp_status_t rc = will_txn_request(txn, page, owner, expected, ownership,
+                                            bytes, timeout, requester, request_id);
+    if (rc == WILL_WCP_OK) {
+        txn_slot_t *s = txn_by_sequence(txn, txn->sequence);
+        s->combined = true;
+        s->prepare_pending &= ~will_member_bit(owner);
+    }
+    return rc;
+}
+
+bool will_txn_combined(will_txn_t *txn, uint32_t sequence, uint8_t *body) {
+    const txn_slot_t *slot = txn_by_sequence(txn, sequence);
+    if (!slot || !slot->combined || slot->record.state != WILL_TXN_PREPARING)
+        return false;
+    if (body) {
+        uint64_t now = will_wcp_service_now_ms(txn->net, txn->now);
+        if (now >= slot->deadline)
+            return false;
+        memcpy(body, slot->prepare_body, WILL_TXN_PREPARE_BYTES);
+        will_wcp_write_le(body + 18, slot->deadline - now, 4);
+    }
+    return true;
+}
+
+bool will_txn_receive_prepare(will_txn_t *txn, const will_wcp_message_t *msg) {
+    return msg->length == WILL_TXN_PREPARE_BYTES && msg->transaction &&
+           txn->direct_capable && txn->store_ready && !txn->storage_failed &&
+           txn->local != txn->config.master && msg->peer == txn->config.master &&
+           will_member_ready(txn->members) &&
+           will_member_matches(txn->members, msg->peer, will_wcp_read_le(msg->data, 4)) &&
+           txn_prepare_deferred(txn, msg);
+}
+
 will_wcp_status_t txn_send_prepare(txn_slot_t *slot, uint8_t id) {
     will_txn_t *txn = slot->txn;
     uint64_t now = txn->now;

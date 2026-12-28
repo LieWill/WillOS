@@ -133,8 +133,11 @@ static net_send_step_t send_application(will_wcp_t *w) {
             if (wait > w->stats.queue_max_wait_ms[lane])
                 w->stats.queue_max_wait_ms[lane] = wait;
         }
-        if (tx->attempts[fragment])
+        if (tx->attempts[fragment]) {
             ++w->stats.retries;
+            if (tx->count > 1)
+                ++w->stats.fragment_retries;
+        }
         if (tx->attempts[fragment] == 1 && (tx->fast & bit(fragment)))
             ++w->stats.fast_retries;
         uint64_t delay = p->rto ? p->rto : w->config.retry_ms;
@@ -145,6 +148,17 @@ static net_send_step_t send_application(will_wcp_t *w) {
         tx->deadline[fragment] = w->now + delay;
         if (w->adaptive && tx->deadline[fragment] > tx->first_sent + 1500)
             tx->deadline[fragment] = tx->first_sent + 1500;
+        /* Compact receivers defer a bitmap for contiguous progress within
+         * one window. A single-frame RTT starts too early for the first
+         * fragments: give the burst one RTT from its last fresh submission.
+         * Never postpone a reported gap, a retry, or the total deadline. */
+        if (w->adaptive && p->status.compact && tx->count <= 6 && !attempt) {
+            for (int f = 0; f < fragment; ++f)
+                if (tx->attempts[f] == 1 && !(tx->fast & bit(f)) &&
+                    !(tx->acknowledged & bit(f)) && tx->deadline[f] > w->now &&
+                    tx->deadline[f] < tx->deadline[fragment])
+                    tx->deadline[f] = tx->deadline[fragment];
+        }
         tx->sent |= bit(fragment);
         if (!tx->reliable)
             net_finish(w, tx, status);

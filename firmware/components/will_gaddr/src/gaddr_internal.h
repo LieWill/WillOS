@@ -13,7 +13,7 @@ typedef struct {
     will_addr_op_t op;
     uint64_t arrived, retry_at;
     uint32_t retry_progress;
-    bool queued, reply, active;
+    bool queued, reply, active, staged;
     will_status_t result;
 } page_request_t;
 
@@ -39,6 +39,8 @@ struct will_gaddr_space {
     bool was_leader;
     bool (*published)(void *, uint8_t, will_resource_t);
     void *publisher;
+    bool (*reserve)(void *, uint8_t);
+    void (*discard)(void *, uint8_t);
     will_request_id_t next_id;
     gaddr_call_t calls[GADDR_CALLS];
     page_request_t clients[WILL_WCP_MAX_NODES + 1][GADDR_CALLS];

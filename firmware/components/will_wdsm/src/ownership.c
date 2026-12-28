@@ -97,12 +97,18 @@ struct ownership {
     uint8_t move_cursor;
     bool pinned;
     uint8_t pin_page;
+    /* At most two directory calls. Transfer the page, never a call pointer,
+     * into the transaction only while processing its matching envelope. */
+    struct { uint8_t page; uint8_t *data; } offered[2];
+    uint32_t accepting;
     object_t objects[WILL_TXN_RESOURCES];
     move_t moves[WILL_TXN_MAX_IN_FLIGHT];
     will_mmu_window_t window;
     will_page_pool_t pool;
     bool pooled;
     will_wdsm_stats_t stats;
+    unsigned trace_next, trace_count;
+    will_wdsm_trace_t *trace;
     uint64_t last_poll, scrub_due;
     uint16_t scrub_depth;
     bool started, stopping;
@@ -247,6 +253,86 @@ static bool matches(const object_t *obj, uint32_t generation, uint32_t version, 
            obj->ram.size == size && obj->generation == generation && obj->ownership == version;
 }
 
+/* Owner-task only: never print or allocate from the transfer path. */
+static void trace_event(will_wdsm_memory_t *m, uint32_t sequence, uint8_t page, unsigned event) {
+    struct ownership *state = m->managed;
+    if (!state->trace)
+        return;
+    will_wdsm_trace_t *record = NULL;
+    if (event == WILL_WDSM_TRACE_PREPARE) {
+        record = &state->trace[state->trace_next];
+        state->trace_next = (state->trace_next + 1) % WILL_WDSM_TRACE_CAPACITY;
+        if (state->trace_count < WILL_WDSM_TRACE_CAPACITY)
+            ++state->trace_count;
+        *record = (will_wdsm_trace_t){.sequence = sequence, .page = page};
+    } else {
+        for (unsigned i = 0; i < state->trace_count; ++i) {
+            unsigned n = (state->trace_next + WILL_WDSM_TRACE_CAPACITY - 1 - i) % WILL_WDSM_TRACE_CAPACITY;
+            if (state->trace[n].sequence == sequence && state->trace[n].page == page) {
+                record = &state->trace[n];
+                break;
+            }
+        }
+    }
+    if (record && !(record->valid & (1u << event))) {
+        record->at_ms[event] = memory_now(m);
+        record->valid |= 1u << event;
+    }
+}
+
+void will_wdsm_trace_enable(will_wdsm_memory_t *m, bool enabled) {
+    if (m && m->managed) {
+        if (!enabled) {
+            free(m->managed->trace);
+            m->managed->trace = NULL;
+        } else if (!m->managed->trace)
+            m->managed->trace = calloc(WILL_WDSM_TRACE_CAPACITY, sizeof(*m->managed->trace));
+        m->managed->trace_next = m->managed->trace_count = 0;
+    }
+}
+
+size_t will_wdsm_trace_read(const will_wdsm_memory_t *m, will_wdsm_trace_t *out, size_t capacity) {
+    if (!m || !m->managed || !out)
+        return 0;
+    const struct ownership *state = m->managed;
+    size_t count = state->trace_count < capacity ? state->trace_count : capacity;
+    for (size_t i = 0; i < count; ++i) {
+        unsigned n = (state->trace_next + WILL_WDSM_TRACE_CAPACITY - count + i) % WILL_WDSM_TRACE_CAPACITY;
+        out[i] = state->trace[n];
+    }
+    return count;
+}
+
+static bool offer_page(void *ctx, uint8_t page) {
+    struct ownership *s = ctx;
+    if (!s->pooled || s->stopping || move_by_page(s, page))
+        return false;
+    for (unsigned i = 0; i < 2; ++i)
+        if (!s->offered[i].data) {
+            s->offered[i].page = page;
+            s->offered[i].data = will_page_pool_reserve(&s->pool, page);
+            return s->offered[i].data != NULL;
+        }
+    return false;
+}
+
+static uint8_t *take_offer(struct ownership *s, uint8_t page) {
+    for (unsigned i = 0; i < 2; ++i)
+        if (s->offered[i].data && s->offered[i].page == page) {
+            uint8_t *data = s->offered[i].data;
+            s->offered[i].data = NULL;
+            return data;
+        }
+    return NULL;
+}
+
+static void discard_page(void *ctx, uint8_t page) {
+    struct ownership *s = ctx;
+    uint8_t *data = take_offer(s, page);
+    if (data)
+        will_page_pool_release(&s->pool, page, data);
+}
+
 static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t old,
                     will_resource_t next) {
     will_wdsm_memory_t *m = ctx;
@@ -305,7 +391,9 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
             }
             staging = (will_mm_extent_t){data, next.bytes};
         } else if (m->managed->pooled) {
-            uint8_t *data = will_page_pool_reserve(&m->managed->pool, page);
+            uint8_t *data = m->managed->accepting == sequence
+                ? take_offer(m->managed, page)
+                : will_page_pool_reserve(&m->managed->pool, page);
             staging = (will_mm_extent_t){data, data ? next.bytes : 0};
         } else
             staging = will_mm_reserve(next.bytes);
@@ -329,6 +417,9 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
      * It grants a copy to that owner, never a change of write authority. */
     x->direct = will_txn_direct_move(m->txn, sequence, page);
     x->authorized = x->direct;
+    trace_event(m, sequence, page, WILL_WDSM_TRACE_PREPARE);
+    if (x->authorized)
+        trace_event(m, sequence, page, WILL_WDSM_TRACE_AUTH);
     /* A worker-to-worker WCP frame carries both worker epochs. Bind it
      * to the coordinator boot and view as well, since sequences can restart. */
     will_write_le(x->session, view->epoch[memory_leader(m)], 8);
@@ -355,6 +446,7 @@ static void finish(void *ctx, uint32_t sequence, uint8_t page, will_resource_t e
         else
             ++s->migration_failed;
     }
+    trace_event(m, sequence, page, WILL_WDSM_TRACE_FINISH);
     will_wcp_cancel(m->net, x->ticket);
     if (entry.owner != m->local ||
         !matches(obj, entry.generation, entry.ownership, entry.bytes)) {
@@ -486,6 +578,7 @@ static will_wcp_status_t progress(void *ctx, uint32_t sequence, uint8_t page) {
                 return status;
         }
         x->authorized = true;
+        trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_AUTH);
     }
     return x->ready ? WILL_WCP_OK : WILL_WCP_BUSY;
 }
@@ -542,6 +635,11 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
         x->failed = 5;
         return;
     }
+    bool combined = m->local == x->source && will_txn_combined(m->txn, x->sequence, NULL);
+    if (combined && !x->authorized) {
+        x->authorized = true;
+        trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_AUTH);
+    }
     if (m->local != x->source || !x->authorized || x->offset == x->next.bytes)
         return;
     will_wcp_peer_limits_t limits;
@@ -559,7 +657,9 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
     will_wcp_reservation_t handle;
     uint8_t *frame;
     will_wcp_status_t status =
-        will_wcp_tx_reserve(m->net, x->next.owner, WILL_WCP_MOVE_DATA, HEADER + n, &options,
+        will_wcp_tx_reserve(m->net, x->next.owner,
+                            combined ? WILL_WCP_MOVE_PREPARED : WILL_WCP_MOVE_DATA,
+                            HEADER + n + (combined ? WILL_TXN_PREPARE_BYTES : 0), &options,
                             x->deadline, &handle, &frame);
     if (status == WILL_WCP_BUSY) {
         state->stats.pool_busy++;
@@ -572,6 +672,14 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
         return;
     }
     x->backoff = 0;
+    if (combined) {
+        if (n != x->next.bytes || !will_txn_combined(m->txn, x->sequence, frame)) {
+            will_wcp_tx_release(handle);
+            x->failed = 1;
+            return;
+        }
+        frame += WILL_TXN_PREPARE_BYTES;
+    }
     if (state->window.storage) {
         if (!will_mmu_copy(&state->window, x->page, x->offset, frame + HEADER, n, false)) {
             will_wcp_tx_release(handle);
@@ -590,6 +698,7 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
         x->failed = 1;
         return;
     }
+    trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_DATA);
     state->stats.migration_batches++;
     state->stats.migration_bytes += n;
     state->stats.copied_bytes += n;
@@ -686,6 +795,35 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         return fetch_receive(m, msg);
     if (!msg->transaction)
         return false;
+    will_wcp_message_t copy;
+    if (msg->type == WILL_WCP_MOVE_PREPARED) {
+        const uint8_t *p = msg->data;
+        const unsigned prefix = WILL_TXN_PREPARE_BYTES;
+        if (msg->length <= prefix + HEADER || msg->peer != memory_leader(m) ||
+            !connected(m, msg->peer) || !m->managed->pooled ||
+            !will_gaddr_staged(m->directory, p))
+            return false;
+        const uint8_t *data = p + prefix;
+        uint32_t n = msg->length - prefix - HEADER;
+        will_resource_t old;
+        if (n != will_read_le(p + 14, 4) || will_read_le(data + SESSION, 4) ||
+            !will_txn_get(m->txn, p[8], &old) || old.owner != msg->peer ||
+            will_read_le(data, 8) != will_txn_view(m->txn)->epoch[msg->peer] ||
+            memcmp(data + 8, p, 4))
+            return false;
+        copy = *msg;
+        copy.type = WILL_WCP_PREPARE;
+        copy.length = prefix;
+        m->managed->accepting = msg->transaction;
+        bool accepted = will_txn_receive_prepare(m->txn, &copy);
+        m->managed->accepting = 0;
+        if (!accepted)
+            return false;
+        copy.type = WILL_WCP_MOVE_DATA;
+        copy.data = data;
+        copy.length = HEADER + n;
+        msg = &copy;
+    }
     move_t *x = move_by_sequence(m->managed, msg->transaction);
     if (!x || !pending(m, x) || !connected(m, msg->peer) ||
         msg->length < SESSION || memcmp(msg->data, x->session, SESSION))
@@ -697,6 +835,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         if (end < x->deadline)
             x->deadline = end;
         x->authorized = true;
+        trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_AUTH);
         ownership_wake(m);
         return true;
     }
@@ -714,6 +853,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
             !x->authorized)
             return false;
         x->ready = true;
+        trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_READY);
         ownership_wake(m);
         return true;
     }
@@ -734,6 +874,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         ++m->managed->stats.duplicate_batches;
         return true;
     }
+    trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_DATA);
     m->managed->stats.copied_bytes += n;
     if (m->managed->window.storage) {
         if (!will_mmu_copy(&m->managed->window, x->page, x->offset,
@@ -748,6 +889,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
             return reject_batch(m, x, 2);
         }
         x->ready = true;
+        trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_READY);
         ownership_wake(m);
     }
     return true;
@@ -784,7 +926,7 @@ void will_wdsm_stats(const will_wdsm_memory_t *m, will_wdsm_stats_t *out) {
 static const will_wcp_type_t types[] = {WILL_WCP_MOVE_TRANSFER, WILL_WCP_MOVE_DATA,
                                         WILL_WCP_MOVE_READY,    WILL_WCP_MOVE_FAILED,
                                         WILL_WCP_MEM_FETCH,     WILL_WCP_MEM_FETCH_RESULT,
-                                        WILL_WCP_MEM_FETCH_BATCH};
+                                        WILL_WCP_MEM_FETCH_BATCH, WILL_WCP_MOVE_PREPARED};
 bool ownership_start(will_wdsm_memory_t *m) {
     m->managed = calloc(1, sizeof(*m->managed));
     if (!m->managed)
@@ -843,6 +985,7 @@ bool ownership_start(will_wdsm_memory_t *m) {
         }
     }
     will_gaddr_publication_check(m->directory, published, m->managed);
+    will_gaddr_staging(m->directory, offer_page, discard_page);
     return true;
 fail:
 #ifdef ESP_PLATFORM
@@ -859,6 +1002,8 @@ fail:
 
 void ownership_stop(will_wdsm_memory_t *m) {
     m->managed->stopping = true;
+    will_wdsm_trace_enable(m, false);
+    will_gaddr_staging(m->directory, NULL, NULL);
     will_gaddr_publication_check(m->directory, NULL, NULL);
     for (unsigned i = 0; i < FETCH_SLOTS; ++i)
         if (m->managed->fetches[i].done)
@@ -1800,7 +1945,8 @@ uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *m) {
             continue;
         }
         bool ready = report && m->local == x->next.owner && x->ready && !x->reported;
-        bool push = m->local == x->source && x->authorized && x->offset < x->next.bytes;
+        bool push = m->local == x->source && x->offset < x->next.bytes &&
+            (x->authorized || will_txn_combined(m->txn, x->sequence, NULL));
         if ((ready || push) && x->retry < due && now < x->deadline &&
             x->retry < x->deadline)
             due = x->retry;

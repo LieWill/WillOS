@@ -25,7 +25,7 @@ static will_status_t fetch(void *arg, const will_code_page_t *p, unsigned off,
     return rc;
 }
 static void worker(void *arg) {
-    will_status_t rc = will_wcode_start(&will_pages, fetch, arg);
+    will_status_t rc = will_wcode_start_with_batch(&will_pages, fetch, arg, will_runtime_page_pull_batch);
     printf("init=%d\n", rc);
     if (!rc) {
         uint32_t check = 0;

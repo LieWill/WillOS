@@ -96,6 +96,7 @@ static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
             if (!received && w->peers[h->src].status.compact && tx->count > 1) {
                 /* Receiver has no assembly slot. Wait without consuming
                  * another attempt or extending the message deadline. */
+                ++w->stats.busy_windows;
                 if (!tx->acknowledged && !tx->busy_until)
                     tx->busy_until = w->now + 30;
                 return;

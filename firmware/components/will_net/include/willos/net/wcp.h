@@ -60,6 +60,9 @@ typedef struct {
     uint64_t tx_frames, rx_frames, tx_bytes, rx_bytes, invalid, auth_failed,
         duplicates;
     uint64_t fast_retries, compact_tx, compact_rx, windows_merged, acks_merged, fragment_acks;
+    /* fragment_retries and fast_retries are overlapping subsets of retries.
+     * busy_windows counts received backpressure notices, not retry attempts. */
+    uint64_t fragment_retries, busy_windows;
     uint64_t retries, timeouts, rejected, tx_errors, mac_ok, mac_failed,
         rx_dropped;
     uint64_t reassembly_expired, slot_deferred, queue_wait_ms[3],

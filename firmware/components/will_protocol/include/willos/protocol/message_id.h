@@ -41,5 +41,6 @@ typedef enum {
     WILL_WCP_VOTE_BATCH,
     WILL_WCP_DECISION_BATCH,
     WILL_WCP_MEM_FETCH_BATCH,
+    WILL_WCP_MOVE_PREPARED, /* PREPARE body followed by one complete MOVE_DATA */
     WILL_WCP_TYPE_COUNT
 } will_wcp_type_t;

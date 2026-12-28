@@ -2,7 +2,7 @@
 #include <string.h>
 #include "willos/common/endian.h"
 
-enum { REQUEST_BYTES = 20, RESULT_BYTES = 6, RETRY_MS = 10 };
+enum { STAGED = 0x80, REQUEST_BYTES = 20, RESULT_BYTES = 6, RETRY_MS = 10 };
 
 static const will_status_t outcomes[] = {
     WILL_OK,           WILL_ERR_INVALID, WILL_ERR_BUSY, WILL_ERR_OFFLINE,
@@ -50,7 +50,7 @@ static will_status_t send_request(will_gaddr_space_t *space, gaddr_call_t *call,
     /* Time spent waiting for local queue admission is not a new lease. */
     will_write_le(data + 8, call->deadline - now, 2);
     data[10] = (uint8_t)request->page;
-    data[11] = request->op;
+    data[11] = request->op | (request->staged ? STAGED : 0);
     will_write_le(data + 12, request->bytes, 4);
     will_write_le(data + 16, request->ownership, 4);
     const will_wcp_options_t options = {WILL_WCP_P0, true, request->id};
@@ -114,7 +114,7 @@ static void dispatch(will_gaddr_space_t *space, uint8_t peer,
         decide(record, WILL_ERR_REJECTED);
         return;
     }
-    status = link_status(will_txn_request(
+    status = link_status((request.staged ? will_txn_staged_request : will_txn_request)(
         space->txn, request.page, request.op == WILL_ADDR_FREE ? 0 : peer,
         request.generation, request.ownership, request.bytes, request.timeout - elapsed, peer, request.id));
     if (status == WILL_OK)
@@ -144,7 +144,8 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
     const will_member_view_t *view = will_txn_view(space->txn);
     if (space->local != view->leader.leader_id || msg->length != REQUEST_BYTES || !msg->transaction ||
         !(will_member_bit(msg->peer) & view->roster) ||
-        !will_txn_page_valid(msg->data[10]) || msg->data[11] > WILL_ADDR_MOVE)
+        !will_txn_page_valid(msg->data[10]) || (msg->data[11] > WILL_ADDR_MOVE &&
+         msg->data[11] != (STAGED | WILL_ADDR_MOVE)))
         return false;
     will_wcp_node_status_t node;
     if (!will_wcp_node_status(net, msg->peer, &node) || !node.online ||
@@ -157,7 +158,8 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
         .generation = will_read_le(msg->data + 4, 4),
         .timeout = will_read_le(msg->data + 8, 2),
         .page = msg->data[10],
-        .op = msg->data[11],
+        .op = msg->data[11] & ~STAGED,
+        .staged = (msg->data[11] & STAGED) != 0,
         .bytes = will_read_le(msg->data + 12, 4),
         .ownership = will_read_le(msg->data + 16, 4),
     };
@@ -167,7 +169,7 @@ static bool receive_request(will_wcp_t *net, const will_wcp_message_t *msg,
     if (record->source_epoch == node.epoch && request.id <= record->id) {
         if (request.id != record->id || request.timeout != record->timeout || request.view != record->view ||
             request.page != record->page || request.op != record->op ||
-            request.bytes != record->bytes ||
+            request.bytes != record->bytes || request.staged != record->staged ||
             request.ownership != record->ownership ||
             request.generation != record->generation)
             return false;
@@ -330,6 +332,8 @@ void will_gaddr_poll(will_gaddr_space_t *space, uint64_t now) {
             call->done = NULL;
             call->completed = false;
             call->send_pending = false;
+            if (call->pending.staged && space->discard)
+                space->discard(space->publisher, call->pending.page);
             done(call->pending.result, call->pending.page, call->done_ctx);
         }
     }
@@ -394,6 +398,9 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         .ownership = entry.ownership,
         .timeout = timeout,
     };
+    if (op == WILL_ADDR_MOVE && entry.owner == entry.leader.leader_id &&
+        space->reserve && space->discard && space->reserve(space->publisher, page))
+        request.staged = true;
     space->next_id = id;
     *call = (gaddr_call_t){.pending = request, .deadline = deadline,
                           .requested_master_epoch = expected->master_epoch};
@@ -405,6 +412,8 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
             call->send_pending = true;
             defer(space, &call->pending, now);
         } else if (status != WILL_OK) {
+            if (request.staged)
+                space->discard(space->publisher, page);
             return status;
         }
     }
@@ -426,6 +435,26 @@ void will_gaddr_publication_check(will_gaddr_space_t *space,
     space->published = check;
     space->publisher = ctx;
 }
+void will_gaddr_staging(will_gaddr_space_t *s, bool (*reserve)(void *, uint8_t),
+                        void (*discard)(void *, uint8_t)) {
+    s->reserve = reserve;
+    s->discard = discard;
+}
+
+bool will_gaddr_staged(const will_gaddr_space_t *s, const uint8_t *p) {
+    uint32_t id = will_read_le(p + 23, 4);
+    const gaddr_call_t *call = &s->calls[id % GADDR_CALLS];
+    const page_request_t *r = &call->pending;
+    const will_member_view_t *v = will_txn_view(s->txn);
+    return call->done && !call->completed && !call->send_pending && r->staged &&
+           will_wcp_service_now_ms(s->net, s->now) < call->deadline &&
+           call->requested_master_epoch == v->epoch[v->leader.leader_id] &&
+           r->id == id && r->view == will_read_le(p, 4) && r->view == v->version &&
+           r->page == p[8] && p[9] == s->local && p[22] == s->local &&
+           r->generation == will_read_le(p + 4, 4) &&
+           r->ownership == will_read_le(p + 10, 4) && r->bytes == will_read_le(p + 14, 4);
+}
+
 uint64_t will_gaddr_queue_wait(const will_gaddr_space_t *space) {
     return space->queue_wait;
 }

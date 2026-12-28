@@ -32,7 +32,7 @@ if(WCP_SANITIZE)
 endif()
 enable_testing()
 foreach(scenario
-        distributed_alloc direct_reorder direct_vote direct_fence direct_batch_gate
+        distributed_alloc staged_move direct_reorder direct_vote direct_fence direct_batch_gate
         profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
         serial_single_fetch serial_single_move serial_pressure serial_runtime_pressure
         wdsm_parallel wdsm_pressure wdsm_runtime_pressure fetch_pressure fetch_backpressure txn_fanout gaddr_pressure

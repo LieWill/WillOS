@@ -35,6 +35,8 @@ static void test_wdsm_parallel(void) {
                               sizeof(expected[i])) == WILL_OK);
     }
 
+    will_wdsm_trace_enable(source->memory, true);
+    will_wdsm_trace_enable(target->memory, true);
     wdsm_result_t move[2] = {0};
     address_result_t fetch[2] = {0};
     drop_forever = WILL_WCP_MOVE_READY;
@@ -78,6 +80,24 @@ static void test_wdsm_parallel(void) {
         assert(move[i].calls == 1 && move[i].status == WILL_OK);
         assert(will_mem_read(target->memory, refs[i], 0, received, sizeof(received)) == WILL_OK);
         assert(!memcmp(received, expected[i], sizeof(received)));
+    }
+    will_wdsm_trace_t src_trace[2], dst_trace[2];
+    assert(will_wdsm_trace_read(source->memory, src_trace, 2) == 2);
+    assert(will_wdsm_trace_read(target->memory, dst_trace, 2) == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        const unsigned source_events = (1u << WILL_WDSM_TRACE_PREPARE) |
+            (1u << WILL_WDSM_TRACE_AUTH) | (1u << WILL_WDSM_TRACE_DATA) |
+            (1u << WILL_WDSM_TRACE_FINISH);
+        const unsigned target_events = (1u << WILL_WDSM_TRACE_PREPARE) |
+            (1u << WILL_WDSM_TRACE_DATA) | (1u << WILL_WDSM_TRACE_READY) |
+            (1u << WILL_WDSM_TRACE_FINISH);
+        unsigned j = dst_trace[0].page == src_trace[i].page ? 0 : 1;
+        assert(src_trace[i].sequence == dst_trace[j].sequence);
+        assert(src_trace[i].page == dst_trace[j].page);
+        assert((src_trace[i].valid & source_events) == source_events);
+        assert((dst_trace[j].valid & target_events) == target_events);
+        assert(src_trace[i].at_ms[WILL_WDSM_TRACE_PREPARE] <= src_trace[i].at_ms[WILL_WDSM_TRACE_DATA]);
+        assert(dst_trace[j].at_ms[WILL_WDSM_TRACE_DATA] <= dst_trace[j].at_ms[WILL_WDSM_TRACE_FINISH]);
     }
     will_wdsm_stats(source->memory, &stats);
     assert(stats.migration_count == 2 && stats.max_migration_ms > 0);

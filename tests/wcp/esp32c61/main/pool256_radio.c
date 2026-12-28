@@ -30,10 +30,13 @@ static will_mem_ref_t ref(unsigned i) {
 static void finish(probe_t *p, bool pass, int why) {
     if (p->finished) return;
     p->finished = true;
-    printf("pool256,result,%u,%s,phase=%u,index=%u,reason=%d,min_internal=%u,min_psram=%u\n",
+    printf("pool256,result,%u,%s,phase=%u,index=%u,reason=%d,min_internal=%u,min_psram=%u,largest_internal=%u,largest_psram=%u,stack=%u\n",
            p->id, pass ? "PASS" : "FAIL", p->phase, p->index, why,
            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+           (unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
 
 static uint8_t pattern(unsigned page, unsigned i, bool inverted) {

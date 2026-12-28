@@ -38,7 +38,7 @@ struct txn_slot {
     uint8_t page, voters, votes, prepare_pending, notify_pending, peer_cursor, batch_decisions;
     bool vote_pending;
     uint8_t prepare_body[27];
-    bool staged, failed, direct;
+    bool staged, failed, direct, combined;
 };
 struct will_txn {
     will_wcp_t *net;

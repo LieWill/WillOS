@@ -45,5 +45,7 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *);
 #ifdef ESP_PLATFORM
 will_status_t will_wcode_wcp_page_pull(void *, const will_code_page_t *,
                                       unsigned offset, void *, unsigned length);
+/* Query peer limits on the network owner task; may block the caller. */
+unsigned will_wcode_wcp_page_batch_blocking(void *, const will_code_page_t *);
 #endif
 #endif

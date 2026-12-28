@@ -99,6 +99,11 @@ will_wcp_status_t will_txn_begin(will_txn_t *, will_page_id_t resource, uint8_t 
 will_wcp_status_t will_txn_request(will_txn_t *, will_page_id_t page, uint8_t owner,
     uint32_t generation, uint32_t ownership, uint32_t bytes, uint32_t timeout_ms,
     uint8_t requester, uint32_t request_id);
+enum { WILL_TXN_PREPARE_BYTES = 27 };
+will_wcp_status_t will_txn_staged_request(will_txn_t *, will_page_id_t, uint8_t,
+    uint32_t, uint32_t, uint32_t, uint32_t, uint8_t, uint32_t);
+bool will_txn_combined(will_txn_t *, uint32_t sequence, uint8_t *body);
+bool will_txn_receive_prepare(will_txn_t *, const will_wcp_message_t *);
 bool will_txn_committed(const will_txn_t *, uint8_t requester, uint32_t id,
                         will_page_id_t page, uint32_t view);
 uint64_t will_txn_deadline(const will_txn_t *);

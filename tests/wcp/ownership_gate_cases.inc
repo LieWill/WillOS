@@ -130,3 +130,56 @@ static void test_direct_vote(bool reorder) {
     assert(!transfers && source_prepares);
     check_object(ref, 3, 2, data, sizeof(data));
 }
+
+/* The requester can time out before its combined copy arrives. Once voted,
+ * however, only a decision can release staging. Neither case may publish. */
+static void test_staged_move(void) {
+    master = 1;
+    size = 2;
+    wide = true;
+    managed_page = 4096;
+    managed_node(1, 1);
+    managed_node(2, 1);
+    advance(900);
+    will_wdsm_memory_t *a = nodes[1].memory, *b = nodes[2].memory;
+    will_mem_ref_t ref;
+    wdsm_result_t r = {0};
+    uint8_t data[4096], out[4096];
+    memset(data, 0x5e, sizeof(data));
+    assert(will_mem_alloc(a, sizeof(data), &ref, 500, wdsm_done, &r) == WILL_OK);
+    advance(300);
+    assert(r.calls == 1 && r.status == WILL_OK);
+    assert(will_mem_write(a, ref, 0, data, sizeof(data)) == WILL_OK);
+
+    const unsigned blocked_types[] = {WILL_WCP_MOVE_PREPARED, WILL_WCP_VOTE,
+                                      WILL_WCP_MOVE_READY};
+    for (unsigned i = 0; i < 3; ++i) {
+        r = (wdsm_result_t){0};
+        drop_forever = blocked_types[i];
+        unsigned before = combined_frames;
+        assert(will_mem_acquire(b, ref, 150, wdsm_done, &r) == WILL_OK);
+        will_wdsm_stats_t stats;
+        will_wdsm_stats(b, &stats);
+        assert(stats.allocated_pages == 1);
+        advance(70);
+        assert(!r.calls && combined_frames > before);
+        assert(will_mem_write(a, ref, 0, data, 1) != WILL_OK);
+        assert(will_mem_write(b, ref, 0, data, 1) != WILL_OK);
+        advance(450);
+        drop_forever = 0;
+        assert(r.calls == 1 && r.status != WILL_OK);
+        will_wdsm_stats(b, &stats);
+        assert(!stats.allocated_pages);
+        assert(will_mem_read(a, ref, 0, out, sizeof(out)) == WILL_OK);
+        assert(!memcmp(data, out, sizeof(data)));
+    }
+    r = (wdsm_result_t){0};
+    duplicate_type = WILL_WCP_MOVE_PREPARED;
+    delay_fragment = 0;
+    assert(will_mem_acquire(b, ref, 600, wdsm_done, &r) == WILL_OK);
+    advance(800);
+    assert(r.calls == 1 && r.status == WILL_OK);
+    assert(will_mem_read(b, ref, 0, out, sizeof(out)) == WILL_OK);
+    assert(!memcmp(data, out, sizeof(data)));
+    assert(will_mem_write(a, ref, 0, data, 1) != WILL_OK);
+}

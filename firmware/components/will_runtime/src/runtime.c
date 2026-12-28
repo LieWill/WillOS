@@ -512,6 +512,14 @@ will_wcp_status_t will_runtime_code(will_runtime_t *runtime,
     return will_wcode_wcp_get(runtime->code, id, block, timeout, done, ctx);
 }
 
+unsigned will_runtime_page_pull_batch(void *ctx, const will_code_page_t *p) {
+#ifdef ESP_PLATFORM
+    will_runtime_t *r = ctx;
+    return r && !r->stopping ? will_wcode_wcp_page_batch_blocking(r->code, p) : 0;
+#else
+    return p ? will_runtime_page_batch(ctx, p->unit.provider) : 0;
+#endif
+}
 unsigned will_runtime_page_batch(will_runtime_t *r, uint8_t peer) {
     return will_wcode_wcp_page_batch(r ? r->code : NULL, peer);
 }

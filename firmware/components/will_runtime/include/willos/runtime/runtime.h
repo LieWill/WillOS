@@ -92,6 +92,8 @@ will_status_t will_runtime_page_pull(void *, const will_code_page_t *, unsigned,
                                      void *, unsigned);
 #endif
 unsigned will_runtime_page_batch(will_runtime_t *, uint8_t);
+/* Adapter for will_wcode_start_with_batch. */
+unsigned will_runtime_page_pull_batch(void *, const will_code_page_t *);
 will_wcp_status_t will_runtime_page_request(will_runtime_t *,
                                             const will_code_page_t *, unsigned,
                                             unsigned, uint32_t,

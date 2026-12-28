@@ -18,6 +18,21 @@ typedef struct {
 
 void will_wdsm_stats(const will_wdsm_memory_t *, will_wdsm_stats_t *);
 
+/* Optional owner-task trace, timestamps are local monotonic milliseconds.
+ * valid bits distinguish an event at time zero from an event not observed.
+ * Records are bounded and oldest records can be overwritten. */
+enum { WILL_WDSM_TRACE_PREPARE, WILL_WDSM_TRACE_AUTH, WILL_WDSM_TRACE_DATA,
+       WILL_WDSM_TRACE_READY, WILL_WDSM_TRACE_FINISH, WILL_WDSM_TRACE_EVENTS };
+enum { WILL_WDSM_TRACE_CAPACITY = 16 };
+typedef struct {
+    uint32_t sequence;
+    uint8_t page, valid;
+    uint64_t at_ms[WILL_WDSM_TRACE_EVENTS];
+} will_wdsm_trace_t;
+void will_wdsm_trace_enable(will_wdsm_memory_t *, bool enabled);
+size_t will_wdsm_trace_read(const will_wdsm_memory_t *, will_wdsm_trace_t *, size_t capacity);
+
+
 /* One managed object per page. Pass this reference by value between nodes.
  * The allocation generation stays fixed across moves. Address alone cannot
  * distinguish a freed object from a later allocation at the same address. */

@@ -10,7 +10,7 @@
 #include <stdio.h>
 #include <string.h>
 
-enum { BASE = 0x10000000, SIZE = 4096, N = 10, PAGE = 32, FLAG = 33 };
+enum { BASE = 0x10000000, SIZE = 4096, N = 200, PAGE = 32, FLAG = 33 };
 static const will_mem_ref_t ref = {BASE + PAGE * SIZE, 1};
 static const will_code_page_t image = {
     .unit = {.id = 7, .version = 1, .abi = 1, .provider = 2,
@@ -26,22 +26,49 @@ static atomic_int loaded;
 static int64_t sent;
 static will_mem_ref_t allocated;
 static unsigned allocated_count;
-static uint64_t start;
-static will_wcp_stats_t baseline;
+static uint64_t start, last_diag;
+static will_wcp_stats_t baseline, txn;
+enum { TRACE_SLOTS = 512 };
+static will_wdsm_trace_t *traces;
+static unsigned trace_count;
+static void trace_collect(void) {
+    will_wdsm_trace_t tmp[WILL_WDSM_TRACE_CAPACITY];
+    size_t n = will_wdsm_trace_read(will_runtime_memory(rt), tmp, WILL_WDSM_TRACE_CAPACITY);
+    for (size_t i=0; i<n; ++i) {
+        unsigned j = (tmp[i].sequence + tmp[i].page) % TRACE_SLOTS;
+        while (traces[j].valid && (traces[j].sequence != tmp[i].sequence || traces[j].page != tmp[i].page))
+            j = (j + 1) % TRACE_SLOTS;
+        if (!traces[j].valid) ++trace_count;
+        traces[j] = tmp[i];
+    }
+}
+static int64_t timings[100];
+static unsigned records;
 
 static void finish(int reason) {
     if (finished) return;
     finished = true;
+    trace_collect();
+    for (unsigned i=0; i<TRACE_SLOTS; ++i) {
+        will_wdsm_trace_t *t=&traces[i];
+        if (!t->valid) continue;
+        printf("perf,trace,%u,%u,%u,%u,%llu,%llu,%llu,%llu,%llu\n", id, (unsigned)t->sequence, (unsigned)t->page, (unsigned)t->valid,
+            (unsigned long long)t->at_ms[0], (unsigned long long)t->at_ms[1], (unsigned long long)t->at_ms[2],
+            (unsigned long long)t->at_ms[3], (unsigned long long)t->at_ms[4]);
+    }
     will_wcp_stats_t s;
     will_wcp_stats(will_runtime_transport(rt), &s);
-    printf("perf,result,%u,%s,reason=%d,tx=%llu,rx=%llu,retries=%llu,mac_failed=%llu,min_internal=%u,min_psram=%u\n",
+    printf("perf,result,%u,%s,reason=%d,tx=%llu,rx=%llu,retries=%llu,mac_failed=%llu,min_internal=%u,min_psram=%u,largest_internal=%u,largest_psram=%u,stack=%u\n",
            id, reason ? "FAIL" : "PASS", reason,
            (unsigned long long)(s.tx_frames - baseline.tx_frames),
            (unsigned long long)(s.rx_frames - baseline.rx_frames),
            (unsigned long long)(s.retries - baseline.retries),
            (unsigned long long)(s.mac_failed - baseline.mac_failed),
            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
-           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
+           (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+           (unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
 
 static bool map_rx(void *ctx, unsigned offset, uintptr_t va) {
@@ -79,7 +106,9 @@ static will_status_t pull(void *ctx, const will_code_page_t *page, unsigned off,
     return rc;
 }
 
-static int code_bench(void) {
+static int code_bench_once(unsigned iteration) {
+    (void)iteration;
+    pulls = 0; radio_us = 0;
     will_port_store_t store;
     will_code_backend_t io;
     if (!will_wcode_flash_backend(&store, &io) ||
@@ -94,8 +123,10 @@ static int code_bench(void) {
         will_code_space_t *space = will_wcode_open(&manifest, io);
         if (!space) return -11;
         int64_t opened = esp_timer_get_time();
+        unsigned batch = pass ? 4096 : will_runtime_page_pull_batch(rt, &image);
+        if (!batch) { will_wcode_close(space); return -20; }
         will_status_t rc = will_wcode_acquire_page(space, WILL_CODE_BASE,
-                                                  pass ? NULL : pull, rt, 4096);
+                                                  pass ? NULL : pull, rt, batch);
         int64_t ready = esp_timer_get_time();
         if (rc != WILL_OK) {
             printf("perf,acquire_error,%d,pulls=%u\n", rc, pulls);
@@ -109,8 +140,11 @@ static int code_bench(void) {
                (unsigned long long)s.flash_hits, (unsigned long long)s.recovered,
                (unsigned long long)s.writes, (unsigned long long)s.erases);
         if (!pass) {
-            printf("perf,radio,pulls=%u,us=%lld\n", pulls, (long long)radio_us);
-            if (pulls != 16 || s.downloads != 1 || s.bytes != WILL_CODE_SIZE) return -14;
+            printf("perf,code_stages,pull=%llu,erase=%llu,write=%llu,verify=%llu,commit=%llu,map=%llu\n",
+                (unsigned long long)s.pull_us, (unsigned long long)s.erase_us, (unsigned long long)s.write_us,
+                (unsigned long long)s.verify_us, (unsigned long long)s.commit_us, (unsigned long long)s.map_us);
+            printf("perf,radio,pulls=%u,us=%lld,batch=%u\n", pulls, (long long)radio_us, batch);
+            if (pulls != (WILL_CODE_SIZE + batch - 1) / batch || s.downloads != 1 || s.bytes != WILL_CODE_SIZE) return -14;
         } else {
             if (s.recovered != 1 || s.flash_hits != 1 || s.downloads || s.writes) return -15;
             unsigned sum = 0;
@@ -126,6 +160,14 @@ static int code_bench(void) {
             printf("perf,hot,calls=1000,us=%lld,hits=1000\n", (long long)elapsed);
         }
         if (will_wcode_close(space)) return -19;
+    }
+    return 1;
+}
+
+static int code_bench(void) {
+    for (unsigned i = 0; i < 5; ++i) {
+        int rc = code_bench_once(i);
+        if (rc != 1) return rc;
     }
     return 1;
 }
@@ -180,23 +222,48 @@ static void moved(will_status_t status, will_page_id_t page, void *ctx) {
     if (page == FLAG && id == 1 && atomic_load(&loaded) == 1) { finish(0); return; }
     if (page != PAGE || will_mem_read(will_runtime_memory(rt), ref, 0, buf, SIZE) ||
         !check(SIZE)) { finish(-6); return; }
-    printf("perf,move,%u,%lld\n", id, (long long)us);
+    will_wcp_stats_t current;
+    will_wcp_stats(will_runtime_transport(rt), &current);
+    if (records < 100) timings[records++] = us;
+    printf("perf,move,%u,%lld,retries=%llu,fast=%llu,q0=%llu,q1=%llu,q2=%llu,mac_ok=%llu,mac_fail=%llu,fragment_retries=%llu,busy_windows=%llu\n", id, (long long)us,
+           (unsigned long long)(current.retries-txn.retries), (unsigned long long)(current.fast_retries-txn.fast_retries),
+           (unsigned long long)(current.queue_wait_ms[0]-txn.queue_wait_ms[0]), (unsigned long long)(current.queue_wait_ms[1]-txn.queue_wait_ms[1]), (unsigned long long)(current.queue_wait_ms[2]-txn.queue_wait_ms[2]),
+           (unsigned long long)(current.mac_ok-txn.mac_ok), (unsigned long long)(current.mac_failed-txn.mac_failed),
+           (unsigned long long)(current.fragment_retries-txn.fragment_retries), (unsigned long long)(current.busy_windows-txn.busy_windows));
     ++moves;
 }
 
 static void tick(will_wcp_t *net, uint64_t now, void *ctx) {
     (void)ctx;
     will_runtime_update(rt, now);
+    trace_collect();
     if (finished) return;
     if (!start) { start = now; will_wcp_stats(net, &baseline); }
-    if (now - start > 60000) { finish(-7); return; }
-    if (pending || will_runtime_state(rt) != WILL_RUNTIME_ACTIVE) return;
+    if (now - start > 600000) { finish(-7); return; }
+    if (will_runtime_state(rt) != WILL_RUNTIME_ACTIVE) {
+        if (now - last_diag >= 5000) {
+            will_wcp_node_status_t peer = {0};
+            will_wcp_stats_t stats;
+            will_wcp_node_status(net, 3-id, &peer);
+            will_wcp_stats(net, &stats);
+            printf("perf,join,%u,state=%u,online=%u,clock=%u,rx=%llu,tx=%llu,invalid=%llu,auth=%llu,mac_failed=%llu\n",
+                id, (unsigned)will_runtime_state(rt), (unsigned)peer.online, (unsigned)peer.clock_valid,
+                (unsigned long long)stats.rx_frames, (unsigned long long)stats.tx_frames,
+                (unsigned long long)stats.invalid, (unsigned long long)stats.auth_failed,
+                (unsigned long long)stats.mac_failed);
+            last_diag = now;
+        }
+        if (now - start > 60000) finish(-21);
+        return;
+    }
+    if (pending) return;
     will_wdsm_memory_t *m = will_runtime_memory(rt);
     will_page_entry_t e, flag;
     will_gaddr_space_t *dir = will_runtime_addresses(rt);
     if (will_gaddr_query(dir, PAGE, &e) || will_gaddr_query(dir, FLAG, &flag)) return;
     pending = true;
     sent = esp_timer_get_time();
+    will_wcp_stats(net, &txn);
     will_status_t rc;
     if (id == 2 && allocated_count < 2) {
         rc = will_mem_alloc(m, allocated_count ? 1 : SIZE, &allocated, 5000, alloc_done, NULL);
@@ -238,7 +305,7 @@ void bench_runtime(const bench_profile_t *profile) {
     id = profile->wcp.local_id;
     will_runtime_code_t blob = {.id = 7, .size = WILL_CODE_SIZE};
     if (id == 2) {
-        // RV32 addi a0,a0,1; ret. The remaining bytes exercise all 16 pulls.
+        // RV32 addi a0,a0,1; ret. The remaining bytes exercise the entire negotiated page transfer.
         uint32_t *words = heap_caps_malloc(WILL_CODE_SIZE, MALLOC_CAP_SPIRAM);
         if (!words) { puts("perf,FAIL,image"); return; }
         for (unsigned i = 0; i < WILL_CODE_SIZE / 4; ++i) words[i] = 0x00000013;
@@ -253,6 +320,9 @@ void bench_runtime(const bench_profile_t *profile) {
     };
     if (profile->master != 1 || profile->roster != 3 || !profile->wcp.secure ||
         !(rt = will_runtime_open(&config))) { puts("perf,FAIL,open"); return; }
+    traces = heap_caps_calloc(TRACE_SLOTS, sizeof(*traces), MALLOC_CAP_SPIRAM);
+    if (!traces) { puts("perf,FAIL,traces"); return; }
+    will_wdsm_trace_enable(will_runtime_memory(rt), true);
     printf("perf,start,%u\n", id);
     while (will_wcp_espnow_step(will_runtime_transport(rt), tick, NULL)) {}
     finish(-9);

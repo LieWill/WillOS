@@ -35,6 +35,8 @@ typedef struct {
 typedef struct {
     uint64_t faults, mapping_hits, flash_hits, downloads, bytes, corrupt,
         evictions, unmaps, recovered, writes, erases;
+    /* Cumulative wall-clock time for cold-install phases, in microseconds. */
+    uint64_t pull_us, erase_us, write_us, verify_us, commit_us, map_us;
 } will_code_stats_t;
 typedef struct will_code_space will_code_space_t;
 /* Single loader task owns all calls. Manifest and backend context are borrowed.
