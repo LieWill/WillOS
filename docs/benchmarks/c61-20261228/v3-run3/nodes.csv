@@ -1,0 +1,3 @@
+node,tx,rx,retries,fast,fragment,mac_failed,dropped,auth_failed,ctrl_wait_ms,data_wait_ms,feedback_late,avoided,min_heap,largest,min_psram,stack,loader_stack
+1,2239,2454,64,0,27,0,0,0,646,342,31,0,55048,73728,848284,4688,8456
+2,2454,2238,268,0,193,0,0,0,1668,897,139,0,70868,77824,808696,4992,0

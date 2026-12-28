@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "idf": "v6.1.1-dirty",
+  "count": 100,
+  "warm": 3,
+  "cold": 5,
+  "channel": 6,
+  "master": 1,
+  "frame": 1470
+}
