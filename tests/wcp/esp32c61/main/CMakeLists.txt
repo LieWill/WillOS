@@ -7,4 +7,4 @@ elseif(CONFIG_WILL_TEST_PERF)
     set(runtime_probe "perf_radio.c")
 endif()
 idf_component_register(SRCS "bench_main.c" "bench_ip.c" "bench_profile.c" "selftest.c" "cluster.c" "${runtime_probe}"
-    INCLUDE_DIRS "." PRIV_REQUIRES esp_mm will_wcode will_mmu will_wdsm will_net will_rpc will_runtime mbedtls esp_wifi esp_event esp_netif esp_timer nvs_flash lwip)
+    INCLUDE_DIRS "." PRIV_REQUIRES esp_mm spi_flash will_wcode will_mmu will_wdsm will_net will_rpc will_runtime will_telemetry mbedtls esp_wifi esp_event esp_netif esp_timer nvs_flash lwip)

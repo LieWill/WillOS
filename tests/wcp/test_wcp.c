@@ -2137,6 +2137,11 @@ static void test_runtime(void) {
     assert(sample.tx_frames && sample.rpc_ok >= 6 && !sample.storage_failed);
     int written = will_telemetry_csv(csv, sizeof(csv), now, &sample);
     assert(written > 0 && written < (int)sizeof(csv) && !strncmp(csv, "will_v2,", 8));
+    will_telemetry_extended_t ext;
+    assert(will_telemetry_sample_extended(nodes[1].runtime, &ext));
+    assert(ext.base.tx_frames == ext.net.tx_frames &&
+           ext.state == WILL_RUNTIME_ACTIVE && ext.owner.calls);
+
     duplicate_type = 0;
     isolated = 2;
     advance(650);
@@ -2184,6 +2189,7 @@ void test_pma_transport(void);
 #include "txn_batch_cases.inc"
 #include "fetch_batch_cases.inc"
 #include "rpc_round_cases.inc"
+#include "network_guard_cases.inc"
 void test_radio_drain(void);
 void test_ack_batch(void);
 int main(int argc, char **argv) {
@@ -2246,6 +2252,11 @@ int main(int argc, char **argv) {
         test_view_diff();
     else if (!strcmp(argv[1], "runtime_replay_ready"))
         test_runtime_replay_ready();
+    else if (!strcmp(argv[1], "network_guard_on") ||
+             !strcmp(argv[1], "network_guard_off"))
+        test_network_guard(!strcmp(argv[1], "network_guard_on"));
+    else if (!strcmp(argv[1], "access_intent"))
+        test_access_intent();
     else if (!strcmp(argv[1], "txn_store"))
         test_txn_store();
     else if (!strcmp(argv[1], "txn_store_fault"))

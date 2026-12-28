@@ -3,6 +3,8 @@
 #include <string.h>
 #ifdef ESP_PLATFORM
 #include "esp_rom_crc.h"
+#include "esp_heap_caps.h"
+#include "esp_memory_utils.h"
 #include "esp_timer.h"
 #include "willos/idf_crypto.h"
 #else
@@ -40,6 +42,12 @@ struct will_code_space {
     uint32_t preferred;
     uint64_t clock;
     will_code_stats_t stats;
+    will_code_write_options_t options;
+    uint8_t *bounce;
+    uint16_t durable_used; /* Before manifest filtering or digest rejection. */
+    bool durable_known, preerase_active, preerase_attempted;
+    uint8_t preerase_slot, preerase_progress;
+    uint32_t preerase_seq;
     uint8_t buffer[8192];
 };
 static uint64_t now_us(void) {
@@ -150,8 +158,10 @@ will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
             idx.crc == checksum(&idx))
             s->index = idx;
     }
+    s->durable_known = true;
     for (unsigned i = 0; i < N; i++) {
         record_t *r = s->index.slot + i;
+        if (r->id) s->durable_used |= UINT16_C(1) << i;
         if (!matches(r, will_wcode_lookup(m, r->base)))
             r->id = 0;
         else {
@@ -252,8 +262,74 @@ static bool detach(will_code_space_t *s, unsigned i) {
     s->stats.unmaps++;
     return true;
 }
+void will_wcode_preerase_discard(will_code_space_t *s) {
+    if (!s || !s->preerase_active) return;
+    s->preerase_active = false;
+    s->preerase_progress = 0;
+    s->stats.preerase_discarded++;
+}
+static bool durable_free(const will_code_space_t *s, unsigned i) {
+    return s->durable_known && i < N && !(s->durable_used & (UINT16_C(1) << i)) &&
+           !s->index.slot[i].id && !s->live[i].pins && !s->live[i].mapped;
+}
+static bool preerase_matches(const will_code_space_t *s, unsigned i) {
+    return s->preerase_active && s->preerase_seq == s->index.seq &&
+           s->preerase_slot == i && durable_free(s, i);
+}
+will_status_t will_wcode_configure_io(will_code_space_t *s,
+                                     const will_code_write_options_t *options) {
+    if (!s) return WILL_ERR_INVALID;
+    will_code_write_options_t next = options ? *options : (will_code_write_options_t){0};
+    if ((next.write_quantum & 3u) || next.write_quantum > sizeof s->buffer ||
+        (next.bounce_bytes & 3u) || next.bounce_bytes > 1024)
+        return WILL_ERR_INVALID;
+    if (!next.preerase) will_wcode_preerase_discard(s);
+    s->options = next;
+    return WILL_OK;
+}
+will_status_t will_wcode_preerase_step(will_code_space_t *s, bool demand,
+                                      bool idle, bool pressure) {
+    if (!s) return WILL_ERR_INVALID;
+    if (!demand || !s->options.preerase) {
+        will_wcode_preerase_discard(s);
+        return WILL_ERR_BUSY;
+    }
+    if (!idle || pressure || !s->durable_known) return WILL_ERR_BUSY;
+    if (s->preerase_active && !preerase_matches(s, s->preerase_slot))
+        will_wcode_preerase_discard(s);
+    if (!s->preerase_active) {
+        /* One attempt per accepted index sequence, including failures. */
+        if (s->preerase_attempted) return WILL_ERR_BUSY;
+        int target = -1;
+        for (unsigned i = 0; i < N; ++i)
+            if (durable_free(s, i) && (target < 0 ||
+                s->index.slot[i].wear < s->index.slot[target].wear))
+                target = i;
+        if (target < 0) return WILL_ERR_NO_SPACE;
+        s->preerase_active = s->preerase_attempted = true;
+        s->preerase_seq = s->index.seq;
+        s->preerase_slot = target;
+        s->preerase_progress = 0;
+    }
+    if (s->preerase_progress == PAGE / SECTOR) return WILL_ERR_BUSY;
+    unsigned offset = (s->preerase_slot + 1u) * PAGE +
+                      s->preerase_progress * SECTOR;
+    uint64_t start = now_us();
+    bool ok = s->io.erase(s->io.ctx, offset, SECTOR);
+    s->stats.preerase_us += now_us() - start;
+    if (!ok) {
+        s->stats.preerase_failed++;
+        will_wcode_preerase_discard(s);
+        return WILL_ERR_IO;
+    }
+    s->stats.preerase_units++;
+    if (++s->preerase_progress == PAGE / SECTOR)
+        s->stats.preerase_prepared++;
+    return WILL_OK;
+}
 static bool commit(will_code_space_t *s, index_t *next) {
-    if (next->seq == UINT32_MAX)
+    will_wcode_preerase_discard(s);
+    if (!s->durable_known || next->seq == UINT32_MAX)
         return false;
     next->magic = MAGIC;
     unsigned at = (++next->seq % 16) * SECTOR;
@@ -261,9 +337,17 @@ static bool commit(will_code_space_t *s, index_t *next) {
     will_code_backend_t *b = &s->io;
     if (!b->erase(b->ctx, at, SECTOR) ||
         !b->write(b->ctx, at, next, offsetof(index_t, crc)) ||
-        !b->write(b->ctx, at + offsetof(index_t, crc), &next->crc, 4))
+        !b->write(b->ctx, at + offsetof(index_t, crc), &next->crc, 4)) {
+        /* A failing backend may have persisted a partial or full CRC.
+         * Fence mutation until reopen chooses the actual durable index. */
+        s->durable_known = false;
         return false;
+    }
     s->index = *next;
+    s->durable_used = 0;
+    for (unsigned i = 0; i < N; ++i)
+        if (next->slot[i].id) s->durable_used |= UINT16_C(1) << i;
+    s->preerase_attempted = false;
     return true;
 }
 static void touch(will_code_space_t *s, unsigned i, bool repeat) {
@@ -293,14 +377,168 @@ static unsigned rank_slot(const will_code_space_t *s, unsigned i) {
     unsigned page = (s->index.slot[i].base - WILL_CODE_BASE) / PAGE;
     return 2 * ((s->preferred >> page) & 1u) + s->live[i].hot;
 }
+/* Flash mutation happens only on the loader task. Each accepted begin
+ * is drained before its buffer can be reused or released. */
+static bool erase_data(will_code_space_t *s, unsigned base) {
+    unsigned slot = base / PAGE - 1u;
+    if (preerase_matches(s, slot) && s->preerase_progress == PAGE / SECTOR) {
+        s->preerase_active = false;
+        s->preerase_progress = 0;
+        s->stats.preerase_used++;
+        return true;
+    }
+    will_wcode_preerase_discard(s);
+    uint64_t started = now_us();
+    bool ok = s->io.erase(s->io.ctx, base, PAGE);
+    s->stats.erase_us += now_us() - started;
+    if (ok) s->stats.erases++;
+    return ok;
+}
+static void begin_bounce(will_code_space_t *s) {
+    if (!s->options.bounce_bytes) return;
+#ifdef ESP_PLATFORM
+    if (esp_ptr_in_dram(s->buffer)) return;
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    unsigned n = s->options.bounce_bytes;
+    /* Preserve critical internal reserves, including the largest block. */
+    if (heap_caps_get_free_size(caps) >= n + 4096 &&
+        heap_caps_get_largest_free_block(caps) >= n + 4096)
+        s->bounce = heap_caps_malloc(n, caps);
+    if (s->bounce && (!esp_ptr_in_dram(s->bounce) || ((uintptr_t)s->bounce & 3u))) {
+        free(s->bounce);
+        s->bounce = NULL;
+    }
+#else
+    s->bounce = malloc(s->options.bounce_bytes);
+#endif
+    if (!s->bounce) s->stats.bounce_fallbacks++;
+}
+static bool write_data(will_code_space_t *s, unsigned position,
+                       const uint8_t *buf, unsigned length) {
+    while (length) {
+        unsigned n = length;
+        if (s->options.write_quantum) {
+            unsigned room = s->options.write_quantum -
+                            position % s->options.write_quantum;
+            if (n > room) n = room;
+        }
+        const uint8_t *source = buf;
+        if (s->bounce) {
+            if (n > s->options.bounce_bytes) n = s->options.bounce_bytes;
+            memcpy(s->bounce, buf, n);
+            s->stats.bounce_bytes += n;
+            source = s->bounce;
+        }
+        s->stats.program_calls++;
+        s->stats.program_bytes += n;
+#ifdef ESP_PLATFORM
+        if (esp_ptr_in_dram(source)) s->stats.program_internal_bytes += n;
+        else if (esp_ptr_external_ram(source)) s->stats.program_external_bytes += n;
+        else
+#endif
+            s->stats.program_unknown_bytes += n;
+        uint64_t started = now_us();
+        bool ok = s->io.write(s->io.ctx, position, source, n);
+        uint64_t elapsed = now_us() - started;
+        s->stats.program_us += elapsed;
+        s->stats.write_us += elapsed;
+        if (!ok) return false;
+        s->stats.writes++;
+        position += n;
+        buf += n;
+        length -= n;
+    }
+    return true;
+}
+typedef struct { uint64_t started, accepted; } pull_time_t;
+static will_status_t begin_pull(will_code_space_t *s,
+                                const will_code_pull_async_t *a, void *ctx,
+                                const will_code_page_t *p, unsigned offset,
+                                uint8_t *dst, unsigned n, pull_time_t *t) {
+    t->started = now_us();
+    will_status_t rc = a->begin(ctx, p, offset, dst, n);
+    t->accepted = now_us();
+    s->stats.pull_wait_us += t->accepted - t->started;
+    if (rc) s->stats.pull_us += t->accepted - t->started;
+    return rc;
+}
+static will_status_t finish_pull(will_code_space_t *s,
+                                 const will_code_pull_async_t *a, void *ctx,
+                                 unsigned n, const pull_time_t *t) {
+    uint64_t wait = now_us();
+    s->stats.pipeline_window_us += wait - t->accepted;
+    will_status_t rc = a->finish(ctx);
+    uint64_t end = now_us();
+    s->stats.pull_wait_us += end - wait;
+    s->stats.pull_us += end - t->started;
+    if (!rc) s->stats.bytes += n;
+    return rc;
+}
+static will_status_t stream_async(will_code_space_t *s, const will_code_page_t *p,
+                                 const will_code_pull_async_t *a, void *ctx,
+                                 unsigned batch, unsigned base, uint8_t *second) {
+    uint8_t *current = s->buffer;
+    /* Keep writes on the existing buffer. The extra PSRAM buffer is only
+     * a destination; copying back after finish avoids slow Flash-driver
+     * external-memory bounce writes and never races a network producer. */
+    uint8_t *next = second;
+    unsigned written = 0, received = batch, amount = batch;
+    pull_time_t t;
+    will_status_t rc = begin_pull(s, a, ctx, p, 0, current, amount, &t);
+    if (rc) return rc;
+    rc = finish_pull(s, a, ctx, amount, &t);
+    if (rc) return rc;  /* An offline miss must not consume an erase. */
+    /* Erasing the fresh 64 KiB slot can keep Flash/cache busy for longer
+     * than an RPC window. Start the next request after the erase, overlap
+     * with each data write instead. */
+    if (!erase_data(s, base)) return WILL_ERR_IO;
+    while (written < PAGE) {
+        unsigned upcoming = p->unit.byte_size - received;
+        if (upcoming > batch) upcoming = batch;
+        if (upcoming) {
+            rc = begin_pull(s, a, ctx, p, received, next, upcoming, &t);
+            if (rc) return rc;
+        }
+        unsigned length = (amount + 3u) & ~3u;
+        if (length > amount) memset(current + amount, 0, length - amount);
+        bool ok = write_data(s, base + written, current, length);
+        /* Drain even on I/O failure: the network task still owns next. */
+        if (upcoming) rc = finish_pull(s, a, ctx, upcoming, &t);
+        if (!ok) return WILL_ERR_IO;
+        if (rc) return rc;
+        written += length;
+        if (!upcoming) break;
+        received += upcoming;
+        amount = upcoming;
+        memcpy(current, next, amount);
+    }
+    /* SHA covers the entire zero-padded page, not only wire bytes. */
+    memset(current, 0, sizeof s->buffer);
+    while (written < PAGE) {
+        unsigned n = PAGE - written;
+        if (n > sizeof s->buffer) n = sizeof s->buffer;
+        if (!write_data(s, base + written, current, n)) return WILL_ERR_IO;
+        written += n;
+    }
+    return WILL_OK;
+}
+static uint8_t *pipeline_buffer(size_t bytes) {
+#ifdef ESP_PLATFORM
+    return heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    return malloc(bytes);
+#endif
+}
 static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
                              will_code_pull_t pull, void *ctx, unsigned batch,
-                             int *out) {
+                             const will_code_pull_async_t *async_pull, int *out) {
+    if (!s->durable_known) return WILL_ERR_IO;
     int target = -1, victim = -1, used = 0;
     index_t next = s->index;
     for (int i = 0; i < N; i++) {
         if (!next.slot[i].id) {
-            if (target < 0 || next.slot[i].wear < next.slot[target].wear)
+            if (durable_free(s, i) &&
+                (target < 0 || next.slot[i].wear < next.slot[target].wear))
                 target = i;
             continue;
         }
@@ -313,58 +551,67 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
              l->age < s->live[victim].age))
             victim = i;
     }
+    if (preerase_matches(s, s->preerase_slot) &&
+        s->preerase_progress == PAGE / SECTOR)
+        target = s->preerase_slot;
     if (target < 0 || (used >= N - 1 && victim < 0))
         return WILL_ERR_NO_SPACE;
-    if (!pull)
-        return WILL_ERR_OFFLINE;
     unsigned base = (target + 1) * PAGE;
-    unsigned received = 0, written = 0, pending = 0;
-    bool erased = false;
-    while (written < PAGE) {
-        if (received < p->unit.byte_size) {
-            unsigned n = p->unit.byte_size - received;
-            if (n > batch) n = batch;
-            if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
-            uint64_t started = now_us();
-            will_status_t rc = pull(ctx, p, received, s->buffer + pending, n);
-            s->stats.pull_us += now_us() - started;
-            if (rc) return rc;
-            s->stats.bytes += n;
-            received += n;
-            pending += n;
-        } else {
-            unsigned n = PAGE - written - pending;
-            if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
-            memset(s->buffer + pending, 0, n);
-            pending += n;
-        }
-        /* Fill the buffer where possible; flush before the next full pull
-         * would be split across it. Final padding fills the remaining page. */
-        unsigned remaining = p->unit.byte_size - received;
-        unsigned next = remaining < batch ? remaining : batch;
-        if (remaining && next <= sizeof s->buffer - pending)
-            continue;
-        if (!remaining && pending < sizeof s->buffer &&
-            written + pending < PAGE)
-            continue;
-        if (!erased) {
-            uint64_t started = now_us();
-            bool ok = s->io.erase(s->io.ctx, base, PAGE);
-            s->stats.erase_us += now_us() - started;
-            if (!ok) return WILL_ERR_IO;
-            s->stats.erases++;
-            erased = true;
-        }
-        unsigned n = pending & ~3u;
-        if (n) {
-            uint64_t started = now_us();
-            bool ok = s->io.write(s->io.ctx, base + written, s->buffer, n);
-            s->stats.write_us += now_us() - started;
-            if (!ok) return WILL_ERR_IO;
-            s->stats.writes++;
-            written += n;
-            pending -= n;
-            memmove(s->buffer, s->buffer + n, pending);
+    uint8_t *second = NULL;
+    if (async_pull && async_pull->begin && async_pull->finish &&
+        !(batch & 3u) && p->unit.byte_size > batch)
+        second = pipeline_buffer(sizeof s->buffer);
+    bool pipelined = second != NULL;
+    if (pipelined) {
+        will_status_t rc = stream_async(s, p, async_pull, ctx, batch, base, second);
+        free(second);
+        if (rc) return rc;
+    } else {
+        if (async_pull) s->stats.pipeline_fallbacks++;
+        if (!pull) return WILL_ERR_OFFLINE;
+        unsigned received = 0, written = 0, pending = 0;
+        bool erased = false;
+        while (written < PAGE) {
+            if (received < p->unit.byte_size) {
+                unsigned n = p->unit.byte_size - received;
+                if (n > batch) n = batch;
+                if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
+                uint64_t started = now_us();
+                will_status_t rc = pull(ctx, p, received, s->buffer + pending, n);
+                uint64_t elapsed = now_us() - started;
+                s->stats.pull_us += elapsed;
+                s->stats.pull_wait_us += elapsed;
+                if (rc) return rc;
+                s->stats.bytes += n;
+                received += n;
+                pending += n;
+            } else {
+                unsigned n = PAGE - written - pending;
+                if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
+                memset(s->buffer + pending, 0, n);
+                pending += n;
+            }
+            /* Fill the buffer where possible; flush before the next full pull
+             * would be split across it. Final padding fills the remaining page. */
+            unsigned remaining = p->unit.byte_size - received;
+            unsigned next = remaining < batch ? remaining : batch;
+            if (remaining && next <= sizeof s->buffer - pending)
+                continue;
+            if (!remaining && pending < sizeof s->buffer &&
+                written + pending < PAGE)
+                continue;
+            if (!erased) {
+                if (!erase_data(s, base)) return WILL_ERR_IO;
+                erased = true;
+            }
+            unsigned n = pending & ~3u;
+            if (n) {
+                if (!write_data(s, base + written, s->buffer, n))
+                    return WILL_ERR_IO;
+                written += n;
+                pending -= n;
+                memmove(s->buffer, s->buffer + n, pending);
+            }
         }
     }
     uint64_t started = now_us();
@@ -400,12 +647,19 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
     }
     s->live[target] = (live_t){.verified = true};
     s->stats.downloads++;
+    if (pipelined) s->stats.pipeline_pages++;
     *out = target;
     return WILL_OK;
 }
 will_status_t will_wcode_acquire_page(will_code_space_t *s, uintptr_t pc,
                                       will_code_pull_t pull, void *ctx,
                                       unsigned batch) {
+    return will_wcode_acquire_page_async(s, pc, pull, ctx, batch, NULL);
+}
+will_status_t will_wcode_acquire_page_async(will_code_space_t *s, uintptr_t pc,
+                                            will_code_pull_t pull, void *ctx,
+                                            unsigned batch,
+                                            const will_code_pull_async_t *async_pull) {
     if (!s || !batch || batch > sizeof s->buffer)
         return WILL_ERR_INVALID;
     const will_code_page_t *p = will_wcode_lookup(s->manifest, pc);
@@ -421,6 +675,7 @@ will_status_t will_wcode_acquire_page(will_code_space_t *s, uintptr_t pc,
         s->stats.verify_us += now_us() - started;
         if (!verified) {
             s->stats.corrupt++;
+            will_wcode_preerase_discard(s);
             s->index.slot[i].id = 0;
             s->live[i] = (live_t){0};
             i = N;
@@ -429,7 +684,10 @@ will_status_t will_wcode_acquire_page(will_code_space_t *s, uintptr_t pc,
     }
     bool repeat = i < N;
     if (!repeat) {
-        will_status_t rc = install(s, p, pull, ctx, batch, &i);
+        begin_bounce(s);
+        will_status_t rc = install(s, p, pull, ctx, batch, async_pull, &i);
+        free(s->bounce);
+        s->bounce = NULL;
         if (rc)
             return rc;
     }
@@ -474,6 +732,7 @@ will_status_t will_wcode_release_page(will_code_space_t *s, uintptr_t pc) {
     return WILL_ERR_INVALID;
 }
 will_status_t will_wcode_evict_page(will_code_space_t *s, uint32_t id) {
+    if (s && !s->durable_known) return WILL_ERR_IO;
     for (int i = 0; s && id && i < N; i++)
         if (s->index.slot[i].id == id) {
             if (!detach(s, i))

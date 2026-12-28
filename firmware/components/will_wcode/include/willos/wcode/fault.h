@@ -12,6 +12,12 @@ typedef unsigned (*will_code_batch_t)(void *, const will_code_page_t *);
 will_status_t will_wcode_start_with_batch(const will_code_manifest_t *,
                                           will_code_pull_t, void *,
                                           will_code_batch_t);
+/* Optional bounded receive/write pipeline. The callback pair is copied;
+ * legacy callers retain the serial pull path and PSRAM shortage falls back. */
+will_status_t will_wcode_start_with_pipeline(const will_code_manifest_t *,
+                                          will_code_pull_t, void *,
+                                          will_code_batch_t,
+                                          const will_code_pull_async_t *);
 /* Stop producers first. Only the matching pull context is detached.
  * Retry BUSY after the active execution scope exits. */
 will_status_t will_wcode_stop(void *ctx);

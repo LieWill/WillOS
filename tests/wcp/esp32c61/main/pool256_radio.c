@@ -144,6 +144,13 @@ static void tick(will_wcp_t *net, uint64_t now, void *ctx) {
             finish(p, false, -5);
             return;
         }
+        will_runtime_background_t gate;
+        bool allowed = will_runtime_background_sample(p->rt, &gate);
+        printf("pool256,background,%u,allowed=%u,reasons=%lu,internal=%lu,largest=%lu,p0=%u,control=%u,large_free=%u,rx_free=%u\n",
+               p->id,(unsigned)allowed,(unsigned long)gate.reasons,
+               (unsigned long)gate.internal_free,(unsigned long)gate.largest_internal,
+               (unsigned)gate.link.lane_depth[0],(unsigned)gate.link.control_queued,
+               (unsigned)gate.link.large_free,(unsigned)gate.link.rx_free);
         p->phase = RELEASE_ZERO;
         return;
     case RELEASE_ZERO:

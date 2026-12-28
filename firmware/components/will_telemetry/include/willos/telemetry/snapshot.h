@@ -15,3 +15,14 @@ typedef struct {
 
 bool will_telemetry_sample(const will_runtime_t *, will_telemetry_snapshot_t *);
 int will_telemetry_csv(char *, size_t, uint64_t now_ms, const will_telemetry_snapshot_t *);
+
+/* Versioned local phase snapshots. Owner task only. Full transport counters are
+ * cumulative and queue peaks are lifetime peaks, not per-operation maxima. */
+typedef struct {
+    will_telemetry_snapshot_t base;
+    will_wcp_stats_t net;
+    will_runtime_owner_stats_t owner;
+    uint64_t owner_time_ms;
+    will_runtime_state_t state;
+} will_telemetry_extended_t;
+bool will_telemetry_sample_extended(const will_runtime_t *, will_telemetry_extended_t *);

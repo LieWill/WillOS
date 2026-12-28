@@ -63,7 +63,8 @@ bool will_wcode_flash_backend(will_port_store_t *store,
     if (!store || !out || will_port_store_open("will_code", store) != ESP_OK ||
         store->partition->address % WILL_CODE_SIZE ||
         store->partition->size < 16 * WILL_CODE_SIZE ||
-        store->partition->encrypted)
+        store->partition->erase_size != 4096 ||
+        store->partition->readonly || store->partition->encrypted)
         return false;
     *out = (will_code_backend_t){.ctx = store,
                                  .read = page_read,

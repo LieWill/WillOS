@@ -12,6 +12,40 @@
 enum { P = WILL_CODE_SIZE, B = WILL_CODE_BASE };
 static unsigned char flash[16 * P], image[P];
 static int fail, calls;
+static bool fail_after_crc;
+static size_t max_data_write, write_boundary;
+static bool fail_erase, async_active, async_corrupt, assert_overlap;
+static unsigned begins, finishes, overlap_writes, overlap_erases;
+static unsigned reject_begin, reject_finish, async_offset, async_length;
+static uint8_t *async_dest;
+static will_status_t async_begin(void *c, const will_code_page_t *p,
+                                 unsigned k, void *b, unsigned n) {
+    (void)c;
+    assert(!async_active && n && n <= 8192 && k + n <= p->unit.byte_size);
+    if (++begins == reject_begin) return WILL_ERR_REJECTED;
+    async_active = true;
+    async_offset = k;
+    async_dest = b;
+    async_length = n;
+    return WILL_OK;
+}
+static will_status_t async_finish(void *c) {
+    (void)c;
+    assert(async_active);
+    async_active = false;
+    ++finishes;
+    if (finishes == reject_finish) return WILL_ERR_TIMEOUT;
+    memcpy(async_dest, image + async_offset, async_length);
+    if (async_corrupt) async_dest[0] ^= 1;
+    return WILL_OK;
+}
+static const will_code_pull_async_t asynchronous = {async_begin, async_finish};
+static void reset_async(void) {
+    assert(!async_active);
+    begins = finishes = overlap_writes = overlap_erases = 0;
+    reject_begin = reject_finish = 0;
+    fail_erase = async_corrupt = false;
+}
 static bool rd(void *c, unsigned a, void *b, size_t n) {
     (void)c;
     memcpy(b, flash + a, n);
@@ -19,16 +53,34 @@ static bool rd(void *c, unsigned a, void *b, size_t n) {
 }
 static bool wr(void *c, unsigned a, const void *b, size_t n) {
     (void)c;
+    if (async_active) {
+        assert(a >= P && b != async_dest);
+        ++overlap_writes;
+    }
+    if (assert_overlap && a >= P && a % P == 0) assert(async_active);
     if (fail && !--fail)
         return false;
     for (unsigned i = 0; i < n; i++)
         assert(flash[a + i] == 255);
     memcpy(flash + a, b, n);
+    if (a >= P) {
+        if (n > max_data_write) max_data_write = n;
+        if (write_boundary) assert(n <= write_boundary - a % write_boundary);
+    }
+    if (fail_after_crc && a < P && n == 4) {
+        fail_after_crc = false;
+        return false; /* Persisted despite error: outcome unknown. */
+    }
     return true;
 }
 static bool erase(void *c, unsigned a, size_t n) {
     (void)c;
     assert(!(a % 4096 || n % 4096));
+    if (async_active) {
+        assert(a >= P);
+        ++overlap_erases;
+    }
+    if (fail_erase && a >= P) return false;
     memset(flash + a, 255, n);
     return true;
 }
@@ -242,6 +294,184 @@ int main(void) {
     assert(!memcmp((void *)(uintptr_t)B, image, P));
     assert(!will_wcode_release_page(s, B));
     assert(!will_wcode_close(s));
+    /* Async cold installs pipeline the next radio request with Flash.
+     * Data arrives at finish, so writing an unfinished buffer fails SHA. */
+    const unsigned sizes[] = {P, 17017};
+    for (unsigned k = 0; k < 2; k++) {
+        reset_async();
+        memset(flash, 255, sizeof flash);
+        memset(image, 0, P);
+        pages[0].unit.byte_size = sizes[k];
+        for (unsigned i = 0; i < sizes[k]; i++) image[i] = (uint8_t)(i * 37u);
+        SHA256(image, P, pages[0].unit.sha256);
+        const unsigned expected = (sizes[k] + 8183) / 8184;
+        assert_overlap = true;
+        s = will_wcode_open(&m, io);
+        assert(s && !will_wcode_acquire_page_async(s, B, pull, NULL, 8184, &asynchronous));
+        assert(!async_active && begins == expected && finishes == expected);
+        assert(!overlap_erases && overlap_writes == expected - 1);
+        will_code_stats_t stats = will_wcode_stats(s);
+        assert(stats.pipeline_pages == 1 && !stats.pipeline_fallbacks && stats.bytes == sizes[k]);
+        assert(stats.pull_us >= stats.pull_wait_us &&
+               stats.pull_us - stats.pull_wait_us == stats.pipeline_window_us);
+        assert(!memcmp((void *)(uintptr_t)B, image, P));
+        assert(!will_wcode_release_page(s, B));
+        assert(!will_wcode_close(s));
+        assert_overlap = false;
+        /* A warm restart still verifies the full padded page and needs no transport. */
+        s = will_wcode_open(&m, io);
+        assert(s && !will_wcode_acquire_page_async(s, B, NULL, NULL, 8184, &asynchronous));
+        assert(begins == expected && !will_wcode_stats(s).pipeline_pages);
+        assert(!will_wcode_release_page(s, B));
+        assert(!will_wcode_close(s));
+    }
+    /* An offline initial pull does not mutate Flash. The erase happens
+     * before the next begin; a write failure drains any accepted request. */
+    for (unsigned mode = 0; mode < 6; mode++) {
+        reset_async();
+        memset(flash, 255, sizeof flash);
+        if (mode == 0) reject_finish = 1;
+        if (mode == 1) reject_begin = 2;
+        if (mode == 2) fail_erase = true;
+        if (mode == 3) fail = 1;
+        if (mode == 4) reject_finish = 2;
+        if (mode == 5) async_corrupt = true;
+        s = will_wcode_open(&m, io);
+        const will_status_t expected[] = {WILL_ERR_TIMEOUT, WILL_ERR_REJECTED,
+            WILL_ERR_IO, WILL_ERR_IO, WILL_ERR_TIMEOUT, WILL_ERR_REJECTED};
+        assert(will_wcode_acquire_page_async(s, B, pull, NULL, 8184, &asynchronous) == expected[mode]);
+        assert(!async_active && !will_wcode_stats(s).pipeline_pages);
+        assert(finishes == begins - (mode == 1));
+        if (mode == 0 || mode == 2) assert(!will_wcode_stats(s).erases);
+        if (mode == 5) assert(will_wcode_stats(s).corrupt == 1);
+        assert(!will_wcode_close(s));
+        s = will_wcode_open(&m, io);
+        assert(will_wcode_acquire_page(s, B, NULL, NULL, 8184) == WILL_ERR_OFFLINE);
+        assert(!will_wcode_close(s));
+    }
+    /* Unaligned transport caps must fall back to the coalescing sync path. */
+    reset_async();
+    memset(flash, 255, sizeof flash);
+    s = will_wcode_open(&m, io);
+    assert(s && !will_wcode_acquire_page_async(s, B, pull, NULL, 31, &asynchronous));
+    assert(!begins && !finishes && will_wcode_stats(s).pipeline_fallbacks == 1);
+    assert(!memcmp((void *)(uintptr_t)B, image, P));
+    assert(!will_wcode_release_page(s, B));
+    assert(!will_wcode_close(s));
+    puts("PASS async ordering, failure drain, corruption, tail and sync fallback");
+    /* Write choices are independent and opt-in. Test bounded actual backend
+     * calls, exact byte accounting including zero padding and reopen SHA. */
+    for (unsigned mode = 0; mode < 3; mode++) {
+        memset(flash, 255, sizeof flash);
+        max_data_write = 0;
+        s = will_wcode_open(&m, io);
+        const will_code_write_options_t opt = {
+            .write_quantum = mode == 1 ? 4096 : 0,
+            .bounce_bytes = mode == 2 ? 1024 : 0,
+        };
+        assert(will_wcode_configure_io(s, &(will_code_write_options_t){.bounce_bytes = 2048}) == WILL_ERR_INVALID);
+        assert(will_wcode_configure_io(s, &(will_code_write_options_t){.write_quantum = 31}) == WILL_ERR_INVALID);
+        assert(!will_wcode_configure_io(s, &opt));
+        write_boundary = opt.write_quantum;
+        assert(!will_wcode_acquire_page(s, B, pull, NULL, 8184));
+        write_boundary = 0;
+        will_code_stats_t stats = will_wcode_stats(s);
+        assert(stats.program_bytes == P && stats.program_unknown_bytes == P &&
+               stats.program_calls == stats.writes && stats.program_us == stats.write_us);
+        assert(max_data_write <= (mode == 1 ? 4096u : mode == 2 ? 1024u : 8192u));
+        assert(stats.bounce_bytes == (mode == 2 ? P : 0));
+        assert(!memcmp((void *)(uintptr_t)B, image, P));
+        assert(!will_wcode_release_page(s, B));
+        assert(!will_wcode_close(s));
+        s = will_wcode_open(&m, io);
+        assert(!will_wcode_acquire_page(s, B, NULL, NULL, 8184));
+        assert(!will_wcode_release_page(s, B));
+        assert(!will_wcode_close(s));
+    }
+    const will_code_write_options_t pre = {.preerase = true};
+    memset(flash, 255, sizeof flash);
+    s = will_wcode_open(&m, io);
+    assert(will_wcode_preerase_step(s, true, true, false) == WILL_ERR_BUSY);
+    assert(!will_wcode_configure_io(s, &pre));
+    assert(will_wcode_preerase_step(s, true, false, false) == WILL_ERR_BUSY);
+    assert(will_wcode_preerase_step(s, true, true, true) == WILL_ERR_BUSY);
+    assert(!will_wcode_stats(s).preerase_units);
+    for (unsigned i = 0; i < 16; i++) assert(!will_wcode_preerase_step(s, true, true, false));
+    assert(will_wcode_preerase_step(s, true, true, false) == WILL_ERR_BUSY);
+    assert(will_wcode_stats(s).preerase_prepared == 1 && will_wcode_stats(s).preerase_units == 16);
+    reset_async();
+    reject_finish = 1;
+    assert(will_wcode_acquire_page_async(s, B, pull, NULL, 8184, &asynchronous) == WILL_ERR_TIMEOUT);
+    assert(!will_wcode_stats(s).preerase_used && !will_wcode_stats(s).erases);
+    reset_async();
+    assert(!will_wcode_acquire_page_async(s, B, pull, NULL, 8184, &asynchronous));
+    assert(will_wcode_stats(s).preerase_used == 1 && !will_wcode_stats(s).erases);
+    assert(!memcmp((void *)(uintptr_t)B, image, P));
+    assert(!will_wcode_release_page(s, B));
+    assert(!will_wcode_close(s));
+
+    /* Open-time filtering of a stale manifest must not free the slot
+     * referenced by the durable index. Background chooses a different slot. */
+    memcpy(before, flash, sizeof flash);
+    pages[0].layout[0] ^= 1;
+    s = will_wcode_open(&m, io);
+    assert(!will_wcode_configure_io(s, &pre));
+    assert(!will_wcode_preerase_step(s, true, true, false));
+    assert(!memcmp(flash + P, before + P, P));
+    assert(will_wcode_preerase_step(s, false, true, false) == WILL_ERR_BUSY);
+    assert(will_wcode_stats(s).preerase_discarded == 1);
+    assert(will_wcode_preerase_step(s, true, true, false) == WILL_ERR_BUSY);
+    assert(!will_wcode_close(s));
+    pages[0].layout[0] ^= 1;
+    s = will_wcode_open(&m, io);
+    assert(!will_wcode_acquire_page(s, B, NULL, NULL, 8184));
+    assert(!will_wcode_release_page(s, B));
+    assert(!will_wcode_close(s));
+
+    /* Partial/failed background erase is never recognized as complete.
+     * On reset even a fully erased token is lost, forcing fresh erase. */
+    for (unsigned mode = 0; mode < 3; mode++) {
+        memset(flash, 255, sizeof flash);
+        reset_async();
+        s = will_wcode_open(&m, io);
+        assert(!will_wcode_configure_io(s, &pre));
+        for (unsigned j = 0; j < (mode == 2 ? 16u : 3u); j++)
+            assert(!will_wcode_preerase_step(s, true, true, false));
+        if (mode == 1) {
+            fail_erase = true;
+            assert(will_wcode_preerase_step(s, true, true, false) == WILL_ERR_IO);
+            assert(will_wcode_stats(s).preerase_failed == 1);
+            fail_erase = false;
+            assert(will_wcode_preerase_step(s, true, true, false) == WILL_ERR_BUSY);
+        }
+        if (mode == 2) {
+            assert(!will_wcode_close(s));
+            s = will_wcode_open(&m, io);
+            assert(!will_wcode_configure_io(s, &pre));
+        }
+        assert(!will_wcode_acquire_page(s, B, pull, NULL, 8184));
+        assert(will_wcode_stats(s).erases == 1 && !will_wcode_stats(s).preerase_used);
+        assert(!will_wcode_release_page(s, B));
+        assert(!will_wcode_close(s));
+    }
+    /* CRC-last write can be durable despite its reported failure. Fence
+     * subsequent mutations and recover from the accepted index on reopen. */
+    memset(flash, 255, sizeof flash);
+    s = will_wcode_open(&m, io);
+    assert(!will_wcode_configure_io(s, &pre));
+    fail_after_crc = true;
+    assert(will_wcode_acquire_page(s, B, pull, NULL, 8184) == WILL_ERR_IO);
+    memcpy(before, flash, sizeof flash);
+    assert(will_wcode_preerase_step(s, true, true, false) == WILL_ERR_BUSY);
+    assert(will_wcode_acquire_page(s, B + P, pull, NULL, 8184) == WILL_ERR_IO);
+    assert(!memcmp(before, flash, sizeof flash));
+    assert(!will_wcode_close(s));
+    s = will_wcode_open(&m, io);
+    assert(!will_wcode_acquire_page(s, B, NULL, NULL, 8184));
+    assert(!memcmp((void *)(uintptr_t)B, image, P));
+    assert(!will_wcode_release_page(s, B));
+    assert(!will_wcode_close(s));
+    puts("PASS write quantum, small bounce, durable preerase, partial/failure/reset, CRC fence");
     puts("PASS native fetch, offline restart, 10 simulated write failures, corruption, pin, "
          "CLOCK, eviction");
 }

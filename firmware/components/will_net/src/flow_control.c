@@ -39,10 +39,27 @@ static int eligible(will_wcp_t *w, tx_t *tx) {
 static net_send_step_t send_application(will_wcp_t *w) {
     static const uint8_t weights[] = {0, 1, 0, 2, 0, 1, 0};
     bool open = slot_open(w);
-    for (unsigned count = 0; count < sizeof(weights); ++count) {
+    bool urgent = false;
+    if (w->config.control_guard_ms && !w->guard_cooldown &&
+        w->stats.queue_depth[WILL_WCP_P0]) {
+        for (unsigned i = 0; i < TX_SLOTS; ++i) {
+            const tx_t *t = &w->tx[i];
+            if (t->dst && !t->reserved && t->priority == WILL_WCP_P0 &&
+                !t->sequence && w->now >= t->enqueued &&
+                w->now - t->enqueued >= w->config.control_guard_ms) {
+                urgent = true;
+                break;
+            }
+        }
+    }
+    /* An extra P0 turn is allowed only once per two regular non-BUSY
+     * weighted send attempts. Never advance the weighted cursor for the extra
+     * turn: P1/P2 retain recurring service rather than starving. */
+    for (unsigned count = 0; count < sizeof(weights) + (urgent ? 1u : 0u); ++count) {
+        bool boost = urgent && count == 0;
         unsigned turn = w->turn;
-        unsigned lane = weights[turn];
-        w->turn = (turn + 1) % sizeof(weights);
+        unsigned lane = boost ? WILL_WCP_P0 : weights[turn];
+        if (!boost) w->turn = (turn + 1) % sizeof(weights);
         if (!w->stats.queue_depth[lane])
             continue;
         tx_t *best = NULL;
@@ -50,6 +67,8 @@ static net_send_step_t send_application(will_wcp_t *w) {
         for (unsigned i = 0; i < TX_SLOTS; ++i) {
             tx_t *tx = &w->tx[i];
             if (!tx->dst || tx->reserved || tx->priority != lane ||
+                (boost && (tx->sequence || w->now < tx->enqueued ||
+                 w->now - tx->enqueued < w->config.control_guard_ms)) ||
                 (best && tx->ticket > best->ticket))
                 continue;
             if (lane && !open) {
@@ -124,6 +143,11 @@ static net_send_step_t send_application(will_wcp_t *w) {
             w->turn = turn;
             return NET_SEND_BUSY;
         }
+        if (boost) {
+            w->guard_cooldown = 2;
+            ++w->stats.control_boosts;
+        } else if (w->guard_cooldown)
+            --w->guard_cooldown;
         tx->busy_until = 0;
         if (!tx->sequence) {
             tx->sequence = ++p->sequence[lane];

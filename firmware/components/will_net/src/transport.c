@@ -404,6 +404,25 @@ void will_wcp_stats(const will_wcp_t *w, will_wcp_stats_t *out) {
     }
 }
 
+bool will_wcp_pressure_sample(const will_wcp_t *w, will_wcp_pressure_t *out) {
+    if (!w || !out) return false;
+    *out = (will_wcp_pressure_t){.running = w->running && !w->stopping,
+        .control_queued = (uint8_t)w->control_count,
+        .large_free = (uint8_t)(4 - w->large)};
+    for (unsigned i = 0; i < 3; ++i)
+        out->lane_depth[i] = (uint8_t)w->stats.queue_depth[i];
+    for (unsigned i = 0; i < TX_SLOTS; ++i) {
+        const tx_t *t = &w->tx[i];
+        if (!t->dst) ++out->tx_free;
+        else if (!t->reserved && t->priority == WILL_WCP_P0 && !t->sequence &&
+                 w->now >= t->enqueued && w->now - t->enqueued > out->oldest_p0_ms)
+            out->oldest_p0_ms = w->now - t->enqueued;
+    }
+    for (unsigned i = 0; i < RX_SLOTS; ++i)
+        if (!w->rx[i].header.src) ++out->rx_free;
+    return true;
+}
+
 uint8_t will_wcp_local_id(const will_wcp_t *w) {
     return w ? w->config.local_id : 0;
 }

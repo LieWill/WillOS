@@ -58,6 +58,8 @@ typedef struct {
     const will_apply_entry_t *methods;
     size_t method_count;
     bool quorum; /* Opt in to healthy-majority readiness. */
+    will_wcode_page_observer_t code_observed;
+    void *code_observer_ctx;
 } will_runtime_config_t;
 
 /* Open and drive from one service task. The config is copied for startup.
@@ -66,6 +68,30 @@ typedef struct {
  * A null config opens local scheduling without a radio. */
 will_runtime_t *will_runtime_open(const will_runtime_config_t *);
 will_runtime_state_t will_runtime_state(const will_runtime_t *);
+enum {
+    WILL_BACKGROUND_INACTIVE = 1u << 0,
+    WILL_BACKGROUND_CONTROL = 1u << 1,
+    WILL_BACKGROUND_TX = 1u << 2,
+    WILL_BACKGROUND_RX = 1u << 3,
+    WILL_BACKGROUND_MEMORY = 1u << 4,
+    WILL_BACKGROUND_TRANSACTION = 1u << 5,
+};
+typedef struct {
+    will_wcp_pressure_t link;
+    uint32_t reasons, internal_free, largest_internal;
+    bool heap_known;
+} will_runtime_background_t;
+/* Owner only. Advises on new speculative bulk/prefetch/erase units.
+ * A true result is not a reservation or permission for a directory change.
+ * Required code fetches, votes, READY, commits and accepted requests never
+ * use this gate. Check again before each background unit. */
+bool will_runtime_background_sample(const will_runtime_t *,
+                                     will_runtime_background_t *);
+typedef struct {
+    uint64_t calls, last_update_ms, max_gap_ms;
+} will_runtime_owner_stats_t;
+/* Owner only; gaps include intentional idle sleeps. */
+void will_runtime_owner_stats(const will_runtime_t *, will_runtime_owner_stats_t *);
 /* Close cancels blocking page pulls and may return BUSY while workers exit.
  * Retry until shutdown completes. Closing stops admission of new requests.
  * Call from the owning loop outside protocol callbacks. */
@@ -90,6 +116,8 @@ will_status_t will_runtime_post(will_runtime_t *, will_runtime_action_t, void *)
 #ifdef ESP_PLATFORM
 will_status_t will_runtime_page_pull(void *, const will_code_page_t *, unsigned,
                                      void *, unsigned);
+/* Optional pipeline adapter. Only the loader task may begin and finish. */
+extern const will_code_pull_async_t will_runtime_page_pull_async;
 #endif
 unsigned will_runtime_page_batch(will_runtime_t *, uint8_t);
 /* Adapter for will_wcode_start_with_batch. */

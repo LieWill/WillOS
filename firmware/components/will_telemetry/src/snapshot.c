@@ -48,3 +48,13 @@ int will_telemetry_csv(char *buffer, size_t capacity, uint64_t now_ms,
         (unsigned)s->resident_pages, (unsigned)s->dirty_pages,
         s->segment_hits, s->segment_misses, s->segment_replacements);
 }
+
+bool will_telemetry_sample_extended(const will_runtime_t *runtime, will_telemetry_extended_t *out) {
+    if (!out || !will_telemetry_sample(runtime, &out->base)) return false;
+    will_wcp_t *net = will_runtime_transport(runtime);
+    will_wcp_stats(net, &out->net);
+    will_runtime_owner_stats(runtime, &out->owner);
+    out->owner_time_ms = will_wcp_now_ms(net);
+    out->state = will_runtime_state(runtime);
+    return true;
+}

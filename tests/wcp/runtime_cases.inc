@@ -91,3 +91,150 @@ static void test_runtime_replay_ready(void) {
         nodes[i].wcp = NULL;
     }
 }
+
+#include "willos/runtime/access.h"
+
+typedef struct { unsigned calls; will_status_t status; } access_result_t;
+static void access_fetch_done(will_status_t rc, void *ctx) {
+    access_result_t *r = ctx;
+    ++r->calls;
+    r->status = rc;
+}
+static void access_move_done(will_status_t rc, will_page_id_t page, void *ctx) {
+    (void)page;
+    access_fetch_done(rc, ctx);
+}
+static void access_wait(access_result_t *r) {
+    for (unsigned i=0; !r->calls && i<2000; ++i) advance(1);
+    assert(r->calls == 1 && r->status == WILL_OK);
+}
+static void access_measure(const char *name, uint64_t tick, uint64_t frames) {
+    printf("access,%s,sim_ms=%llu,frames=%llu\n", name,
+           (unsigned long long)(now-tick), (unsigned long long)(air_frames-frames));
+}
+static void test_access_intent(void) {
+    serial_model = wide = true;
+    master = 1; size = 2;
+    const will_apply_entry_t method = {1, 1, apply_increment};
+    will_runtime_config_t config = {.master=1, .roster=3, .page_size=4096,
+                                    .methods=&method, .method_count=1};
+    for (unsigned i=1;i<=size;++i) {
+        config.network = node_config(i, 1, false);
+        nodes[i].runtime = will_runtime_open(&config);
+        assert(nodes[i].runtime);
+        nodes[i].wcp = will_runtime_transport(nodes[i].runtime);
+    }
+    advance(1000);
+    will_runtime_t *caller = nodes[1].runtime, *owner = nodes[2].runtime;
+    will_wdsm_memory_t *local = will_runtime_memory(owner), *remote = will_runtime_memory(caller);
+    access_result_t r={0};
+    will_mem_ref_t ref;
+    assert(will_mem_alloc(local,4096,&ref,500,access_move_done,&r)==WILL_OK);
+    access_wait(&r);
+    uint32_t first = 0x11223344, second=0xAABBCCDD, got=0;
+    assert(will_mem_write(local,ref,0,&first,4)==WILL_OK);
+    assert(will_mem_write(local,ref,4,&second,4)==WILL_OK);
+    advance(100);
+    will_access_request_t q={.ref=ref, .offset=0, .length=4,
+                             .intent=WILL_ACCESS_SNAPSHOT,.same_snapshot=true};
+    will_access_plan_t a,b,merged,p;
+    assert(will_runtime_access_plan(caller,&q,&a)==WILL_OK && a.route==WILL_ACCESS_FETCH);
+    assert(will_runtime_access_plan(owner,&q,&p)==WILL_OK && p.route==WILL_ACCESS_LOCAL_READ);
+    q.offset=4;
+    assert(will_runtime_access_plan(caller,&q,&b)==WILL_OK && will_access_coalesce(&a,&b,&merged));
+    assert(merged.request.length==8 && merged.request.offset==0);
+    b.request.same_snapshot=false;
+    assert(!will_access_coalesce(&a,&b,&merged));
+    b.request.same_snapshot=true;b.owner_epoch++;
+    assert(!will_access_coalesce(&a,&b,&merged));
+    will_access_cost_hint_t cost={.requester=a.requester,.owner=a.owner,.owner_epoch=a.owner_epoch,
+        .observed_ms=now,.view=a.view,.term=a.term,.ownership=a.ownership,
+        .leader=a.leader,.leader_epoch=a.leader_epoch,
+        .generation=ref.generation,.address=ref.address,.offset=0,.length=4,
+        .route=a.route,.total_us=12000};
+    uint64_t estimate=0;
+    assert(will_access_cost(&a,&cost,now,5,&estimate)&&estimate==12000);
+    assert(!will_access_cost(&a,&cost,now+6,5,&estimate));
+    cost.leader_epoch++;
+    assert(!will_access_cost(&a,&cost,now,5,&estimate));
+    cost.leader_epoch--;
+    q.offset=4094;
+    assert(will_runtime_access_plan(caller,&q,&p)==WILL_ERR_INVALID);
+    q.offset=0;q.ref.generation++;
+    assert(will_runtime_access_plan(caller,&q,&p)==WILL_ERR_STALE);
+    q.ref=ref;q.intent=WILL_ACCESS_LOCAL_WRITE;
+    assert(will_runtime_access_plan(caller,&q,&p)==WILL_ERR_REJECTED);
+    assert(will_runtime_access_plan(owner,&q,&p)==WILL_OK && p.route==WILL_ACCESS_WRITE);
+
+    uint64_t t=now,f=air_frames;
+    assert(will_mem_read(local,ref,0,&got,4)==WILL_OK && got==first);
+    access_measure("local4B",t,f);
+    t=now;f=air_frames;r=(access_result_t){0};
+    assert(will_mem_fetch(remote,ref,0,&got,4,500,access_fetch_done,&r)==WILL_OK);
+    access_wait(&r); assert(got==first);
+    access_measure("fetch4B",t,f);
+    advance(100);
+    uint32_t pair[2]={0};
+    t=now;f=air_frames;
+    for (unsigned i=0;i<2;++i) {
+        r=(access_result_t){0};
+        assert(will_mem_fetch(remote,ref,i*4,&pair[i],4,500,access_fetch_done,&r)==WILL_OK);
+        access_wait(&r);
+    }
+    assert(pair[0]==first&&pair[1]==second);
+    access_measure("two_fetch4B",t,f);
+    advance(100);
+    t=now;f=air_frames;r=(access_result_t){0};memset(pair,0,sizeof(pair));
+    assert(will_mem_fetch(remote,ref,merged.request.offset,pair,merged.request.length,500,
+        access_fetch_done,&r)==WILL_OK);
+    access_wait(&r);assert(pair[0]==first&&pair[1]==second);
+    access_measure("one_fetch8B",t,f);
+    advance(100);
+
+    q.intent=WILL_ACCESS_REGISTERED_APPLY;q.offset=0;q.length=4096;q.method=1;q.method_version=1;
+    assert(will_runtime_access_plan(caller,&q,&p)==WILL_OK&&p.route==WILL_ACCESS_OWNER_APPLY);
+    will_apply_request_t apply={.ref=ref,.owner=p.owner,.owner_epoch=p.owner_epoch,
+        .request=1,.ownership=p.ownership,.offset=0,.length=4096,.function=1,.version=1,.argument=1};
+    runtime_apply_report_t report={0};
+    t=now;f=air_frames;
+    assert(will_runtime_apply(caller,&apply,false,500,runtime_apply_report,&report)==WILL_WCP_OK);
+    for(unsigned i=0;!report.calls&&i<2000;++i) advance(1);
+    assert(report.calls==1&&report.result==WILL_WCP_RPC_OK&&!report.status&&report.value==1);
+    access_measure("owner_apply",t,f);
+    uint8_t last=0;
+    assert(will_mem_read(local,ref,4095,&last,1)==WILL_OK&&last==1);
+    last=0;assert(will_mem_write(local,ref,4095,&last,1)==WILL_OK);
+    advance(100);
+    q.intent=WILL_ACCESS_EXCLUSIVE;
+    assert(will_runtime_access_plan(caller,&q,&p)==WILL_OK&&p.route==WILL_ACCESS_ACQUIRE);
+    assert(will_runtime_access_plan(owner,&q,&p)==WILL_OK&&p.route==WILL_ACCESS_KEEP_OWNER);
+    t=now;f=air_frames;r=(access_result_t){0};
+    assert(will_mem_acquire(remote,ref,1000,access_move_done,&r)==WILL_OK);
+    access_wait(&r);
+    uint8_t block[4096];uint32_t value=0;
+    assert(will_mem_read(remote,ref,0,block,sizeof(block))==WILL_OK);
+    assert(apply_increment(block,sizeof(block),1,&value)&&value==report.value);
+    assert(will_mem_write(remote,ref,0,block,sizeof(block))==WILL_OK);
+    access_measure("move_and_compute",t,f);
+    r=(access_result_t){0};
+    will_status_t rc = WILL_ERR_BUSY;
+    for (unsigned i=0; i<500; ++i) {
+        rc = will_runtime_access_plan(owner,&q,&p);
+        if (rc == WILL_OK && p.route == WILL_ACCESS_ACQUIRE) {
+            rc = will_mem_acquire(local,ref,1000,access_move_done,&r);
+            if (rc == WILL_OK) break;
+        }
+        advance(1);
+    }
+    assert(rc==WILL_OK && p.route==WILL_ACCESS_ACQUIRE);
+    access_wait(&r);
+    assert(will_mem_read(local,ref,4095,&last,1)==WILL_OK&&last==1);
+    access_measure("move_compute_return",t,f);
+    /* No stale plan may be used as an authorization after ownership changed. */
+    assert(will_runtime_access_plan(caller,&q,&p)==WILL_OK&&p.ownership!=a.ownership);
+    assert(!will_access_cost(&p,&cost,now,10000,&estimate));
+    for(unsigned i=1;i<=size;++i){
+        assert(will_runtime_close(nodes[i].runtime)==WILL_OK);
+        nodes[i].runtime=NULL;nodes[i].wcp=NULL;
+    }
+}

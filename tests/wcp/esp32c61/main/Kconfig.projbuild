@@ -9,3 +9,65 @@ config WILL_TEST_PERF
     bool "Benchmark WDSM and WCODE on two dedicated C61 boards"
     depends on !WILL_PSRAM_WINDOW && !WILL_TEST_POOL256
     default n
+
+config WILL_TEST_WCODE_PIPELINE
+    bool "Compare serial vs pipelined WCODE on two dedicated boards"
+    depends on WILL_TEST_PERF
+    default n
+
+config WILL_TEST_FLASH_AB
+    bool "Offline local Flash programming comparison (role 1 only)"
+    depends on WILL_TEST_PERF && !WILL_TEST_WCODE_PIPELINE
+    default n
+
+config WILL_TEST_FLASH_AB_REPEATS
+    int "Offline rounds (each round is one erase per strategy)"
+    depends on WILL_TEST_FLASH_AB
+    range 1 2
+    default 2
+
+config WILL_TEST_FLASH_AB_BOUNCE512
+    bool "Include an extra 512-byte staging mode"
+    depends on WILL_TEST_FLASH_AB
+    default n
+
+config WILL_TEST_WCODE_IO_AB
+    bool "Compare pipeline baseline vs experimental Flash IO policy"
+    depends on WILL_TEST_WCODE_PIPELINE
+    default n
+
+config WILL_TEST_WCODE_AB_PAIRS
+    int "Number of paired cold/warm comparisons for this board arrangement"
+    depends on WILL_TEST_WCODE_IO_AB
+    range 1 5
+    default 3
+
+config WILL_TEST_WCODE_AB_QUANTUM
+    int "Candidate program quantum bytes (0 = existing batch)"
+    depends on WILL_TEST_WCODE_IO_AB
+    default 4096
+    range 0 8192
+
+config WILL_TEST_WCODE_AB_BOUNCE
+    int "Candidate internal bounce bytes (0 = none)"
+    depends on WILL_TEST_WCODE_IO_AB
+    default 0
+    range 0 1024
+
+config WILL_TEST_WCODE_AB_PREERASE
+    bool "Final candidate prepares at most one safe slot before acquire"
+    depends on WILL_TEST_WCODE_IO_AB
+    default n
+
+config WILL_TEST_WCODE_MIXED_AB
+    bool "Interleave one remote read and round-trip ownership move per cold phase"
+    depends on WILL_TEST_WCODE_IO_AB
+    default n
+
+config WILL_TEST_MANUAL_START
+    bool "Wait for exact RUN line before a destructive benchmark"
+    depends on WILL_TEST_PERF || WILL_TEST_POOL256
+    default n
+    help
+        Use with a primary console supporting input. A reset does not repeat
+        a Flash erase/program test until the operator sends RUN.

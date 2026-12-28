@@ -141,6 +141,30 @@ static void tick(will_wcp_t *wcp, uint64_t now, void *ctx) {
     }
 }
 
+#ifdef CONFIG_WILL_TEST_MANUAL_START
+static void wait_test_command(void) {
+    static const char expected[] = "RUN";
+    unsigned matched = 0;
+    bool invalid = false;
+    puts("will_test,await_run");
+    for (;;) {
+        int c = getchar();
+        if (c == EOF) {
+            clearerr(stdin);
+            vTaskDelay(pdMS_TO_TICKS(25));
+        } else if (c == '\r' || c == '\n') {
+            if (!invalid && matched == sizeof(expected) - 1) break;
+            matched = 0;
+            invalid = false;
+        } else if (!invalid && matched < sizeof(expected) - 1 &&
+                   c == expected[matched]) {
+            ++matched;
+        } else invalid = true;
+    }
+    puts("will_test,run");
+}
+#endif
+
 void app_main(void) {
     static bench_profile_t profile;
     uint8_t mac[6];
@@ -158,6 +182,20 @@ void app_main(void) {
             "Copy and edit wcp_local_profile.h.example; no radio was started.");
         return;
     }
+#ifdef CONFIG_WILL_TEST_MANUAL_START
+    wait_test_command();
+#endif
+#ifdef CONFIG_WILL_TEST_FLASH_AB
+    /* Offline probe must not reserve a WCP epoch in NVS or initialize radio.
+     * Only the dedicated benchmark test payload slot may be erased/written. */
+    if (profile.mode != BENCH_RUNTIME ||
+        (profile.wcp.local_id != 1 && profile.wcp.local_id != 2)) {
+        puts("perf,FAIL,offline_profile");
+        return;
+    }
+    bench_runtime(&profile);
+    return;
+#endif
     if (profile.mode != BENCH_SELFTEST && profile.mode != BENCH_CLUSTER &&
         profile.mode != BENCH_RUNTIME &&
         (!profile.payload || profile.payload > WILL_WCP_MAX_MESSAGE ||

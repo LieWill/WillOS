@@ -14,11 +14,12 @@ typedef struct {
     const will_code_page_t *page;
     void *dest;
     unsigned offset, length;
-    bool query_batch;
+    bool query_batch, dispatch;
     will_status_t status;
     TaskHandle_t owner;
-    StaticSemaphore_t storage;
-    SemaphoreHandle_t signal;
+    _Atomic(TaskHandle_t) client;
+    StaticSemaphore_t storage, dispatch_storage;
+    SemaphoreHandle_t signal, dispatched;
 } page_request_t;
 #endif
 
@@ -111,10 +112,15 @@ will_wcode_wcp_t *will_wcode_wcp_create(will_wcp_t *net,
 #ifdef ESP_PLATFORM
     atomic_init(&service->closing, false);
     atomic_init(&service->request.phase, EMPTY);
+    atomic_init(&service->request.client, NULL);
     service->request.owner = xTaskGetCurrentTaskHandle();
     service->request.signal =
         xSemaphoreCreateBinaryStatic(&service->request.storage);
-    if (!service->request.signal) {
+    service->request.dispatched =
+        xSemaphoreCreateBinaryStatic(&service->request.dispatch_storage);
+    if (!service->request.signal || !service->request.dispatched) {
+        if (service->request.signal) vSemaphoreDelete(service->request.signal);
+        if (service->request.dispatched) vSemaphoreDelete(service->request.dispatched);
         free(service);
         return NULL;
     }
@@ -153,6 +159,9 @@ will_wcp_rpc_result_t will_wcode_wcp_provide(void *ctx, will_wcp_type_t op, uint
                 im->bytes) {
                 memcpy(out, im->bytes + start, amount);
                 *length = amount;
+                if (service->config.observed)
+                    service->config.observed(service->config.observer_ctx, peer,
+                                              p, start, amount);
                 return WILL_WCP_RPC_OK;
             }
         }
@@ -268,13 +277,24 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *r) {
         page_done(q, WILL_OK);
         return;
     }
+    const bool dispatch = q->dispatch;
     will_wcp_status_t rc = will_wcode_wcp_page_request(
         r, q->page, q->offset, q->length, 3000, page_reply, r);
     if (rc != WILL_WCP_OK)
         page_done(q, rc == WILL_WCP_BUSY ? WILL_ERR_BUSY : WILL_ERR_OFFLINE);
+    else if (dispatch)
+        /* The loader can be higher priority than this owner. Give the queued
+         * RPC a transport flush opportunity before unblocking it to write
+         * Flash. This is not an on-air/ACK guarantee. This is the owner task,
+         * outside a receive callback, and the regular flush can run again. */
+        will_wcp_flush(r->net);
+    if (dispatch)
+        xSemaphoreGive(q->dispatched);
 }
-will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
-                                     unsigned offset, void *out, unsigned n) {
+
+static will_status_t page_begin(void *ctx, const will_code_page_t *p,
+                                unsigned offset, void *out, unsigned n,
+                                bool dispatch) {
     will_wcode_wcp_t *r = ctx;
     if (!r || !p || !out || offset >= p->unit.byte_size || !n ||
         n > p->unit.byte_size - offset || xPortInIsrContext() ||
@@ -290,6 +310,9 @@ will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
         q->phase = EMPTY;
         return WILL_ERR_CANCELLED;
     }
+    q->client = xTaskGetCurrentTaskHandle();
+    q->query_batch = false;
+    q->dispatch = dispatch;
     const will_code_page_t *local =
         will_wcode_lookup(r->config.pages, p->unit.logical_address);
     if (local && local->unit.logical_address == p->unit.logical_address &&
@@ -302,11 +325,10 @@ will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
             if (im->id != p->unit.id || im->size != p->unit.byte_size)
                 continue;
             memcpy(out, im->bytes + offset, n);
-            q->phase = EMPTY;
+            page_done(q, WILL_OK);
             return WILL_OK;
         }
     }
-    q->query_batch = false;
     q->page = p;
     q->dest = out;
     q->offset = offset;
@@ -314,11 +336,42 @@ will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
     q->phase = QUEUED;
     if (r->config.wake)
         r->config.wake(r->config.ctx);
-    while (xSemaphoreTake(q->signal, portMAX_DELAY) != pdTRUE) {
+    if (dispatch) {
+        while (xSemaphoreTake(q->dispatched, portMAX_DELAY) != pdTRUE) {}
+        /* Known synchronous submission error: consume the completion before
+         * returning failure, so the caller owns no outstanding request. */
+        if (q->phase == DONE && q->status != WILL_OK)
+            return will_wcode_wcp_page_finish(r);
     }
+    return WILL_OK;
+}
+
+will_status_t will_wcode_wcp_page_begin(void *ctx, const will_code_page_t *p,
+                                       unsigned offset, void *out, unsigned n) {
+    return page_begin(ctx, p, offset, out, n, true);
+}
+
+will_status_t will_wcode_wcp_page_finish(void *ctx) {
+    will_wcode_wcp_t *r = ctx;
+    if (!r || xPortInIsrContext())
+        return WILL_ERR_INVALID;
+    page_request_t *q = &r->request;
+    if (q->client != xTaskGetCurrentTaskHandle())
+        return WILL_ERR_INVALID;
+    /* Always consume the completion signal, even if phase is already DONE.
+     * RPC has a 3s owner-serviced timeout; stop cancels on the owner.
+     * Never relinquish the destination while a callback can still write it. */
+    while (xSemaphoreTake(q->signal, portMAX_DELAY) != pdTRUE) {}
     will_status_t result = q->status;
+    q->client = NULL;
     q->phase = EMPTY;
     return result;
+}
+
+will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
+                                     unsigned offset, void *out, unsigned n) {
+    will_status_t result = page_begin(ctx, p, offset, out, n, false);
+    return result == WILL_OK ? will_wcode_wcp_page_finish(ctx) : result;
 }
 
 unsigned will_wcode_wcp_page_batch_blocking(void *ctx,
@@ -337,6 +390,7 @@ unsigned will_wcode_wcp_page_batch_blocking(void *ctx,
     }
     q->page = p;
     q->query_batch = true;
+    q->dispatch = false;
     q->length = 0;
     q->phase = QUEUED;
     if (r->config.wake)
@@ -367,9 +421,12 @@ will_status_t will_wcode_wcp_stop(will_wcode_wcp_t *service) {
     page_request_t *q = &service->request;
     unsigned phase = atomic_load(&q->phase);
     /* Cancel detaches the request and invokes page_reply inline. */
-    if (phase == QUEUED ||
-        (phase == WAITING &&
-         !will_wcp_rpc_cancel(service->rpc, page_reply, service)))
+    if (phase == QUEUED) {
+        const bool dispatch = q->dispatch;
+        page_done(q, WILL_ERR_CANCELLED);
+        if (dispatch) xSemaphoreGive(q->dispatched);
+    } else if (phase == WAITING &&
+               !will_wcp_rpc_cancel(service->rpc, page_reply, service))
         page_done(q, WILL_ERR_CANCELLED);
     unsigned idle = EMPTY;
     if (!atomic_compare_exchange_strong(&q->phase, &idle, CLOSED) && idle != CLOSED)
@@ -383,6 +440,7 @@ void will_wcode_wcp_destroy(will_wcode_wcp_t *service) {
         return;
 #ifdef ESP_PLATFORM
     vSemaphoreDelete(service->request.signal);
+    vSemaphoreDelete(service->request.dispatched);
 #endif
     free(service);
 }

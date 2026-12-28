@@ -61,3 +61,40 @@ will_status_t will_sched_choose(const will_sched_candidate_t *candidates,
     *out = best->id;
     return WILL_OK;
 }
+
+static uint64_t add_cost(uint64_t a, uint64_t b) {
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+will_status_t will_sched_choose_locality(const will_sched_candidate_t *candidates,
+    unsigned count, const will_sched_requirements_t *need, uint64_t now,
+    uint64_t max_age, const uint64_t *epochs, uint32_t view,
+    const will_sched_locality_hint_t *hints, unsigned hint_count, will_node_id_t *out) {
+    will_status_t rc = will_sched_choose(candidates, count, need, now, max_age, out);
+    if (rc != WILL_OK || !epochs || !view || !hints || !hint_count)
+        return rc;
+    const will_sched_candidate_t *best = 0;
+    uint64_t best_cost = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const will_sched_candidate_t *c = &candidates[i];
+        if (!c->id || !c->online || will_sched_admit(&c->resources, need, now, max_age) != WILL_OK)
+            continue;
+        const will_sched_locality_hint_t *h = 0;
+        for (unsigned j = 0; j < hint_count; ++j) {
+            if (hints[j].id != c->id) continue;
+            if (h) return WILL_OK; /* ambiguous observations: original choice */
+            h = &hints[j];
+        }
+        if (!h || !epochs[i] || h->epoch != epochs[i] || h->view != view ||
+            h->observed_ms > now || now - h->observed_ms > max_age)
+            return WILL_OK;
+        uint64_t cost = add_cost(add_cost(h->compute_us, h->movement_us), h->code_us);
+        if (!best || cost < best_cost || (cost == best_cost && better(c, best))) {
+            best = c;
+            best_cost = cost;
+        }
+    }
+    if (best)
+        *out = best->id;
+    return WILL_OK;
+}

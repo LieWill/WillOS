@@ -24,8 +24,20 @@ static will_status_t fetch(void *arg, const will_code_page_t *p, unsigned off,
            n, rc);
     return rc;
 }
+static will_status_t fetch_begin(void *arg, const will_code_page_t *p,
+                                 unsigned off, void *dst, unsigned n) {
+    if (offline) return WILL_ERR_OFFLINE;
+    return will_runtime_page_pull_async.begin(arg, p, off, dst, n);
+}
+static will_status_t fetch_finish(void *arg) {
+    return will_runtime_page_pull_async.finish(arg);
+}
+static const will_code_pull_async_t fetch_async = {
+    .begin = fetch_begin, .finish = fetch_finish,
+};
 static void worker(void *arg) {
-    will_status_t rc = will_wcode_start_with_batch(&will_pages, fetch, arg, will_runtime_page_pull_batch);
+    will_status_t rc = will_wcode_start_with_pipeline(&will_pages, fetch, arg,
+        will_runtime_page_pull_batch, &fetch_async);
     printf("init=%d\n", rc);
     if (!rc) {
         uint32_t check = 0;

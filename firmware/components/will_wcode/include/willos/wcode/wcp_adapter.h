@@ -18,6 +18,10 @@ typedef struct {
     size_t size;
 } will_wcode_blob_t;
 typedef struct will_wcode_wcp will_wcode_wcp_t;
+/* Optional owner-task observation of a validated page pull as it is served.
+ * Only a short callback; no lifecycle/recursive transport or blocking. */
+typedef void (*will_wcode_page_observer_t)(void *, uint8_t,
+    const will_code_page_t *, unsigned offset, unsigned length);
 typedef struct {
     const will_code_catalog_t *catalog;
     const will_code_manifest_t *pages;
@@ -26,6 +30,8 @@ typedef struct {
     bool (*peer_ready)(void *, uint8_t);
     void (*wake)(void *);
     void *ctx;
+    will_wcode_page_observer_t observed;
+    void *observer_ctx;
 } will_wcode_wcp_config_t;
 
 will_wcode_wcp_t *will_wcode_wcp_create(will_wcp_t *, const will_wcode_wcp_config_t *);
@@ -45,6 +51,13 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *);
 #ifdef ESP_PLATFORM
 will_status_t will_wcode_wcp_page_pull(void *, const will_code_page_t *,
                                       unsigned offset, void *, unsigned length);
+/* Split loader pull. A successful begin transfers exclusive destination
+ * ownership until the same task calls finish exactly once, including abort
+ * paths. Begin waits for an owner submission and flush opportunity, not for
+ * completion. Finish drains cancellation/timeout before returning. */
+will_status_t will_wcode_wcp_page_begin(void *, const will_code_page_t *,
+                                      unsigned offset, void *, unsigned length);
+will_status_t will_wcode_wcp_page_finish(void *);
 /* Query peer limits on the network owner task; may block the caller. */
 unsigned will_wcode_wcp_page_batch_blocking(void *, const will_code_page_t *);
 #endif

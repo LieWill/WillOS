@@ -7,6 +7,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "sdkconfig.h"
 #include "willos/net/wcp_espnow.h"
 #include "willos/wcode/fault.h"
@@ -38,6 +39,8 @@ struct will_runtime {
     atomic_uint dirty;
     uint32_t transport_progress;
     unsigned cursor;
+    bool control_budget;
+    will_runtime_owner_stats_t owner_stats;
 #ifdef ESP_PLATFORM
     QueueHandle_t actions;
     atomic_uint posting;
@@ -205,6 +208,7 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     if (!config)
         return runtime;
     will_wcp_config_t net = config->network;
+    runtime->control_budget = net.control_guard_ms != 0;
     if (!will_member_configure_mesh(&net, config->master, config->roster) ||
         (config->entry_count && !config->catalog))
         goto rollback;
@@ -214,6 +218,7 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
         .code = config->code, .images = config->images,
         .code_count = config->code_count, .image_count = config->image_count,
         .peer_ready = routed_peer_ready, .wake = code_ready, .ctx = runtime,
+        .observed = config->code_observed, .observer_ctx = config->code_observer_ctx,
     };
     runtime->code = will_wcode_wcp_create(runtime->net, &code);
     if (!runtime->code || will_wcp_start(runtime->net) != WILL_WCP_OK)
@@ -310,6 +315,24 @@ will_status_t will_runtime_page_pull(void *ctx, const will_code_page_t *p,
         return WILL_ERR_CANCELLED;
     return will_wcode_wcp_page_pull(r->code, p, offset, out, n);
 }
+
+static will_status_t page_begin(void *ctx, const will_code_page_t *p,
+                               unsigned offset, void *out, unsigned n) {
+    will_runtime_t *r = ctx;
+    if (!r) return WILL_ERR_INVALID;
+    if (r->stopping) return WILL_ERR_CANCELLED;
+    return will_wcode_wcp_page_begin(r->code, p, offset, out, n);
+}
+
+static will_status_t page_finish(void *ctx) {
+    will_runtime_t *r = ctx;
+    /* Closing cannot free the service until this accepted pull is drained. */
+    return r ? will_wcode_wcp_page_finish(r->code) : WILL_ERR_INVALID;
+}
+
+const will_code_pull_async_t will_runtime_page_pull_async = {
+    .begin = page_begin, .finish = page_finish,
+};
 #endif
 
 will_status_t will_runtime_close(will_runtime_t *runtime) {
@@ -367,6 +390,40 @@ will_runtime_state_t will_runtime_state(const will_runtime_t *runtime) {
     return will_txn_view_ready(runtime->txn) ? WILL_RUNTIME_ACTIVE
                                              : WILL_RUNTIME_SYNCHRONIZING;
 }
+bool will_runtime_background_sample(const will_runtime_t *r,
+                                     will_runtime_background_t *out) {
+    if (!out) return false;
+    *out = (will_runtime_background_t){0};
+    if (!r || will_runtime_state(r) != WILL_RUNTIME_ACTIVE ||
+        !will_wcp_pressure_sample(r->net, &out->link) || !out->link.running) {
+        out->reasons = WILL_BACKGROUND_INACTIVE;
+        return false;
+    }
+    if (out->link.control_queued || out->link.lane_depth[WILL_WCP_P0])
+        out->reasons |= WILL_BACKGROUND_CONTROL;
+    /* The existing queue has 24 tickets, 4 large payloads (one reserved for
+     * P0) and 2 assemblies. Leave conservative room for foreground work. */
+    if (out->link.tx_free < 4 || out->link.large_free < 2)
+        out->reasons |= WILL_BACKGROUND_TX;
+    if (!out->link.rx_free)
+        out->reasons |= WILL_BACKGROUND_RX;
+    if (will_txn_has_pending(r->txn) ||
+        will_gaddr_deadline_ms(r->addresses) != UINT64_MAX)
+        out->reasons |= WILL_BACKGROUND_TRANSACTION;
+#ifdef ESP_PLATFORM
+    out->heap_known = true;
+    out->internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    out->largest_internal = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (out->internal_free < 8192 || out->largest_internal < 1024)
+        out->reasons |= WILL_BACKGROUND_MEMORY;
+#endif
+    return !out->reasons;
+}
+
+void will_runtime_owner_stats(const will_runtime_t *r, will_runtime_owner_stats_t *out) {
+    if (out) *out = r ? r->owner_stats : (will_runtime_owner_stats_t){0};
+}
+
 will_sched_t *will_runtime_scheduler(const will_runtime_t *r) {
     return r && !r->stopping ? r->scheduler : NULL;
 }
@@ -447,7 +504,12 @@ static unsigned poll_service(will_runtime_t *r, enum service service, uint64_t n
         break;
     case SERVICE_ACTIONS:
 #ifdef ESP_PLATFORM
-        for (unsigned i = 0; r->actions && i < ACTION_COUNT; ++i) {
+        unsigned budget = ACTION_COUNT;
+        will_wcp_pressure_t pressure;
+        if (r->control_budget && will_wcp_pressure_sample(r->net, &pressure) &&
+            (pressure.control_queued || pressure.lane_depth[WILL_WCP_P0]))
+            budget = 2; /* yield the service turn to the transport under pressure */
+        for (unsigned i = 0; r->actions && i < budget; ++i) {
             action_t item;
             if (xQueueReceive(r->actions, &item, 0) != pdTRUE)
                 break;
@@ -464,6 +526,12 @@ static unsigned poll_service(will_runtime_t *r, enum service service, uint64_t n
 void will_runtime_update(will_runtime_t *r, uint64_t now) {
     if (!r || !r->net || r->stopping)
         return;
+    if (r->owner_stats.calls && now >= r->owner_stats.last_update_ms) {
+        uint64_t gap = now - r->owner_stats.last_update_ms;
+        if (gap > r->owner_stats.max_gap_ms) r->owner_stats.max_gap_ms = gap;
+    }
+    ++r->owner_stats.calls;
+    r->owner_stats.last_update_ms = now;
     unsigned ready = atomic_exchange(&r->dirty, 0);
     uint32_t progress = will_wcp_progress(r->net);
     if (progress != r->transport_progress) {

@@ -16,7 +16,7 @@ add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../tests/pma/mai
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
-    "${parts}/will_runtime/src/runtime.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/integrity.c"
+    "${parts}/will_runtime/src/runtime.c" "${parts}/will_runtime/src/access.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/integrity.c"
     "${parts}/will_wcode/src/catalog.c"
     "${parts}/will_wdsm/src/memory.c"
     "${parts}/will_wcode/src/wcp_adapter.c" "${parts}/will_dthread/src/wcp_adapter.c")
@@ -34,9 +34,9 @@ enable_testing()
 foreach(scenario
         distributed_alloc staged_move direct_reorder direct_vote direct_fence direct_batch_gate
         profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
-        serial_single_fetch serial_single_move serial_pressure serial_runtime_pressure
+        serial_single_fetch serial_single_move serial_pressure serial_runtime_pressure network_guard_on network_guard_off
         wdsm_parallel wdsm_pressure wdsm_runtime_pressure fetch_pressure fetch_backpressure txn_fanout gaddr_pressure
-        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready txn_store txn_store_fault txn_store_bootstrap txn_store_group directory256 directory256_wide8 pool256
+        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready access_intent txn_store txn_store_fault txn_store_bootstrap txn_store_group directory256 directory256_wide8 pool256
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full

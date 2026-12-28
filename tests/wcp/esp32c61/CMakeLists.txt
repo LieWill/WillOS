@@ -15,6 +15,7 @@ set(EXTRA_COMPONENT_DIRS
     "../../../firmware/components/will_runtime"
     "../../../firmware/components/will_dthread"
     "../../../firmware/components/will_wcode"
-    "../../../firmware/components/will_wdsm")
+    "../../../firmware/components/will_wdsm"
+    "../../../firmware/components/will_telemetry")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(wcp_bench)

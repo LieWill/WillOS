@@ -45,6 +45,22 @@ will_status_t will_sched_choose(const will_sched_candidate_t *, unsigned count,
                                 uint64_t now_ms, uint64_t max_age_ms,
                                 will_node_id_t *out);
 
+/* Optional cost hints only among resource-admissible candidates. Caller
+ * supplies current authenticated boot/view epochs (indexed as candidates)
+ * and comparable estimates of execution cost, including data movement and
+ * warm/cold code installation. Missing or stale cost for any eligible node
+ * falls back to the existing deterministic resource-only choice. */
+typedef struct {
+    will_node_id_t id;
+    uint64_t epoch, observed_ms;
+    uint32_t view;
+    uint64_t compute_us, movement_us, code_us;
+} will_sched_locality_hint_t;
+will_status_t will_sched_choose_locality(const will_sched_candidate_t *, unsigned count,
+    const will_sched_requirements_t *, uint64_t now_ms, uint64_t max_age_ms,
+    const uint64_t *epochs, uint32_t view, const will_sched_locality_hint_t *hints,
+    unsigned hint_count, will_node_id_t *out);
+
 /* ESP-IDF adapter. All APIs run in task context. Resource sampling and
  * task APIs serialize on a mutex. Creation and destruction require an
  * exclusive owner. A borrowed thread argument stays valid until terminal

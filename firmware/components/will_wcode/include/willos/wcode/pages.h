@@ -35,24 +35,61 @@ typedef struct {
 typedef struct {
     uint64_t faults, mapping_hits, flash_hits, downloads, bytes, corrupt,
         evictions, unmaps, recovered, writes, erases;
-    /* Cumulative wall-clock time for cold-install phases, in microseconds. */
+    /* Cumulative wall-clock phase times (us). For async, pull_us includes
+     * the in-flight interval; pull_wait_us counts only begin/finish calls.
+     * pipeline_window_us measures potential overlap, not radio activity.
+     * pipeline_pages counts committed cold installs; pipeline_fallbacks
+     * counts requested async installs using the sequential path. */
     uint64_t pull_us, erase_us, write_us, verify_us, commit_us, map_us;
+    uint64_t pull_wait_us, pipeline_window_us, pipeline_pages, pipeline_fallbacks;
+    /* Attempted data-region backend write calls/bytes/time, not NOR program
+     * commands. Source classes refer to the actual backend argument. */
+    uint64_t program_calls, program_bytes, program_us;
+    uint64_t program_internal_bytes, program_external_bytes, program_unknown_bytes;
+    uint64_t bounce_bytes, bounce_fallbacks;
+    /* Background erase units succeeded, elapsed time including failures,
+     * completed tokens, spent tokens, discarded tokens and failed commands. */
+    uint64_t preerase_units, preerase_us, preerase_prepared, preerase_used,
+        preerase_discarded, preerase_failed;
 } will_code_stats_t;
+typedef struct {
+    unsigned write_quantum; /* Zero: existing write grouping; 4-byte aligned. */
+    unsigned bounce_bytes;  /* Zero: no bounce; experimental 4..1024 aligned. */
+    bool preerase;          /* No background work without explicit step calls. */
+} will_code_write_options_t;
 typedef struct will_code_space will_code_space_t;
 /* Single loader task owns all calls. Manifest and backend context are borrowed.
  * Pull may block on a separate network owner. A successful acquire pins the
  * page. */
 typedef will_status_t (*will_code_pull_t)(void *, const will_code_page_t *,
                                           unsigned, void *, unsigned);
+/* One accepted begin owns its destination until finish returns, including
+ * errors. A rejected begin owns nothing. Both run in the single loader
+ * task; the transport may progress on its separate network owner. */
+typedef struct {
+    will_status_t (*begin)(void *, const will_code_page_t *, unsigned, void *, unsigned);
+    will_status_t (*finish)(void *);
+} will_code_pull_async_t;
 will_code_space_t *will_wcode_open(const will_code_manifest_t *,
                                    will_code_backend_t);
 will_status_t will_wcode_close(will_code_space_t *);
+/* Loader-only experiments. NULL restores defaults. No extra task; each
+ * preerase_step erases at most one 4 KiB unit. Pressure/idle pause progress;
+ * loss of demand discards the token. No publication before SHA + CRC commit. */
+will_status_t will_wcode_configure_io(will_code_space_t *, const will_code_write_options_t *);
+will_status_t will_wcode_preerase_step(will_code_space_t *, bool demand, bool idle, bool pressure);
+void will_wcode_preerase_discard(will_code_space_t *);
+
 const will_code_page_t *will_wcode_lookup(const will_code_manifest_t *,
                                           uintptr_t);
 will_status_t will_wcode_resolve(const will_code_manifest_t *, uint32_t,
                                  uint32_t, uintptr_t *);
 will_status_t will_wcode_acquire_page(will_code_space_t *, uintptr_t,
                                       will_code_pull_t, void *, unsigned);
+/* Optional double buffering for aligned batches; sync_pull is the fallback. */
+will_status_t will_wcode_acquire_page_async(will_code_space_t *, uintptr_t,
+                                            will_code_pull_t, void *, unsigned,
+                                            const will_code_pull_async_t *);
 will_status_t will_wcode_release_page(will_code_space_t *, uintptr_t);
 will_status_t will_wcode_evict_page(will_code_space_t *, uint32_t);
 will_code_stats_t will_wcode_stats(const will_code_space_t *);

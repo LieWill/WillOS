@@ -100,6 +100,7 @@ struct will_wcp {
     uint64_t now;
     uint32_t next_ticket, control_sequence;
     unsigned turn, control_count, control_burst;
+    uint8_t guard_cooldown;
     uint32_t rtt[128];
     size_t frame_limit, large, control_cursor;
     bool implicit_ack, adaptive, running, stopping, started_before;

@@ -44,6 +44,8 @@ typedef struct {
     uint64_t epoch;
     uint16_t frame_limit, heartbeat_ms, retry_ms, slot_ms;
     bool secure, timeslots;
+    /* Experimental local P0 age guard, 0 keeps the existing 4:2:1 schedule. */
+    uint16_t control_guard_ms;
     size_t peer_count;
     will_wcp_peer_t peers[WILL_WCP_MAX_NODES - 1];
     will_wcp_transport_t transport;
@@ -62,7 +64,7 @@ typedef struct {
     uint64_t fast_retries, compact_tx, compact_rx, windows_merged, acks_merged, fragment_acks;
     /* fragment_retries and fast_retries are overlapping subsets of retries.
      * busy_windows counts received backpressure notices, not retry attempts. */
-    uint64_t fragment_retries, busy_windows;
+    uint64_t fragment_retries, busy_windows, control_boosts; /* extra P0 send attempts */
     uint64_t retries, timeouts, rejected, tx_errors, mac_ok, mac_failed,
         rx_dropped;
     uint64_t reassembly_expired, slot_deferred, queue_wait_ms[3],
@@ -170,6 +172,14 @@ void will_wcp_link_stats(will_wcp_t *wcp, uint32_t ok, uint32_t failed,
 bool will_wcp_node_status(const will_wcp_t *wcp, uint8_t id,
                           will_wcp_node_status_t *out);
 void will_wcp_stats(const will_wcp_t *wcp, will_wcp_stats_t *out);
+/* Owner-only pressure snapshot. Oldest wait is for unsent P0 application
+ * messages, not an RF RTT or control-frame latency. No allocation/side effects. */
+typedef struct {
+    uint64_t oldest_p0_ms;
+    uint8_t control_queued, lane_depth[3], tx_free, large_free, rx_free;
+    bool running;
+} will_wcp_pressure_t;
+bool will_wcp_pressure_sample(const will_wcp_t *, will_wcp_pressure_t *);
 size_t will_wcp_frame_limit(const will_wcp_t *wcp);
 uint8_t will_wcp_local_id(const will_wcp_t *wcp);
 uint64_t will_wcp_epoch(const will_wcp_t *wcp);

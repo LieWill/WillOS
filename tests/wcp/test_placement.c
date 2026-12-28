@@ -27,6 +27,25 @@ int main(void) {
     assert(will_sched_choose(candidates, 3, &need, 46, 6, &selected) ==
                WILL_OK &&
            selected == 2);
+    uint64_t epochs[] = {11, 12, 13};
+    will_sched_locality_hint_t hints[] = {
+        {.id=5, .epoch=11, .view=2, .observed_ms=44, .compute_us=10000},
+        {.id=2, .epoch=12, .view=2, .observed_ms=44, .code_us=600000},
+        {.id=3, .epoch=13, .view=2, .observed_ms=44},
+    };
+    assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
+        hints, 3, &selected) == WILL_OK && selected == 5);
+    hints[1].epoch++;
+    assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
+        hints, 3, &selected) == WILL_OK && selected == 2);
+    hints[1].epoch--;
+    hints[1].observed_ms = 20;
+    assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
+        hints, 3, &selected) == WILL_OK && selected == 2);
+    hints[1].observed_ms = 44;
+    hints[0].movement_us = UINT64_MAX;
+    assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
+        hints, 3, &selected) == WILL_OK && selected == 2);
     candidates[1].resources.load_valid = false;
     assert(will_sched_choose(candidates, 3, &need, 46, 6, &selected) ==
                WILL_OK &&
