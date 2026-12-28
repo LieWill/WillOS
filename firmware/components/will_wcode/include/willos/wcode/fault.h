@@ -18,6 +18,11 @@ will_status_t will_wcode_start_with_pipeline(const will_code_manifest_t *,
                                           will_code_pull_t, void *,
                                           will_code_batch_t,
                                           const will_code_pull_async_t *);
+/* Explicit opt-in planner; NULL preserves the existing fixed-batch path. */
+typedef will_code_pull_plan_t (*will_code_plan_t)(void *, const will_code_page_t *, bool);
+will_status_t will_wcode_start_with_plan(const will_code_manifest_t *,
+    will_code_pull_t, void *, will_code_batch_t, const will_code_pull_async_t *,
+    will_code_plan_t);
 /* Stop producers first. Only the matching pull context is detached.
  * Retry BUSY after the active execution scope exits. */
 will_status_t will_wcode_stop(void *ctx);

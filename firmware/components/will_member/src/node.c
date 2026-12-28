@@ -19,6 +19,8 @@ bool will_member_configure_mesh(will_wcp_config_t *config, uint8_t master,
     if (required)
         return false;
     config->role = leader ? WILL_WCP_ROLE_COORDINATOR : WILL_WCP_ROLE_WORKER;
+    /* Keep the reference identity even if this node opts out of active
+     * sampling. The leader must continue answering legacy clock consumers. */
     config->time_reference = master;
     for (size_t index = 0; index < config->peer_count; ++index)
         config->peers[index].role = config->peers[index].id == master

@@ -8,6 +8,7 @@ void net_lose_peer(will_wcp_t *w, peer_t *p) {
     p->cancelled_sequence = 0;
     p->time_sent = 0;
     p->srtt8 = p->variance4 = p->rto = p->status.rto_ms = 0;
+    memset(p->multi_rto, 0, sizeof(p->multi_rto));
     p->last_activity_tx = 0;
     for (unsigned i = 0; i < RX_SLOTS; ++i)
         if (w->rx[i].header.src == id) {
@@ -86,7 +87,12 @@ void net_probe(will_wcp_t *w, uint64_t now, uint64_t interval) {
             if (!p->status.online)
                 p->challenge = w->control_sequence;
         }
-        if (p->status.online && id == w->config.time_reference) {
+        /* TIME is optional maintenance, not evidence of membership.
+         * A reference still answers authenticated legacy peers; timeslots
+         * always require a sample regardless of the local policy. */
+        bool sample_clock = w->config.timeslots || w->config.clock_consumer ||
+            w->config.time_sync_policy == WILL_TIME_SYNC_LEGACY;
+        if (sample_clock && p->status.online && id == w->config.time_reference) {
             uint8_t data[9] = {0};
             net_control(w, id, WILL_WCP_TIME, p->status.epoch, 0, data,
                         sizeof(data));

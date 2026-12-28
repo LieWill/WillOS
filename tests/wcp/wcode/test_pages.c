@@ -18,10 +18,19 @@ static bool fail_erase, async_active, async_corrupt, assert_overlap;
 static unsigned begins, finishes, overlap_writes, overlap_erases;
 static unsigned reject_begin, reject_finish, async_offset, async_length;
 static uint8_t *async_dest;
+static const will_code_pull_plan_t *expected_plan;
+static unsigned expected_offset;
+static void check_plan(unsigned bytes, unsigned k, unsigned n) {
+    if (!expected_plan) return;
+    assert(k == expected_offset);
+    assert(n == will_wcode_plan_length(expected_plan, bytes, k));
+    expected_offset += n;
+}
 static will_status_t async_begin(void *c, const will_code_page_t *p,
                                  unsigned k, void *b, unsigned n) {
     (void)c;
     assert(!async_active && n && n <= 8192 && k + n <= p->unit.byte_size);
+    check_plan(p->unit.byte_size, k, n);
     if (++begins == reject_begin) return WILL_ERR_REJECTED;
     async_active = true;
     async_offset = k;
@@ -103,6 +112,7 @@ static will_status_t pull(void *c, const will_code_page_t *p, unsigned k,
         return WILL_ERR_OFFLINE;
     }
     assert(n && n <= 8192 && k + n <= p->unit.byte_size);
+    check_plan(p->unit.byte_size, k, n);
     calls++;
     memcpy(b, image + k, n);
     return WILL_OK;
@@ -472,6 +482,68 @@ int main(void) {
     assert(!will_wcode_release_page(s, B));
     assert(!will_wcode_close(s));
     puts("PASS write quantum, small bounce, durable preerase, partial/failure/reset, CRC fence");
+    /* Only the measured v8 compact geometry enables the new plan. */
+    const will_code_pull_plan_t fixed = will_wcode_plan_page(P, 8184, 1442, 1438, 1, false);
+    const will_code_pull_plan_t aligned = will_wcode_plan_page(P, 8184, 1442, 1438, 1, true);
+    assert(fixed.batch == 8184 && !fixed.requests && !fixed.tail);
+    assert(aligned.batch == 7188 && aligned.tail == 8032 && aligned.requests == 9);
+    const will_code_pull_plan_t fallback[] = {
+        will_wcode_plan_page(P, 8184, 194, 194, 5, true),
+        will_wcode_plan_page(P, 8184, 1442, 1438, 5, true),
+        will_wcode_plan_page(P-1, 8184, 1442, 1438, 1, true),
+        will_wcode_plan_page(P, 8184, 0, 0, 0, true),
+        will_wcode_plan_page(P, 4096, 1442, 1438, 1, true),
+    };
+    for (unsigned i = 0; i < sizeof fallback / sizeof fallback[0]; ++i)
+        assert(!fallback[i].requests && !fallback[i].tail && fallback[i].batch == (i == 4 ? 4096 : 8184));
+    assert(!will_wcode_plan_length(&aligned, P, 1));
+    assert(!will_wcode_plan_length(&aligned, P-1, 0));
+    assert(!will_wcode_plan_length(&aligned, P, P));
+    pages[0].unit.byte_size = P;
+    for (unsigned i=0; i<P; ++i) image[i] = (uint8_t)(i*37u);
+    SHA256(image, P, pages[0].unit.sha256);
+    for (unsigned mode=0; mode<2; ++mode) {
+        const will_code_pull_plan_t *plan = mode ? &aligned : &fixed;
+        unsigned requests=0, fragments=0;
+        for (unsigned offset=0; offset<P;) {
+            unsigned n = will_wcode_plan_length(plan, P, offset);
+            assert(n && !(n & 3u) && n<=8184 && offset+n<=P);
+            fragments += n+1<=1442 ? 1 : (n+1+1437)/1438;
+            offset += n;
+            requests++;
+        }
+        assert(requests==9 && fragments==(mode ? 46u : 49u));
+        for (unsigned pipeline=0; pipeline<2; ++pipeline) {
+            memset(flash, 255, sizeof flash);
+            reset_async();
+            calls=0;
+            expected_plan=plan;
+            expected_offset=0;
+            s=will_wcode_open(&m, io);
+            const will_code_pull_plan_t malformed = {7188, 8031, 9};
+            assert(will_wcode_acquire_page_planned(s, B, pull, NULL, &malformed, NULL) == WILL_ERR_INVALID);
+            assert(!will_wcode_acquire_page_planned(s, B, pull, NULL, plan,
+                pipeline ? &asynchronous : NULL));
+            assert(expected_offset==P && (pipeline ? begins==9 && finishes==9 : calls==9));
+            assert(will_wcode_stats(s).bytes==P && will_wcode_stats(s).program_bytes==P);
+            assert(!memcmp((void *)(uintptr_t)B, image, P));
+            assert(!will_wcode_release_page(s, B));
+            assert(!will_wcode_close(s));
+            expected_plan=NULL;
+        }
+    }
+    /* An accepted next receive is still drained on Flash failure. */
+    reset_async();
+    memset(flash, 255, sizeof flash);
+    fail=1;
+    s=will_wcode_open(&m, io);
+    assert(will_wcode_acquire_page_planned(s, B, pull, NULL, &aligned, &asynchronous)==WILL_ERR_IO);
+    assert(begins==2 && finishes==2 && !async_active);
+    assert(!will_wcode_close(s));
+    s=will_wcode_open(&m, io);
+    assert(will_wcode_acquire_page_planned(s, B, NULL, NULL, &aligned, NULL)==WILL_ERR_OFFLINE);
+    assert(!will_wcode_close(s));
+    puts("PASS 64KiB aligned planner: 9 RPC/46 response fragments, fixed 9/49; serial and pipeline parity");
     puts("PASS native fetch, offline restart, 10 simulated write failures, corruption, pin, "
          "CLOCK, eviction");
 }

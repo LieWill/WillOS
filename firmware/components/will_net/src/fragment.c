@@ -1,7 +1,10 @@
 #include "net_internal.h"
 
+enum { FEEDBACK_NONE, FEEDBACK_QUIET, FEEDBACK_GAP, FEEDBACK_PROGRESS };
+
 void net_release(will_wcp_t *w, assembly_t *a) {
-    a->report_due = 0;
+    a->report_due = a->feedback_quiet_limit = 0;
+    a->feedback_seen = a->feedback_reason = 0;
     a->header.src = 0;
     --w->stats.reassembly_used;
 }
@@ -10,8 +13,29 @@ void net_respond(will_wcp_t *w, const will_wcp_header_t *h, uint8_t type,
                  uint64_t received) {
     uint8_t data[9] = {h->flags & 3};
     will_wcp_write_le(data + 1, received, 8);
-    net_control(w, h->src, type, h->epoch, h->sequence, data,
-                type == WILL_WCP_WINDOW ? 9 : 1);
+    if (w->trace) {
+        if (type == WILL_WCP_ACK) ++w->trace->feedback_generated_ack;
+        else if (type == WILL_WCP_NACK) ++w->trace->feedback_generated_nack;
+        else if (type == WILL_WCP_WINDOW) {
+            ++w->trace->feedback_generated_window;
+            /* The advance timer passes the actual assembly header. Count
+             * generated feedback by deadline cause, separately from TX. */
+            if (w->feedback_priority && received)
+                for (unsigned i = 0; i < RX_SLOTS; ++i)
+                    if (h == &w->rx[i].header) {
+                        switch (w->rx[i].feedback_reason) {
+                        case FEEDBACK_GAP: ++w->trace->feedback_gap_reports; break;
+                        case FEEDBACK_QUIET: ++w->trace->feedback_quiet_reports; break;
+                        case FEEDBACK_PROGRESS: ++w->trace->feedback_progress_reports; break;
+                        default: break;
+                        }
+                        break;
+                    }
+        }
+    }
+    if (!net_control(w, h->src, type, h->epoch, h->sequence, data,
+                     type == WILL_WCP_WINDOW ? 9 : 1) && w->trace)
+        ++w->trace->feedback_enqueue_failed;
 }
 
 static void deliver(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
@@ -22,6 +46,7 @@ static void deliver(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
                               .data = data,
                               .length = length};
     w->implicit_ack = false;
+    if (w->trace) ++w->trace->rx_complete_messages;
     bool accepted = w->handlers[h->type].fn &&
                     w->handlers[h->type].fn(w, &msg, w->handlers[h->type].ctx);
     if (h->flags & WILL_WCP_RELIABLE) {
@@ -72,6 +97,47 @@ static void confirm_reply_fragment(will_wcp_t *w, peer_t *p,
     }
 }
 
+static void schedule_feedback(will_wcp_t *w, assembly_t *a, bool fresh) {
+    bool contiguous = (a->received & (a->received + 1)) == 0;
+    const bool short_window = a->header.count <= 6;
+    if (!a->report_due) {
+        a->feedback_seen = 0;
+        a->feedback_reason = FEEDBACK_NONE;
+        a->feedback_quiet_limit = w->now + 8;
+    }
+    if (fresh && a->feedback_seen < 6) ++a->feedback_seen;
+    /* Hole or duplicate: prompt feedback, including late tail. Do not let
+     * later contiguous progress move an already urgent deadline. */
+    if (!fresh || !contiguous) {
+        uint64_t due = w->now + 1;
+        if (!a->report_due || due < a->report_due) {
+            a->report_due = due;
+            a->feedback_reason = FEEDBACK_GAP;
+        } else if (a->feedback_reason == FEEDBACK_QUIET)
+            a->feedback_reason = FEEDBACK_GAP;
+        return;
+    }
+    if (a->report_due && (a->feedback_reason == FEEDBACK_GAP ||
+                        a->feedback_reason == FEEDBACK_PROGRESS ||
+                        a->report_due <= w->now))
+        return;
+    /* A compact short burst can finish without progress feedback. Larger
+     * messages need credits: at six new fragments report immediately-ish,
+     * otherwise coalesce contiguous arrivals for at most 8 ms from the
+     * initial progress and 4 ms since the latest. */
+    if (!short_window && a->feedback_seen >= 6) {
+        uint64_t due = w->now + 1;
+        if (!a->report_due || due < a->report_due) a->report_due = due;
+        a->feedback_reason = FEEDBACK_PROGRESS;
+    } else {
+        uint64_t due = w->now + (short_window ? 8 : 4);
+        if (!short_window && due > a->feedback_quiet_limit)
+            due = a->feedback_quiet_limit;
+        a->report_due = due;
+        a->feedback_reason = FEEDBACK_QUIET;
+    }
+}
+
 void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
                      const uint8_t *data, bool compact) {
     if (!w->config.secure && h->type >= WILL_WCP_PAGE_REQ &&
@@ -83,6 +149,7 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         int result = net_replay_result(&p->replay[h->flags & 3], h->sequence);
         if (result) {
             ++w->stats.duplicates;
+            if (w->trace) ++w->trace->rx_replay_duplicate;
             net_respond(w, h, result > 0 ? WILL_WCP_ACK : WILL_WCP_NACK, 0);
             return;
         }
@@ -113,6 +180,7 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
             a = &w->rx[i];
     }
     if (!a) {
+        if (w->trace) ++w->trace->rx_assembly_busy;
         /* A zero bitmap is impossible after accepting a fragment. */
         if (p->status.compact)
             net_respond(w, h, WILL_WCP_WINDOW, 0);
@@ -121,6 +189,8 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
     if (!a->header.src) {
         a->header = *h;
         a->received = a->length = 0;
+        a->feedback_quiet_limit = 0;
+        a->feedback_seen = a->feedback_reason = 0;
         if (++w->stats.reassembly_used > w->stats.reassembly_peak)
             w->stats.reassembly_peak = w->stats.reassembly_used;
     }
@@ -140,8 +210,10 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         a->updated = w->now;
         p->status.seen_ms = w->now;
     }
-    if (a->received & bit(h->fragment))
+    if (a->received & bit(h->fragment)) {
         ++w->stats.duplicates;
+        if (w->trace) ++w->trace->rx_fragment_duplicate;
+    } else if (w->trace) ++w->trace->rx_fragment_fresh;
     memcpy(a->data + offset, data, h->length);
     a->received |= bit(h->fragment);
     if (h->fragment + 1 == h->count)
@@ -152,6 +224,10 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         deliver(w, p, h, a->data, a->length);
         net_release(w, a);
     } else if (p->status.compact) {
+        if (w->feedback_priority && compact && w->config.secure && w->adaptive) {
+            schedule_feedback(w, a, fresh);
+            return;
+        }
         /* An adaptive compact sender can send all <= 6 fragments without
          * a WINDOW. Give clean contiguous progress a short quiet interval
          * before reporting, to avoid sending a bitmap between its fragments.

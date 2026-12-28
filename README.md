@@ -140,7 +140,9 @@ idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluste
 逐板编辑 `firmware/main/wcp_local_profile.h`。模板只是普通 WCP 占位配置，**不能直接用于安全集群**：
 
 - `local_wcp.local_id` 唯一，`secure = true`；为其他每台板配置真实 STA MAC、ID、`encrypted = true` 和 16 字节 LMK，每对设备使用独立、两端一致的密钥。
-- `local_radio.channel` 全组一致，并配置实际 16 字节 PMK。默认控制/数据面速率为 6/24 Mbps，可在 **WillOS ESP-NOW transport** 菜单配置。
+- `local_radio.channel` 全组一致，并配置实际 16 字节 PMK。默认 **802.11g 固定 24/24 Mbps**（不是频率或信道带宽）；P0 控制/数据面提交窗口仍为 2/4。已配对的 peer 启动、重连和各 lane 发送均使用同一速率，不逐帧改速。生产启动日志应显示 `ESP-NOW PHY control=24 Mbps data=24 Mbps windows=2/4 mode=fixed`。
+- 旧分层或弱信号场景显式开启 **WillOS ESP-NOW transport → WILL_NET_EXPLICIT_PHY_PROFILE** 后选择控制/数据 PHY（旧 6/24 选 2/3，固定 6/6 选 2/2）；旧生成 sdkconfig 的隐式 6M 默认不会继续生效。调用端明确给 `.profile.control.phy` / `.profile.data.phy` 设置非零值或 `custom_rate` 仍保留覆盖行为。新默认来自双 C61 近距离混合实测（两方向 P0 P95 降 19.7% / 23.2%，有效吞吐升 22.5% / 21.3%，稳定阶段PHY排空为零），弱信号/8节点/完整满池并发尚未验证；固定24可能增加WCP重传，不能视作整个网络必然可靠性更高。一旦需要回退，明确切换配置并验证全组，系统不会自动逐帧降速。
+- 固定24生产默认启用**回调信用事件等待**。所选 lane 确实阻塞且有发送完成回调/看门狗保障时，不重复编码、认证或空转等待；仍处理所有真实期限。ACK/WINDOW/成员/取消等内部控制优先，但连续4帧后尝试应用消息；应用 P0/P1/P2 保持4:2:1，所有权协商继续走P0，保留公平与协议屏障。启动还应显示 `WCP credit_event=on multi_rto=off priority=control+4:2:1`。如需回退，开启 `CONFIG_WILL_NET_LEGACY_CREDIT_POLL=y`；split/custom/lease及其他显式固定速率默认不改变原等待（兼容固定速可显式请求）。多片自适应RTO、额外ACK插队及静态grace保持可选，不能为降重复发送牺牲尾延迟。实测依据与边界见 [WCP 默认策略验证摘要](docs/benchmarks/c61-20261228/wcp-default-policy.md)；此前独立候选的RAM双板实验不是这次正式集群构建的整机性能实测。
 - 每块板的配置不同，逐板重新构建、烧录，保留 NVS。私有配置头由 Git 忽略，不提交密钥。
 
 ```bash

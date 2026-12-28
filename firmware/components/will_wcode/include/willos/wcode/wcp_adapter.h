@@ -42,6 +42,9 @@ will_wcp_rpc_result_t will_wcode_wcp_provide(void *, will_wcp_type_t, uint8_t,
     uint64_t, uint32_t, const uint8_t *, size_t, uint8_t *, size_t, size_t *);
 will_wcp_status_t will_wcode_wcp_get(will_wcode_wcp_t *, will_code_unit_id_t,
     uint32_t block, uint32_t timeout_ms, will_wcp_rpc_done_t, void *);
+/* Owner-task snapshot of negotiated geometry. Opt-in only. */
+will_code_pull_plan_t will_wcode_wcp_page_plan(const will_wcode_wcp_t *,
+    const will_code_page_t *, bool enable);
 unsigned will_wcode_wcp_page_batch(const will_wcode_wcp_t *, uint8_t peer);
 will_wcp_status_t will_wcode_wcp_page_request(will_wcode_wcp_t *,
     const will_code_page_t *, unsigned offset, unsigned length,
@@ -60,5 +63,7 @@ will_status_t will_wcode_wcp_page_begin(void *, const will_code_page_t *,
 will_status_t will_wcode_wcp_page_finish(void *);
 /* Query peer limits on the network owner task; may block the caller. */
 unsigned will_wcode_wcp_page_batch_blocking(void *, const will_code_page_t *);
+will_code_pull_plan_t will_wcode_wcp_page_plan_blocking(void *,
+    const will_code_page_t *, bool enable);
 #endif
 #endif

@@ -85,6 +85,46 @@ static void run_wcp(void) {
         return;
     }
 #endif
+    will_net_profile_t resolved;
+    if (!will_net_profile_resolve(&radio.profile, &resolved)) {
+        ESP_LOGE(TAG, "Invalid ESP-NOW rate or buffer profile");
+        return;
+    }
+    radio.profile = resolved;
+    if ((unsigned)radio.phy_policy > WILL_ESPNOW_PHY_BUSY_LEASE ||
+        (radio.custom_rate && radio.phy_policy != WILL_ESPNOW_PHY_PROFILE)) {
+        ESP_LOGE(TAG, "Invalid ESP-NOW PHY policy");
+        return;
+    }
+    if (radio.custom_rate) {
+        ESP_LOGI(TAG, "ESP-NOW explicit custom rate; pending windows=%u/%u",
+                 (unsigned)resolved.control.window, (unsigned)resolved.data.window);
+    } else {
+        static const unsigned mbps[] = {0, 1, 6, 24, 54};
+        will_net_phy_t control = will_net_initial_phy(&resolved, radio.phy_policy);
+        will_net_phy_t data = will_net_phy_select(&resolved, WILL_WCP_P1,
+            radio.phy_policy, WILL_NET_DEFAULT, false).plane.phy;
+        ESP_LOGI(TAG, "ESP-NOW PHY control=%u Mbps data=%u Mbps windows=%u/%u mode=%s",
+                 mbps[control], mbps[data], (unsigned)resolved.control.window,
+                 (unsigned)resolved.data.window,
+                 control == data ? "fixed" : "explicit split");
+    }
+    /* Only the verified production fixed24 policy auto-enables credit
+     * events. Explicit split/custom/lease and older low-rate profiles keep
+     * their old behavior. Generic transport callers are not overridden. */
+#if defined(CONFIG_WILL_NET_LEGACY_CREDIT_POLL) && CONFIG_WILL_NET_LEGACY_CREDIT_POLL
+    const bool default_credit = false;
+#else
+    const bool default_credit = true;
+#endif
+    config.credit_wait = will_net_credit_deployment(&resolved, radio.phy_policy,
+        radio.custom_rate, default_credit, config.credit_wait);
+#if defined(CONFIG_WILL_NET_MULTI_RTO) && CONFIG_WILL_NET_MULTI_RTO
+    config.multi_rto = true;
+#endif
+    /* Keep the existing bounded control-first/FIFO and 4:2:1 P0/P1/P2
+     * service policy. Extra ACK queue overtaking and P0-age guard remain
+     * independent experiments, unless a deployment explicitly opts in. */
     radio.secure = config.secure;
     radio.peer_count = config.peer_count;
     for (size_t i = 0; i < config.peer_count && i < WILL_WCP_MAX_NODES - 1; ++i)
@@ -107,6 +147,17 @@ static void run_wcp(void) {
         .open_transactions = will_txn_open_nvs,
     };
     will_app_runtime_configure(&runtime_config);
+    /* A deployment hook may supply another transport. Never assume it
+     * provides callback-backed credits simply because ESP-NOW did. */
+    if (runtime_config.network.credit_wait &&
+        (!runtime_config.network.transport.can_send_lane ||
+         !runtime_config.network.transport.credit_waiting)) {
+        runtime_config.network.credit_wait = false;
+        ESP_LOGW(TAG, "Custom transport has no credit event capability; legacy polling");
+    }
+    ESP_LOGI(TAG, "WCP credit_event=%s multi_rto=%s priority=control+4:2:1",
+        runtime_config.network.credit_wait ? "on" : "off",
+        runtime_config.network.multi_rto ? "on" : "off");
 #if CONFIG_WILL_PSRAM_WINDOW
     runtime_config.base = CONFIG_WILL_PSRAM_BASE;
     runtime_config.fixed_window = true;
@@ -136,6 +187,8 @@ static void run_wcp(void) {
     if (closed != WILL_OK)
         ESP_LOGE(TAG, "Cluster shutdown failed (%d)", (int)closed);
 #else
+    ESP_LOGI(TAG, "WCP credit_event=%s multi_rto=%s priority=control+4:2:1",
+        config.credit_wait ? "on" : "off", config.multi_rto ? "on" : "off");
     will_wcp_t *wcp = will_wcp_create(&config);
     if (wcp && will_wcp_start(wcp) == WILL_WCP_OK)
         while (will_wcp_espnow_step(wcp, NULL, NULL))

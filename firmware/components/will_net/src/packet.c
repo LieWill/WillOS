@@ -1,7 +1,101 @@
 #include "net_internal.h"
 
+bool will_wcp_set_feedback_priority(will_wcp_t *w, bool enabled) {
+    if (!w) return false;
+    w->feedback_priority = enabled;
+    w->feedback_overtakes = 0;
+    return true;
+}
+
+bool will_wcp_set_lane_preflight(will_wcp_t *w, bool enabled) {
+    if (!w || (enabled && !w->config.transport.can_send_lane)) return false;
+    w->lane_preflight = enabled;
+    return true;
+}
+
+bool will_wcp_set_credit_wait(will_wcp_t *w, bool enabled) {
+    if (!w || (enabled && (!w->config.transport.credit_waiting ||
+                           !w->config.transport.can_send_lane))) return false;
+    w->config.credit_wait = w->credit_wait = enabled;
+    w->credit_blocked = false;
+    return true;
+}
+
+bool net_credit_gate(const will_wcp_t *w) {
+    return w->credit_wait && w->credit_blocked &&
+        w->config.transport.credit_waiting(w->config.transport.ctx,w->credit_lane,w->credit_type);
+}
+
+void net_credit_arm(will_wcp_t *w,uint8_t lane,uint8_t type) {
+    if (!w->credit_wait || !w->config.transport.credit_waiting(
+            w->config.transport.ctx,lane,type)) return;
+    if (!w->credit_blocked && w->trace) ++w->trace->credit_wait_armed;
+    w->credit_blocked=true; w->credit_lane=lane; w->credit_type=type;
+}
+
+bool net_credit_defer(will_wcp_t *w) {
+    if (!w->credit_blocked) return false;
+    if (net_credit_gate(w)) {
+        if (w->trace) ++w->trace->credit_wait_suppressed;
+        return true;
+    }
+    if (w->trace) ++w->trace->credit_wait_released;
+    w->credit_blocked=false;
+    return false;
+}
+
+uint64_t net_trace_now_us(will_wcp_t *w) {
+    return w->config.transport.now_us ? w->config.transport.now_us(w->config.transport.ctx)
+                                      : w->now * UINT64_C(1000);
+}
+
+void net_trace_retry(will_wcp_t *w,const tx_t *tx,unsigned fragment,uint64_t stamp) {
+    will_wcp_trace_t *t=w->trace;
+    if (!t || !stamp || fragment>=tx->count) return;
+    size_t slot=(size_t)(tx-w->tx);
+    _Static_assert(TX_SLOTS<=24,"retry trace slot count");
+    t->retry_event_us[slot]=stamp; t->retry_event_ticket[slot]=tx->ticket;
+    t->retry_event_fragment[slot]=(uint8_t)fragment;
+}
+
+void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t received) {
+    will_wcp_trace_t *t=w->trace;
+    const uint64_t arrive=w->feedback_enqueue_us, dispatch=w->feedback_dispatch_us;
+    if (!t || !w->config.secure || !arrive || dispatch<arrive ||
+        (type!=WILL_WCP_ACK && type!=WILL_WCP_WINDOW)) return;
+    ++t->feedback_observed;
+    uint64_t wait=dispatch-arrive;
+    uint32_t wait32=wait>UINT32_MAX?UINT32_MAX:(uint32_t)wait;
+    t->feedback_dispatch_us_total+=wait32;
+    if (wait32>t->feedback_dispatch_us_max) t->feedback_dispatch_us_max=wait32;
+    size_t slot=(size_t)(tx-w->tx);
+    unsigned frag=t->retry_event_fragment[slot];
+    if (!tx->ticket || t->retry_event_ticket[slot]!=tx->ticket ||
+        frag>=tx->count || !(received&bit(frag))) return;
+    const uint64_t retry=t->retry_event_us[slot];
+    t->retry_event_ticket[slot]=0; /* consume once, even when ACK batching */
+    ++t->feedback_retry_ordered;
+    if (arrive<retry && retry<dispatch) {
+        if(type==WILL_WCP_ACK) ++t->feedback_retry_late_ack;
+        else ++t->feedback_retry_late_window;
+    } else if (retry==arrive || retry>=dispatch) ++t->feedback_retry_ambiguous;
+}
+
 will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
                            const uint8_t *data) {
+    if ((w->lane_preflight || w->credit_wait) && !w->config.transport.can_send_lane(
+            w->config.transport.ctx, h->flags & 3, h->type)) {
+        if (w->trace) {
+            ++w->trace->preflight_blocked[h->flags & 3];
+            if (h->type == WILL_WCP_ACK || h->type == WILL_WCP_NACK ||
+                h->type == WILL_WCP_WINDOW || h->type == WILL_WCP_CANCEL ||
+                h->type == WILL_WCP_JOIN || h->type == WILL_WCP_JOIN_REPLY ||
+                h->type == WILL_WCP_HEARTBEAT || h->type == WILL_WCP_LEAVE ||
+                h->type == WILL_WCP_TIME) ++w->trace->preflight_control_blocked;
+        }
+        net_credit_arm(w,h->flags&3,h->type);
+        return WILL_WCP_BUSY;
+    }
     uint8_t frame[sizeof(w->expanded)], tag[32];
     h->src = w->config.local_id;
     h->dst = peer->config.id;
@@ -38,10 +132,53 @@ will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
             peer->last_activity_tx = w->now;
         ++w->stats.tx_frames;
         w->stats.tx_bytes += length;
-    } else if (result != WILL_WCP_BUSY) {
+        if (w->trace && h->type < WILL_WCP_TYPE_COUNT) {
+            will_wcp_trace_t *t = w->trace;
+            ++t->tx[h->type];
+            if (h->type == WILL_WCP_ACK || h->type == WILL_WCP_NACK)
+                t->ack_items += h->length == 1 ? 1u : h->length / 5u;
+            if (h->type == WILL_WCP_WINDOW) ++t->window_items;
+            if (h->type == WILL_WCP_TIME && h->length)
+                data[0] ? ++t->time_replies : ++t->time_requests;
+        }
+    } else if (result == WILL_WCP_BUSY) {
+        if (w->trace) ++w->trace->submit_busy;
+    } else {
         ++w->stats.tx_errors;
     }
     return result;
+}
+
+static void stamp_feedback(will_wcp_t *w, control_t *c) {
+    will_wcp_trace_t *t = w->trace;
+    if (!t) return;
+    size_t slot = (size_t)(c - w->control);
+    _Static_assert(CONTROL_SLOTS <= 16, "trace control slots");
+    t->control_stamp_valid &= ~(UINT32_C(1) << slot);
+    if (c->type == WILL_WCP_ACK || c->type == WILL_WCP_NACK || c->type == WILL_WCP_WINDOW) {
+        t->control_enqueued_ms[slot] = (uint32_t)w->now;
+        t->control_stamp_valid |= UINT32_C(1) << slot;
+    }
+}
+
+static void consume_feedback_stamp(will_wcp_t *w, control_t *c, bool sent) {
+    will_wcp_trace_t *t = w->trace;
+    if (!t) return;
+    size_t slot = (size_t)(c - w->control);
+    uint32_t bit = UINT32_C(1) << slot;
+    if (!(t->control_stamp_valid & bit)) return;
+    t->control_stamp_valid &= ~bit;
+    if (!sent) return;
+    uint32_t wait = (uint32_t)w->now - t->control_enqueued_ms[slot];
+    if (c->type == WILL_WCP_ACK || c->type == WILL_WCP_NACK) {
+        ++t->feedback_ack_sent;
+        t->feedback_ack_wait_ms_total += wait;
+        if (wait > t->feedback_ack_wait_ms_max) t->feedback_ack_wait_ms_max = wait;
+    } else if (c->type == WILL_WCP_WINDOW) {
+        ++t->feedback_window_sent;
+        t->feedback_window_wait_ms_total += wait;
+        if (wait > t->feedback_window_wait_ms_max) t->feedback_window_wait_ms_max = wait;
+    }
 }
 
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
@@ -63,6 +200,7 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                      * by retransmitting the final missing fragment. */
                     old->type = type;
                     old->length = 1;
+                    stamp_feedback(w, old);
                 } else {
                     uint64_t merged = will_wcp_read_le(old->data + 1, 8) |
                                       will_wcp_read_le(data + 1, 8);
@@ -101,8 +239,10 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
             return true;
         }
     }
-    if (w->control_count == CONTROL_SLOTS || w->control_sequence == UINT32_MAX)
+    if (w->control_count == CONTROL_SLOTS || w->control_sequence == UINT32_MAX) {
+        if (w->trace && w->control_count == CONTROL_SLOTS) ++w->trace->control_full;
         return false;
+    }
     control_t *c =
         &w->control[(w->control_cursor + w->control_count++) % CONTROL_SLOTS];
     *c = (control_t){.dst = dst,
@@ -113,13 +253,46 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                      .length = length};
     if (length)
         memcpy(c->data, data, length);
+    stamp_feedback(w, c);
     return true;
 }
 
+static bool feedback_type(uint8_t type) {
+    return type == WILL_WCP_ACK || type == WILL_WCP_NACK || type == WILL_WCP_WINDOW;
+}
+static bool ordinary_maintenance(uint8_t type) {
+    return type == WILL_WCP_TIME || type == WILL_WCP_HEARTBEAT;
+}
+static size_t feedback_offset(const will_wcp_t *w) {
+    if (!w->feedback_priority || !w->config.secure || w->feedback_overtakes >= 2)
+        return 0;
+    /* Scan only through ordinary maintenance. Never cross JOIN/LEAVE,
+     * CANCEL, an earlier feedback, or any other protocol dependency. */
+    const control_t *head = &w->control[w->control_cursor];
+    for (unsigned i = 0; i < w->control_count; ++i) {
+        const control_t *c = &w->control[(w->control_cursor + i) % CONTROL_SLOTS];
+        if (c->dst != head->dst || c->target != head->target) break;
+        if (feedback_type(c->type)) return i;
+        if (!ordinary_maintenance(c->type)) break;
+    }
+    return 0;
+}
+static void move_control(will_wcp_t *w, size_t to, size_t from) {
+    w->control[to] = w->control[from];
+    if (w->trace) {
+        will_wcp_trace_t *t = w->trace;
+        const uint32_t dst = UINT32_C(1) << to, src = UINT32_C(1) << from;
+        if (t->control_stamp_valid & src) {
+            t->control_enqueued_ms[to] = t->control_enqueued_ms[from];
+            t->control_stamp_valid |= dst;
+        } else t->control_stamp_valid &= ~dst;
+    }
+}
 net_send_step_t net_send_control(will_wcp_t *w) {
     if (!w->control_count)
         return NET_SEND_NONE;
-    control_t *c = &w->control[w->control_cursor];
+    size_t offset = feedback_offset(w);
+    control_t *c = &w->control[(w->control_cursor + offset) % CONTROL_SLOTS];
     peer_t *peer = &w->peers[c->dst];
     will_wcp_header_t h = {.target_epoch = c->target,
                            .sequence = c->sequence,
@@ -132,15 +305,47 @@ net_send_step_t net_send_control(will_wcp_t *w) {
     will_wcp_status_t status = net_emit(w, peer, &h, c->data);
     if (status == WILL_WCP_BUSY)
         return NET_SEND_BUSY;
+    consume_feedback_stamp(w, c, status == WILL_WCP_OK);
     if (status == WILL_WCP_OK && c->type == WILL_WCP_TIME && !c->data[0])
         peer->time_sent = w->now;
+    if (offset) {
+        if (status == WILL_WCP_OK && w->trace) ++w->trace->feedback_priority_overtakes;
+        ++w->feedback_overtakes;
+        /* Preserve relative FIFO order while removing a selected entry.
+         * Stamps are indexed by physical slots and must move too. */
+        for (size_t i = offset; i > 0; --i)
+            move_control(w, (w->control_cursor + i) % CONTROL_SLOTS,
+                         (w->control_cursor + i - 1) % CONTROL_SLOTS);
+    } else {
+        if (w->feedback_priority && w->feedback_overtakes >= 2 &&
+            status == WILL_WCP_OK && w->trace) ++w->trace->feedback_priority_fairness;
+        w->feedback_overtakes = 0;
+    }
+    if (w->trace)
+        w->trace->control_stamp_valid &= ~(UINT32_C(1) << w->control_cursor);
     w->control_cursor = (w->control_cursor + 1) % CONTROL_SLOTS;
     --w->control_count;
     return NET_SEND_PROGRESS;
 }
 
-void will_wcp_receive(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,
-                      size_t length) {
+static void receive_frame(will_wcp_t *w,const uint8_t mac[6],const uint8_t *frame,size_t length);
+
+void will_wcp_receive_observed(will_wcp_t *w,const uint8_t mac[6],
+                               const uint8_t *frame,size_t length,
+                               uint64_t enqueue_us,uint64_t dispatch_us) {
+    if (!w) return;
+    const uint64_t old_arrive=w->feedback_enqueue_us,old_dispatch=w->feedback_dispatch_us;
+    w->feedback_enqueue_us=enqueue_us; w->feedback_dispatch_us=dispatch_us;
+    receive_frame(w,mac,frame,length);
+    w->feedback_enqueue_us=old_arrive; w->feedback_dispatch_us=old_dispatch;
+}
+
+void will_wcp_receive(will_wcp_t *w,const uint8_t mac[6],const uint8_t *frame,size_t length) {
+    will_wcp_receive_observed(w,mac,frame,length,0,0);
+}
+
+static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,
+                          size_t length) {
     if (!w || !w->running || !mac)
         return;
     will_wcp_header_t h;
@@ -195,6 +400,7 @@ void will_wcp_receive(will_wcp_t *w, const uint8_t mac[6], const uint8_t *frame,
         return;
     }
     ++w->stats.rx_frames;
+    if (w->trace && h.type < WILL_WCP_TYPE_COUNT) ++w->trace->rx[h.type];
     ++w->progress;
     w->stats.rx_bytes += wire_length;
     if (compact)

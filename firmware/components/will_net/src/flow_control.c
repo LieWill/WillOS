@@ -15,9 +15,41 @@ static bool slot_open(const will_wcp_t *w) {
                (unsigned)w->config.local_id - 1;
 }
 
+/* A terminal ACK can be delayed or lost after a complete burst. Probe one
+ * highest outstanding fragment once, only while all first attempts were
+ * clean and no explicit hole has been reported. Enough budget must remain
+ * to resume the original retransmissions even if the probe is lost. */
+static int terminal_probe(const will_wcp_t *w, const tx_t *tx) {
+    if (!tx->multi_active || tx->multi_tainted || tx->multi_probe_used ||
+        !w->peers[tx->dst].status.compact || tx->count > 6 ||
+        tx->sent != full(tx->count))
+        return -1;
+    uint64_t missing=full(tx->count)&~tx->acknowledged;
+    if (!missing || (tx->fast & missing))
+        return -1;
+    unsigned base=net_multi_rto(&w->peers[tx->dst],tx->count);
+    uint64_t limit=tx->first_sent+1500;
+    if(tx->expires&&tx->expires<limit)limit=tx->expires;
+    if(w->now>=limit||limit-w->now<=2u*base+20u)
+        return -1;
+    for(int f=(int)tx->count-1;f>=0;--f)
+        if(missing&bit((unsigned)f))
+            return tx->attempts[f]==1&&w->now>=tx->deadline[f]?f:-1;
+    return -1;
+}
+
 static int eligible(will_wcp_t *w, tx_t *tx) {
     if (tx->busy_until > w->now)
         return -1;
+    if (tx->multi_active) {
+        /* Explicit reported holes precede speculative timer retries. */
+        for(unsigned f=0;f<tx->count;++f)
+            if((tx->sent&bit(f))&&!(tx->acknowledged&bit(f))&&
+                (tx->fast&bit(f))&&tx->attempts[f]==1&&w->now>=tx->deadline[f])
+                return (int)f;
+        int probe=terminal_probe(w,tx);
+        if(probe>=0)return probe;
+    }
     unsigned pending = 0;
     for (unsigned f = 0; f < tx->count; ++f) {
         if (tx->acknowledged & bit(f))
@@ -135,6 +167,8 @@ static net_send_step_t send_application(will_wcp_t *w) {
             .stride = tx->stride,
             .length = length,
         };
+        bool probe = tx->attempts[fragment] && terminal_probe(w,tx)==fragment;
+        uint64_t retry_stamp = w->trace && tx->attempts[fragment] ? net_trace_now_us(w) : 0;
         will_wcp_status_t status =
             net_emit(w, p, &h, length ? tx->data + offset : NULL);
         if (status == WILL_WCP_BUSY) {
@@ -150,12 +184,49 @@ static net_send_step_t send_application(will_wcp_t *w) {
             --w->guard_cooldown;
         tx->busy_until = 0;
         if (!tx->sequence) {
+            tx->multi_active = w->adaptive && w->config.secure && tx->reliable &&
+                tx->count > 1 && w->config.multi_rto;
             tx->sequence = ++p->sequence[lane];
             tx->first_sent = w->now;
             uint64_t wait = w->now - tx->enqueued;
             w->stats.queue_wait_ms[lane] += wait;
             if (wait > w->stats.queue_max_wait_ms[lane])
                 w->stats.queue_max_wait_ms[lane] = wait;
+        }
+        const uint32_t base_rto = tx->multi_active ? net_multi_rto(p,tx->count)
+            : p->rto ? p->rto : w->config.retry_ms;
+        if (w->trace && tx->attempts[fragment] && status == WILL_WCP_OK)
+            net_trace_retry(w,tx,(unsigned)fragment,retry_stamp);
+        if (w->trace && status == WILL_WCP_OK && tx->count > 1) {
+            if (tx->attempts[fragment]) {
+                ++w->trace->retried_fragments;
+                if (tx->attempts[fragment] == 1 && (tx->fast & bit(fragment)))
+                    ++w->trace->fast_fragments;
+            } else ++w->trace->new_fragments;
+        }
+        if (w->trace && tx->attempts[fragment]) {
+            will_wcp_trace_t *t = w->trace;
+            if (status != WILL_WCP_OK) ++t->retry_submit_error;
+            else {
+                bool fast = tx->attempts[fragment] == 1 && (tx->fast & bit(fragment));
+                if (tx->count == 1) ++t->retry_single;
+                else {
+                    ++t->retry_multi;
+                    if (tx->sent == full(tx->count)) ++t->retry_multi_full_sent;
+                    if (tx->acknowledged) ++t->retry_multi_progress;
+                    else ++t->retry_multi_no_progress;
+                }
+                if (fast) ++t->retry_fast;
+                else if (tx->count == 1) ++t->retry_deadline_single;
+                else ++t->retry_deadline_multi;
+                uint64_t late = w->now >= tx->deadline[fragment]
+                    ? w->now - tx->deadline[fragment] : 0;
+                uint32_t ms = late > UINT32_MAX ? UINT32_MAX : (uint32_t)late;
+                t->retry_late_ms_total += ms;
+                if (ms > t->retry_late_ms_max) t->retry_late_ms_max = ms;
+                t->retry_rto_ms_total += base_rto;
+                if (base_rto > t->retry_rto_ms_max) t->retry_rto_ms_max = base_rto;
+            }
         }
         if (tx->attempts[fragment]) {
             ++w->stats.retries;
@@ -164,14 +235,78 @@ static net_send_step_t send_application(will_wcp_t *w) {
         }
         if (tx->attempts[fragment] == 1 && (tx->fast & bit(fragment)))
             ++w->stats.fast_retries;
-        uint64_t delay = p->rto ? p->rto : w->config.retry_ms;
+        uint64_t delay = base_rto;
         unsigned attempt = tx->attempts[fragment]++;
+        if(tx->multi_active){
+            if(attempt || status!=WILL_WCP_OK)
+                tx->multi_tainted=true; /* Karn, including uncertain submission */
+            else {
+                tx->multi_anchor=(uint8_t)fragment+1;
+                tx->multi_fresh_ms=(uint32_t)w->now;
+                /* Sliding windows may admit fresh fragments before the
+                 * feedback for the previous latest fragment arrives, even
+                 * without ever filling the window. Track one stable fresh
+                 * anchor per rolling progress interval; the latest anchor
+                 * is still used for terminal ACK. No per-fragment array. */
+                unsigned window=p->status.compact?6:WINDOW;
+                if(tx->count>window&&!tx->multi_window_anchor){
+                    tx->multi_window_anchor=tx->multi_anchor;
+                    tx->multi_window_ms=tx->multi_fresh_ms;
+                }
+            }
+            /* Once per message, timer loss/ambiguity conservatively raises
+             * the class estimate for future sends. Fast gaps do not train
+             * loss backoff; this retry itself retains the pre-backoff base. */
+            if(attempt && status==WILL_WCP_OK && !tx->multi_backed_off &&
+               !(attempt==1 && (tx->fast&bit(fragment)))){
+                tx->multi_backed_off=true;
+                unsigned cls=net_multi_class(tx->count);
+                unsigned raised=base_rto+base_rto/2;
+                p->multi_rto[cls].rto=raised>500?500:(uint16_t)raised;
+                if(w->trace)++w->trace->multi_rto_backoffs[cls];
+            }
+        }
+        if(probe && status==WILL_WCP_OK){
+            tx->multi_probe_used=true;
+            if(w->trace)++w->trace->multi_probe_sent;
+            /* Allow a short (<=20 ms), one-shot terminal feedback window;
+             * true multiple loss still falls back to ordinary timers. */
+            uint64_t wait=w->now+(base_rto<20?base_rto:20);
+            uint64_t limit=tx->first_sent+1500;
+            if(tx->expires&&tx->expires<limit)limit=tx->expires;
+            if(wait>limit)wait=limit;
+            for(unsigned f=0;f<tx->count;++f)
+                if(f!=(unsigned)fragment&&!(tx->acknowledged&bit(f))&&
+                   tx->attempts[f]==1&&!(tx->fast&bit(f))&&tx->deadline[f]<wait){
+                    tx->deadline[f]=wait;
+                    if(w->trace)++w->trace->multi_probe_deferred;
+                }
+        }
         delay <<= attempt < 5 ? attempt : 5;
+        /* A clean short compact burst receives feedback as a window, not
+         * one ACK per fresh fragment. The optional service margin covers
+         * receiver coalescing and owner/driver admission, but cannot defer
+         * an explicit gap or extend an already accepted user's deadline. */
+        bool grace = !tx->multi_active && w->adaptive && w->config.secure && tx->reliable &&
+            p->status.compact && tx->count > 1 && tx->count <= 6 && !attempt &&
+            status == WILL_WCP_OK && w->config.compact_feedback_grace_ms;
+        uint64_t baseline_delay = delay;
+        if (grace)
+            delay += w->config.compact_feedback_grace_ms;
         if (w->adaptive && delay > 500)
             delay = 500;
         tx->deadline[fragment] = w->now + delay;
         if (w->adaptive && tx->deadline[fragment] > tx->first_sent + 1500)
             tx->deadline[fragment] = tx->first_sent + 1500;
+        if (grace && w->trace) {
+            uint64_t original = w->now + (baseline_delay > 500 ? 500 : baseline_delay);
+            uint64_t offered = tx->deadline[fragment];
+            if (tx->expires && offered > tx->expires) offered = tx->expires;
+            if (offered > original) {
+                ++w->trace->feedback_grace_applied;
+                w->trace->feedback_grace_ms_total += (uint32_t)(offered - original);
+            }
+        }
         /* Compact receivers defer a bitmap for contiguous progress within
          * one window. A single-frame RTT starts too early for the first
          * fragments: give the burst one RTT from its last fresh submission.
@@ -195,10 +330,13 @@ void will_wcp_flush(will_wcp_t *w) {
     if (!w || !w->running || (!w->control_count && !w->stats.queue_depth[0] &&
                              !w->stats.queue_depth[1] && !w->stats.queue_depth[2]))
         return;
+    if (net_credit_defer(w)) return;
     const will_wcp_transport_t *transport = &w->config.transport;
     for (unsigned i = 0; i < 8; ++i) {
-        if (transport->can_send && !transport->can_send(transport->ctx))
+        if (transport->can_send && !transport->can_send(transport->ctx)) {
+            net_credit_arm(w, UINT8_MAX, 0);
             break;
+        }
         bool application_first = w->control_burst >= 4;
         net_send_step_t step = application_first ? send_application(w)
                                                  : net_send_control(w);

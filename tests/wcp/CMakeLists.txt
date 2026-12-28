@@ -35,6 +35,9 @@ foreach(scenario
         distributed_alloc staged_move direct_reorder direct_vote direct_fence direct_batch_gate
         profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
         serial_single_fetch serial_single_move serial_pressure serial_runtime_pressure network_guard_on network_guard_off
+        phy_policy_mixed phy_policy_fixed6 phy_policy_fixed24 phy_policy_lease phy_policy_peer_fixed
+        peer_pressure_guard_off peer_pressure_guard_on adaptive_peer_baseline adaptive_peer_combo
+        time_sync_idle_legacy time_sync_idle_consumer time_sync_clock time_sync_runtime_legacy time_sync_runtime_consumer wcode_plan wcp_trace lane_preflight feedback_grace_off feedback_grace_on multi_rto_off multi_rto_on credit_event feedback_observed feedback_priority feedback_window_schedule feedback_loss
         wdsm_parallel wdsm_pressure wdsm_runtime_pressure fetch_pressure fetch_backpressure txn_fanout gaddr_pressure
         quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready access_intent txn_store txn_store_fault txn_store_bootstrap txn_store_group directory256 directory256_wide8 pool256
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt

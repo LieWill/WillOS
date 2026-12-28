@@ -81,6 +81,76 @@ static void sample_rtt(peer_t *p, uint32_t ms) {
     p->status.rto_ms = p->rto;
 }
 
+/* Observe the last successfully submitted fresh fragment. A WINDOW
+ * explicitly acknowledging that fragment can train an estimate only when
+ * it leaves no earlier reported hole. A terminal ACK trains at most once
+ * for that same anchor; any retry/uncertain submission taints the whole
+ * message under Karn. This intentionally learns owner/feedback service
+ * latency and does not claim a physical-radio RTT. */
+static void multi_feedback(will_wcp_t *w, peer_t *p, tx_t *tx, uint64_t fresh,
+                           bool terminal) {
+    if(!tx->multi_active)return;
+    if(tx->multi_probe_used&&!tx->multi_probe_reported){
+        tx->multi_probe_reported=true;
+        if(w->trace)++w->trace->multi_probe_feedback;
+    }
+    unsigned anchor=tx->multi_anchor;
+    uint32_t anchor_ms=tx->multi_fresh_ms;
+    if(!terminal){
+        unsigned stable=tx->multi_window_anchor;
+        bool stable_reported=stable&&(fresh&bit(stable-1));
+        if((!anchor||!(fresh&bit(anchor-1)))&&stable_reported){
+            anchor=stable;
+            anchor_ms=tx->multi_window_ms;
+        }
+        if(stable_reported)tx->multi_window_anchor=0;
+    }
+    if(!anchor||tx->multi_sampled_anchor>=anchor||
+       (!terminal&&!(fresh&bit(anchor-1))))
+        return;
+    tx->multi_sampled_anchor=(uint8_t)anchor;
+    unsigned cls=net_multi_class(tx->count);
+    will_wcp_trace_t *t=w->trace;
+    if(tx->multi_tainted){
+        if(t)++t->multi_karn_skips[cls];
+        return;
+    }
+    if((terminal&&anchor!=tx->count)||
+       (!terminal&&((tx->acknowledged&full(anchor))!=full(anchor)||
+                    (tx->acknowledged&(tx->acknowledged+1))))){
+        if(t)++t->multi_ambiguous_skips[cls];
+        return;
+    }
+    /* The 32-bit difference wraps naturally; the hard ticket lifetime
+     * limits any valid sample to <=1500 ms. Samples >500 are not used. */
+    uint32_t ms=(uint32_t)w->now-anchor_ms;
+    if(ms>500){
+        if(t)++t->multi_out_of_range[cls];
+        return;
+    }
+    if(!ms)ms=1;
+    multi_rto_t *m=&p->multi_rto[cls];
+    if(!m->srtt8){
+        m->srtt8=(uint16_t)(ms*8);
+        m->variance4=(uint16_t)(ms*2);
+    }else{
+        uint32_t mean=m->srtt8/8;
+        uint32_t error=mean>ms?mean-ms:ms-mean;
+        m->variance4=(uint16_t)((3u*m->variance4+2)/4+error);
+        m->srtt8=(uint16_t)(m->srtt8-mean+ms);
+    }
+    unsigned rto=m->srtt8/8+m->variance4;
+    m->rto=rto<20?20:rto>500?500:(uint16_t)rto;
+    if(t){
+        ++t->multi_rtt_samples[cls];
+        if(terminal)++t->multi_terminal_samples[cls];else ++t->multi_window_samples[cls];
+        t->multi_rtt_ms_total[cls]+=ms;
+        if(ms>t->multi_rtt_ms_max[cls])t->multi_rtt_ms_max[cls]=ms;
+        t->multi_rto_ms_total[cls]+=m->rto;
+        if(m->rto>t->multi_rto_ms_max[cls])t->multi_rto_ms_max[cls]=m->rto;
+    }
+}
+
 static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
                        const uint8_t *data) {
     if (h->length != (h->type == WILL_WCP_WINDOW ? 9 : 1) ||
@@ -106,6 +176,8 @@ static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
             if (!fresh || (received | tx->acknowledged) == full(tx->count))
                 return;
             tx->acknowledged |= received;
+            net_trace_feedback(w,tx,h->type,fresh);
+            multi_feedback(w,&w->peers[h->src],tx,fresh,false);
             w->peers[h->src].status.seen_ms = w->now;
             /* One early retry per gap. Repeated bitmaps cannot drain retries. */
             for (unsigned f = 0; f + 1 < tx->count; ++f)
@@ -123,11 +195,26 @@ static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
         } else if (tx->sent == full(tx->count)) {
             uint64_t elapsed = w->now - tx->first_sent;
             peer_t *p = &w->peers[h->src];
+            net_trace_feedback(w,tx,h->type,full(tx->count));
+            multi_feedback(w,p,tx,full(tx->count),true);
             p->status.seen_ms = w->now;
             p->last_activity_tx = tx->first_sent;
             if (w->adaptive && tx->count == 1 && tx->attempts[0] == 1 &&
-                elapsed <= 5000)
+                elapsed <= 5000) {
                 sample_rtt(p, (uint32_t)elapsed);
+                if (w->trace) {
+                    will_wcp_trace_t *t = w->trace;
+                    uint32_t ms = elapsed ? (uint32_t)elapsed : 1;
+                    unsigned bin = ms <= 10 ? 0 : ms <= 20 ? 1 :
+                        ms <= 40 ? 2 : ms <= 80 ? 3 : ms <= 160 ? 4 : 5;
+                    ++t->rtt_samples;
+                    ++t->rtt_sample_hist[bin];
+                    t->rtt_sample_ms_total += ms;
+                    if (ms > t->rtt_sample_ms_max) t->rtt_sample_ms_max = ms;
+                    t->rto_sample_ms_total += p->rto;
+                    if (p->rto > t->rto_sample_ms_max) t->rto_sample_ms_max = p->rto;
+                }
+            }
             size_t index =
                 w->stats.rtt_count % (sizeof(w->rtt) / sizeof(w->rtt[0]));
             w->rtt[index] =

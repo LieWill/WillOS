@@ -7,8 +7,12 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
     if (!c || !c->local_id || c->local_id > WILL_WCP_MAX_NODES || !c->epoch ||
         c->peer_count > WILL_WCP_MAX_NODES - 1 ||
         (unsigned)c->role > WILL_WCP_ROLE_COORDINATOR || !c->transport.open ||
+        c->compact_feedback_grace_ms > 50 ||
+        (c->credit_wait && (!c->transport.can_send_lane || !c->transport.credit_waiting)) ||
         !c->transport.close || !c->transport.send ||
         (c->secure && !c->transport.hmac) ||
+        (c->time_sync_policy != WILL_TIME_SYNC_LEGACY &&
+         c->time_sync_policy != WILL_TIME_SYNC_CONSUMER_ONLY) ||
         c->time_reference > WILL_WCP_MAX_NODES ||
         c->slot_count > WILL_WCP_MAX_NODES ||
         (c->timeslots && (!c->time_reference ||
@@ -29,6 +33,7 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
     if (!w)
         return NULL;
     w->config = *c;
+    w->credit_wait = c->credit_wait;
     if (!w->config.heartbeat_ms)
         w->config.heartbeat_ms = 1000;
     if (!w->config.retry_ms)
@@ -87,6 +92,7 @@ will_wcp_status_t will_wcp_start(will_wcp_t *w) {
         w->config.transport.close(w->config.transport.ctx);
         return WILL_WCP_INVALID;
     }
+    w->credit_blocked=false;
     w->running = w->started_before = true;
     return WILL_WCP_OK;
 }
@@ -95,6 +101,7 @@ void will_wcp_stop(will_wcp_t *w) {
     if (!w || !w->running || w->stopping)
         return;
     w->stopping = true;
+    w->credit_blocked=false;
     for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         peer_t *p = &w->peers[id];
         if (p->status.online)
@@ -404,6 +411,50 @@ void will_wcp_stats(const will_wcp_t *w, will_wcp_stats_t *out) {
     }
 }
 
+bool will_wcp_trace_attach(will_wcp_t *w, will_wcp_trace_t *trace) {
+    if (!w) return false;
+    w->trace = trace;
+    if (trace) {
+        trace->control_stamp_valid = 0;
+        memset(trace->retry_event_ticket,0,sizeof(trace->retry_event_ticket));
+    }
+    return true;
+}
+
+bool will_wcp_set_time_sync(will_wcp_t *w, will_time_sync_policy_t policy, bool consumer) {
+    if (!w || (policy != WILL_TIME_SYNC_LEGACY && policy != WILL_TIME_SYNC_CONSUMER_ONLY))
+        return false;
+    w->config.time_sync_policy = policy;
+    w->config.clock_consumer = consumer;
+    return true;
+}
+
+bool will_wcp_set_multi_rto(will_wcp_t *w, bool enabled) {
+    if (!w) return false;
+    w->config.multi_rto = enabled;
+    return true;
+}
+
+uint16_t will_wcp_multi_rto(const will_wcp_t *w, uint8_t peer, unsigned fragments) {
+    if (!w || !w->adaptive || !peer || peer > WILL_WCP_MAX_NODES ||
+        !w->peers[peer].config.id || fragments < 2 || fragments > 64)
+        return 0;
+    return net_multi_rto(&w->peers[peer], fragments);
+}
+
+bool will_wcp_set_feedback_grace(will_wcp_t *w, uint16_t ms) {
+    if (!w || ms > 50) return false;
+    w->config.compact_feedback_grace_ms = ms;
+    return true;
+}
+
+bool will_wcp_set_control_guard(will_wcp_t *w, uint16_t age_ms) {
+    if (!w) return false;
+    if (w->config.control_guard_ms != age_ms) w->guard_cooldown = 0;
+    w->config.control_guard_ms = age_ms;
+    return true;
+}
+
 bool will_wcp_pressure_sample(const will_wcp_t *w, will_wcp_pressure_t *out) {
     if (!w || !out) return false;
     *out = (will_wcp_pressure_t){.running = w->running && !w->stopping,
@@ -432,10 +483,11 @@ bool will_wcp_secure(const will_wcp_t *w) { return w && w->config.secure; }
 uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
     if (!w || !w->running) return 0;
     uint64_t next = UINT64_MAX;
+    const bool credit_gate=net_credit_gate(w);
     uint64_t ttl = (uint64_t)w->config.retry_ms * 32 +
                    (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
 #define EARLIER(t) do { uint64_t due = (t); if (due < next) next = due; } while (0)
-    if (w->control_count) EARLIER(w->now + 1);
+    if (!credit_gate && w->control_count) EARLIER(w->now + 1);
     for (unsigned i=1; i<=WILL_WCP_MAX_NODES; ++i) {
         const peer_t *p=&w->peers[i];
         if (!p->config.id) continue;
@@ -464,9 +516,9 @@ uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
         for(unsigned f=0; f<t->count; ++f) {
             if(!(t->sent & bit(f)) || (t->acknowledged & bit(f))) continue;
             inflight++;
-            EARLIER(t->deadline[f]);
+            if (!credit_gate || t->deadline[f]>w->now) EARLIER(t->deadline[f]);
         }
-        if(t->sent != full(t->count) &&
+        if(!credit_gate && t->sent != full(t->count) &&
            inflight < (w->peers[t->dst].status.compact ? 6u : WINDOW))
             EARLIER(w->now+1);
     }

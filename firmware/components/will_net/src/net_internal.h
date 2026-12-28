@@ -21,12 +21,17 @@ typedef struct {
     uint32_t high;
     uint64_t seen, accepted;
 } replay_t;
+/* RTT is bounded to 500 ms; scaled mean/variation fit uint16_t. */
+typedef struct {
+    uint16_t srtt8, variance4, rto;
+} multi_rto_t;
 typedef struct {
     will_wcp_peer_t config;
     will_wcp_node_status_t status;
     uint8_t key[32];
     uint32_t srtt8, variance4;
     uint16_t rto;
+    multi_rto_t multi_rto[3];
     uint64_t last_activity_tx;
     uint32_t challenge, sequence[3], heartbeat_rx;
     uint32_t cancelled_sequence;
@@ -37,6 +42,9 @@ typedef struct {
 typedef struct {
     uint8_t dst, type, priority, count;
     bool reliable, reserved;
+    bool multi_active, multi_tainted, multi_probe_used, multi_probe_reported, multi_backed_off;
+    uint8_t multi_anchor, multi_sampled_anchor, multi_window_anchor; /* 1-based, 0 unset */
+    uint32_t multi_fresh_ms, multi_window_ms; /* wraps, bounded by ticket lifetime */
     uint64_t expires;
     uint16_t stride, length;
     uint32_t ticket, sequence, transaction;
@@ -58,6 +66,8 @@ typedef struct {
 typedef struct {
     will_wcp_header_t header;
     uint64_t received, updated, report_due;
+    uint64_t feedback_quiet_limit;
+    uint8_t feedback_seen, feedback_reason;
     size_t length;
     uint8_t data[WILL_WCP_MAX_MESSAGE];
 } assembly_t;
@@ -76,6 +86,7 @@ struct will_wcp {
     uint32_t progress;
     will_wcp_config_t config;
     will_wcp_stats_t stats;
+    will_wcp_trace_t *trace;
     peer_t peers[WILL_WCP_MAX_NODES + 1];
 #ifdef WILL_WCP_EXTERNAL_BULK
     net_bulk_t *bulk;
@@ -101,10 +112,23 @@ struct will_wcp {
     uint32_t next_ticket, control_sequence;
     unsigned turn, control_count, control_burst;
     uint8_t guard_cooldown;
+    bool lane_preflight, credit_wait, credit_blocked;
+    uint8_t credit_lane, credit_type;
+    uint64_t feedback_enqueue_us, feedback_dispatch_us;
+    bool feedback_priority;
+    uint8_t feedback_overtakes;
     uint32_t rtt[128];
     size_t frame_limit, large, control_cursor;
     bool implicit_ack, adaptive, running, stopping, started_before;
 };
+
+static inline unsigned net_multi_class(unsigned count) {
+    return count <= 3 ? 0 : count <= 6 ? 1 : 2;
+}
+static inline uint16_t net_multi_rto(const peer_t *p, unsigned count) {
+    uint16_t learned=p->multi_rto[net_multi_class(count)].rto;
+    return learned ? learned : p->rto > 60 ? p->rto : 60;
+}
 
 static inline uint64_t bit(unsigned index) { return UINT64_C(1) << index; }
 
@@ -112,6 +136,12 @@ static inline uint64_t full(unsigned count) {
     return count == 64 ? UINT64_MAX : bit(count) - 1;
 }
 
+bool net_credit_gate(const will_wcp_t *w);
+bool net_credit_defer(will_wcp_t *w);
+void net_credit_arm(will_wcp_t *w,uint8_t lane,uint8_t type);
+uint64_t net_trace_now_us(will_wcp_t *w);
+void net_trace_retry(will_wcp_t *w,const tx_t *tx,unsigned fragment,uint64_t decision_us);
+void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t received);
 will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
                            const uint8_t *data);
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,

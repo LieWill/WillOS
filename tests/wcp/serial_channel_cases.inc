@@ -4,7 +4,7 @@
  * Only a model: no real PHY, MAC backoff or flash timing. */
 typedef struct {
     unsigned attempts, failed, retry_delay;
-    uint64_t retry;
+    uint64_t retry, passed_at;
     bool pending, passed;
 } serial_op_t;
 
@@ -12,6 +12,7 @@ static void serial_read_done(will_status_t status, void *ctx) {
     serial_op_t *op = ctx;
     op->pending = false;
     op->passed = status == WILL_OK;
+    if (op->passed) op->passed_at = now;
     if (!op->passed) {
         ++op->failed;
         op->retry = now + op->retry_delay;
@@ -46,6 +47,8 @@ static bool serial_drained(will_txn_t *const *directory) {
     return true;
 }
 
+/* Zero initialization keeps previously registered workloads identical. */
+static will_time_sync_policy_t serial_time_policy;
 static void test_serial_channel(const char *which, bool runtime_mode) {
     serial_model = true;
     size = 8;
@@ -60,6 +63,7 @@ static void test_serial_channel(const char *which, bool runtime_mode) {
                 .master = master, .roster = 0xff, .base = 0x10000000,
                 .page_size = managed_page, .network = node_config(i, 1, false),
             };
+            config.network.time_sync_policy = serial_time_policy;
             nodes[i].runtime = will_runtime_open(&config);
             assert(nodes[i].runtime);
             nodes[i].wcp = will_runtime_transport(nodes[i].runtime);
@@ -189,6 +193,21 @@ static void test_serial_channel(const char *which, bool runtime_mode) {
                    (unsigned long long)air_type_bytes[i],
                    (long long)(air_first[i]-start), (long long)(air_last[i]-start));
     puts("");
+    if (mixed) {
+        for (unsigned peer=2;peer<=size;++peer) {
+            uint64_t first=UINT64_MAX, last=0;
+            unsigned complete=0;
+            for (unsigned i=0;i<read_goal;++i)
+                if (i/3+2==peer && reads[i].passed) {
+                    uint64_t age=reads[i].passed_at-start;
+                    if (age<first) first=age;
+                    if (age>last) last=age;
+                    ++complete;
+                }
+            printf("serial_peer,%u,fetch=%u,first_ms=%llu,last_ms=%llu\n",peer,complete,
+                (unsigned long long)(complete?first:0),(unsigned long long)last);
+        }
+    }
     assert(moved == move_goal && fetched == read_goal);
     assert(serial_drained(directory));
     if (runtime_mode)

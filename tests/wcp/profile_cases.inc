@@ -39,9 +39,61 @@ static void test_profile(void) {
     test_legacy_cluster_ticks();
     will_net_profile_t requested = {0}, resolved;
     assert(will_net_profile_resolve(&requested, &resolved));
-    assert(resolved.control.phy == WILL_NET_11G_6M && resolved.control.window == 2);
+    assert(resolved.control.phy == WILL_NET_11G_24M && resolved.control.window == 2);
     assert(resolved.data.phy == WILL_NET_11G_24M && resolved.data.window == 4);
     assert(resolved.rx_depth == 16 && resolved.timeout_ms == 1000);
+    /* The production zero profile configures the peer once at 24 Mbps;
+     * control, data, feedback and renewed sessions never require a lane
+     * rate switch. The rate selector preserves exactly 2/4 credits. */
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_PROFILE)==WILL_NET_11G_24M);
+    assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,true,false));
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,false,false));
+    assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,false,true));
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,true,true,true));
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_BUSY_LEASE,false,true,true));
+
+    for (unsigned lane=WILL_WCP_P0;lane<=WILL_WCP_P2;++lane) {
+        will_net_phy_choice_t z=will_net_phy_select(&resolved,lane,WILL_ESPNOW_PHY_PROFILE,WILL_NET_11G_24M,true);
+        assert(z.plane.phy==WILL_NET_11G_24M && !z.reused && z.plane.window==(lane==WILL_WCP_P0?2:4));
+    }
+    /* Explicit low/custom profile values keep their old API contract;
+     * fixed-mode initial rate equals the effective control selection. */
+    requested.control.phy=WILL_NET_11G_6M;
+    assert(will_net_profile_resolve(&requested,&resolved));
+    assert(resolved.control.phy==WILL_NET_11G_6M && resolved.data.phy==WILL_NET_11G_24M);
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_PROFILE)==WILL_NET_11G_6M);
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_FIXED_CONTROL)==WILL_NET_11G_6M);
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_FIXED_DATA)==WILL_NET_11G_24M);
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_BUSY_LEASE)==WILL_NET_11G_6M);
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,true,true));
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_FIXED_CONTROL,false,true,false));
+    assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_FIXED_CONTROL,false,false,true));
+    assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_FIXED_DATA,false,true,false));
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_BUSY_LEASE,false,true,true));
+
+    for (unsigned mode = WILL_ESPNOW_PHY_PROFILE; mode <= WILL_ESPNOW_PHY_BUSY_LEASE; ++mode) {
+        for (unsigned lane = WILL_WCP_P0; lane <= WILL_WCP_P2; ++lane) {
+            will_net_phy_choice_t z = will_net_phy_select(&resolved,lane,mode,WILL_NET_11G_24M,false);
+            assert(z.plane.window == (lane == WILL_WCP_P0 ? 2 : 4));
+            assert(!z.reused);
+            assert(z.plane.phy == (mode == WILL_ESPNOW_PHY_FIXED_CONTROL ? WILL_NET_11G_6M :
+                mode == WILL_ESPNOW_PHY_FIXED_DATA ? WILL_NET_11G_24M :
+                lane == WILL_WCP_P0 ? WILL_NET_11G_6M : WILL_NET_11G_24M));
+        }
+    }
+    will_net_phy_choice_t lease = will_net_phy_select(&resolved,WILL_WCP_P0,WILL_ESPNOW_PHY_BUSY_LEASE,WILL_NET_11G_24M,true);
+    assert(lease.reused && lease.plane.phy == WILL_NET_11G_24M && lease.plane.window == 2);
+    lease = will_net_phy_select(&resolved,WILL_WCP_P0,WILL_ESPNOW_PHY_BUSY_LEASE,WILL_NET_11G_6M,true);
+    assert(!lease.reused && lease.plane.phy == WILL_NET_11G_6M && lease.plane.window == 2);
+    lease = will_net_phy_select(&resolved,WILL_WCP_P2,WILL_ESPNOW_PHY_BUSY_LEASE,WILL_NET_11G_24M,true);
+    assert(!lease.reused && lease.plane.phy == WILL_NET_11G_24M && lease.plane.window == 4);
+    requested.data.phy=WILL_NET_11G_6M;
+    assert(will_net_profile_resolve(&requested,&resolved));
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_PROFILE)==WILL_NET_11G_6M);
+    assert(will_net_plane(&resolved,WILL_WCP_P2).phy==WILL_NET_11G_6M);
+    assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,true,false));
+    assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,false,true));
+
     requested.control.phy = WILL_NET_11B_1M;
     requested.data.phy = WILL_NET_11G_54M;
     requested.data.window = 8;

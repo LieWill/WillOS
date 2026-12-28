@@ -216,6 +216,34 @@ void app_main(void) {
         return;
     }
     will_wcp_espnow_config_t *radio = &profile.radio;
+#ifdef CONFIG_WILL_TEST_WCP_POLICY
+    /* Historical A/B probes intentionally use the legacy layered 6/24
+     * profile and original credit windows, even when production is 24/24.
+     * Require explicit test config rather than silently changing baseline. */
+    will_net_profile_t baseline;
+    if (radio->custom_rate || radio->phy_policy != WILL_ESPNOW_PHY_PROFILE ||
+        !will_net_profile_resolve(&radio->profile, &baseline) ||
+        baseline.control.phy != WILL_NET_11G_6M || baseline.data.phy != WILL_NET_11G_24M ||
+        baseline.control.window != 2 || baseline.data.window != 4) {
+        puts("will_wcp_v1,FAIL,explicit_legacy_6_24_profile_required");
+        return;
+    }
+    radio->profile = baseline;
+    /* A/B candidates own their exact local policy transitions. In particular
+     * never let the new production credit-event default or a private test
+     * profile pre-enable a candidate at the initial JOIN. */
+    cfg->credit_wait = false;
+    cfg->multi_rto = false;
+#if defined(CONFIG_WILL_TEST_WCP_RELIABILITY_POLICY) || defined(CONFIG_WILL_TEST_WCP_ADAPTIVE_FEEDBACK)
+    /* Previous A/B rates remain distinct for diagnostics, but all actual
+     * submissions, including initial JOIN, use the fixed data (24M) rate. */
+    radio->phy_policy = WILL_ESPNOW_PHY_FIXED_DATA;
+    printf("will_wcp_v1,setup,role=%u,control_phy=%u,data_phy=%u,control_window=%u,data_window=%u,initial_phy=%u\n",
+           (unsigned)cfg->local_id, (unsigned)baseline.control.phy, (unsigned)baseline.data.phy,
+           (unsigned)baseline.control.window, (unsigned)baseline.data.window,
+           (unsigned)radio->phy_policy);
+#endif
+#endif
     if (cfg->peer_count > WILL_WCP_MAX_NODES - 1)
         return;
     radio->secure = cfg->secure;

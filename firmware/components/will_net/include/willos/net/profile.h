@@ -30,21 +30,92 @@ static inline will_net_plane_t will_net_plane(const will_net_profile_t *profile,
     return priority == WILL_WCP_P0 ? profile->control : profile->data;
 }
 
-/* A zero field inherits the build default. Host builds use Kconfig defaults. */
+/* Local PHY policy changes no WCP wire contract or submission windows. */
+typedef enum {
+    WILL_ESPNOW_PHY_PROFILE = 0,
+    WILL_ESPNOW_PHY_FIXED_CONTROL,
+    WILL_ESPNOW_PHY_FIXED_DATA,
+    WILL_ESPNOW_PHY_BUSY_LEASE
+} will_wcp_espnow_phy_policy_t;
+
+typedef struct {
+    will_net_plane_t plane;
+    bool reused;
+} will_net_phy_choice_t;
+
+/* Pure owner selection: `fresh_positive_feedback` must be true only for
+ * authenticated protocol ACK or nonzero WINDOW on the same peer, within a
+ * bounded data-rate lease. No data-plane window increase for P0. */
+static inline will_net_phy_choice_t will_net_phy_select(
+        const will_net_profile_t *profile, will_wcp_priority_t priority,
+        will_wcp_espnow_phy_policy_t policy, will_net_phy_t applied,
+        bool fresh_positive_feedback) {
+    will_net_phy_choice_t c = {.plane = will_net_plane(profile, priority)};
+    if (policy == WILL_ESPNOW_PHY_FIXED_CONTROL) c.plane.phy = profile->control.phy;
+    else if (policy == WILL_ESPNOW_PHY_FIXED_DATA) c.plane.phy = profile->data.phy;
+    else if (policy == WILL_ESPNOW_PHY_BUSY_LEASE && priority == WILL_WCP_P0 &&
+             fresh_positive_feedback && applied == profile->data.phy &&
+             profile->data.phy != profile->control.phy) {
+        c.plane.phy = applied;
+        c.reused = true;
+    }
+    return c;
+}
+
+/* Initial peer add/mod uses the effective P0 rate, not an unselected
+ * legacy control rate, so fixed-data mode does not require an initial
+ * switch on its first JOIN or reconnect. */
+static inline will_net_phy_t will_net_initial_phy(const will_net_profile_t *profile,
+    will_wcp_espnow_phy_policy_t policy) {
+    return will_net_phy_select(profile, WILL_WCP_P0, policy, WILL_NET_DEFAULT, false).plane.phy;
+}
+
+/* True for an effective, explicitly known fixed PHY. Split/lease/custom
+ * modes retain the earlier bounded polling path. */
+static inline bool will_net_credit_compatible(const will_net_profile_t *profile,
+        will_wcp_espnow_phy_policy_t policy, bool custom_rate) {
+    if (!profile || custom_rate || (unsigned)policy > WILL_ESPNOW_PHY_FIXED_DATA)
+        return false;
+    return policy == WILL_ESPNOW_PHY_FIXED_CONTROL ||
+           policy == WILL_ESPNOW_PHY_FIXED_DATA ||
+           profile->control.phy == profile->data.phy;
+}
+
+/* The tested 24 Mbps production defaults use real credit events. Explicit
+ * lower fixed profiles retain legacy waiting unless the app opts in. An
+ * explicit split/custom/lease policy never silently changes waiting behavior. */
+static inline bool will_net_credit_deployment(const will_net_profile_t *profile,
+        will_wcp_espnow_phy_policy_t policy, bool custom_rate,
+        bool default_enabled, bool explicit_request) {
+    return will_net_credit_compatible(profile, policy, custom_rate) &&
+        (explicit_request || (default_enabled &&
+            will_net_initial_phy(profile, policy) == WILL_NET_11G_24M));
+}
+
+/* A zero rate inherits the build default (fixed 24 Mbps on both planes
+ * unless the explicit Kconfig profile is enabled). Explicit nonzero
+ * app fields are still honored, including lower-rate compatibility. */
 static inline bool will_net_profile_resolve(const will_net_profile_t *requested,
                                             will_net_profile_t *resolved) {
     if (!requested || !resolved)
         return false;
 #ifdef ESP_PLATFORM
     const will_net_profile_t defaults = {
+#if defined(CONFIG_WILL_NET_EXPLICIT_PHY_PROFILE) && CONFIG_WILL_NET_EXPLICIT_PHY_PROFILE
         .control = {CONFIG_WILL_NET_CONTROL_PHY, CONFIG_WILL_NET_CONTROL_WINDOW},
         .data = {CONFIG_WILL_NET_DATA_PHY, CONFIG_WILL_NET_DATA_WINDOW},
+#else
+        /* A stale generated header can contain the former 6/24 defaults.
+         * Only the explicit compatibility option can select them. */
+        .control = {WILL_NET_11G_24M, CONFIG_WILL_NET_CONTROL_WINDOW},
+        .data = {WILL_NET_11G_24M, CONFIG_WILL_NET_DATA_WINDOW},
+#endif
         .rx_depth = CONFIG_WILL_NET_RX_DEPTH,
         .timeout_ms = CONFIG_WILL_NET_CALLBACK_TIMEOUT_MS,
     };
 #else
     const will_net_profile_t defaults = {
-        .control = {WILL_NET_11G_6M, 2}, .data = {WILL_NET_11G_24M, 4},
+        .control = {WILL_NET_11G_24M, 2}, .data = {WILL_NET_11G_24M, 4},
         .rx_depth = 16, .timeout_ms = 1000,
     };
 #endif

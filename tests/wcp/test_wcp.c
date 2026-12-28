@@ -41,6 +41,16 @@ static node_t nodes[9];
 static will_wcp_selftest_t board_tests[9];
 static bool board_mode, wide, mixed;
 static unsigned max_fragments, max_bytes, rpc_frames, busy_reports;
+static unsigned preflight_node, preflight_type;
+static bool initial_credit_wait;
+static bool fake_can_send_lane(void *ctx, uint8_t lane, uint8_t type) {
+    (void)lane;
+    return ((node_t *)ctx)->id != preflight_node || type != preflight_type;
+}
+static bool fake_credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
+    return lane!=UINT8_MAX && !fake_can_send_lane(ctx,lane,type);
+}
+
 static uint8_t master, isolated, block_view_to;
 static cluster_test_t cluster_tests[9];
 static packet_t packets[256], saved;
@@ -48,6 +58,7 @@ static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
     drop_src, blocked;
 static uint64_t now;
 static bool serial_model;
+static unsigned pressure_multi_drop;
 static uint64_t air_until, air_busy, air_frames, air_bytes;
 static uint64_t air_types[WILL_WCP_TYPE_COUNT], air_type_bytes[WILL_WCP_TYPE_COUNT];
 static uint64_t air_first[WILL_WCP_TYPE_COUNT], air_last[WILL_WCP_TYPE_COUNT];
@@ -124,6 +135,7 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
         air_last[h.type] = now;
         air_type_bytes[h.type] += length;
     }
+    if (pressure_multi_drop && h.type==WILL_WCP_ECHO && h.count>1 && h.fragment==1) { --pressure_multi_drop; return WILL_WCP_OK; }
     if (h.type == WILL_WCP_MOVE_PREPARED) ++combined_frames;
     if (h.type == WILL_WCP_MOVE_DATA) {
         data_frames++;
@@ -279,6 +291,7 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
     will_wcp_config_t c = {.local_id = id,
                            .epoch = epoch,
                            .secure = true,
+                           .credit_wait = initial_credit_wait,
                            .heartbeat_ms = serial_model ? 1000 : 120,
                            .retry_ms = wide ? 0 : 45,
                            .time_reference = 1,
@@ -288,6 +301,8 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
                                          .close = close_link,
                                          .send = send_frame,
                                          .hmac = hmac,
+                                         .can_send_lane = fake_can_send_lane,
+                                         .credit_waiting = fake_credit_waiting,
                                          .ctx = n}};
     for (unsigned j = 1; j <= size; ++j) {
         if (j == id)
@@ -2186,6 +2201,14 @@ void test_pma_transport(void);
 #include "gaddr_pressure_cases.inc"
 #include "wdsm_pressure_cases.inc"
 #include "serial_channel_cases.inc"
+#include "feedback_grace_cases.inc"
+#include "multi_rto_cases.inc"
+#include "feedback_priority_cases.inc"
+#include "phy_policy_cases.inc"
+#include "peer_pressure_cases.inc"
+#include "time_sync_cases.inc"
+#include "wcode_plan_cases.inc"
+#include "wcp_trace_cases.inc"
 #include "txn_batch_cases.inc"
 #include "fetch_batch_cases.inc"
 #include "rpc_round_cases.inc"
@@ -2228,6 +2251,45 @@ int main(int argc, char **argv) {
              !strcmp(argv[1], "serial_pressure") ||
              !strcmp(argv[1], "serial_runtime_pressure"))
         test_serial_channel(argv[1], !strcmp(argv[1], "serial_runtime_pressure"));
+    else if (!strcmp(argv[1], "phy_policy_mixed")) test_phy_policy(0);
+    else if (!strcmp(argv[1], "phy_policy_fixed6")) test_phy_policy(1);
+    else if (!strcmp(argv[1], "phy_policy_fixed24")) test_phy_policy(2);
+    else if (!strcmp(argv[1], "phy_policy_lease")) test_phy_policy(3);
+    else if (!strcmp(argv[1], "phy_policy_peer_fixed")) test_phy_policy(4);
+    else if (!strcmp(argv[1], "peer_pressure_guard_off") || !strcmp(argv[1], "peer_pressure_guard_on"))
+        test_peer_pressure(!strcmp(argv[1], "peer_pressure_guard_on"));
+    else if (!strcmp(argv[1], "adaptive_peer_baseline")) { peer_adaptive_case=1; test_peer_pressure(false); }
+    else if (!strcmp(argv[1], "adaptive_peer_combo")) { peer_adaptive_case=2; test_peer_pressure(false); }
+    else if (!strcmp(argv[1], "time_sync_idle_legacy") || !strcmp(argv[1], "time_sync_idle_consumer"))
+        test_time_sync_idle(!strcmp(argv[1], "time_sync_idle_consumer"));
+    else if (!strcmp(argv[1], "time_sync_clock"))
+        test_time_sync_clock();
+    else if (!strcmp(argv[1], "time_sync_runtime_legacy") || !strcmp(argv[1], "time_sync_runtime_consumer"))
+        test_time_sync_runtime(!strcmp(argv[1], "time_sync_runtime_consumer"));
+    else if (!strcmp(argv[1], "wcode_plan"))
+        test_wcode_plan();
+    else if (!strcmp(argv[1], "wcp_trace"))
+        test_wcp_trace();
+    else if (!strcmp(argv[1], "lane_preflight"))
+        test_lane_preflight();
+    else if (!strcmp(argv[1], "feedback_grace_off"))
+        test_feedback_grace(false);
+    else if (!strcmp(argv[1], "feedback_grace_on"))
+        test_feedback_grace(true);
+    else if (!strcmp(argv[1], "multi_rto_off"))
+        test_multi_rto(false);
+    else if (!strcmp(argv[1], "multi_rto_on"))
+        test_multi_rto(true);
+    else if (!strcmp(argv[1], "credit_event"))
+        test_credit_event();
+    else if (!strcmp(argv[1], "feedback_observed"))
+        test_feedback_observed();
+    else if (!strcmp(argv[1], "feedback_priority"))
+        test_feedback_priority();
+    else if (!strcmp(argv[1], "feedback_window_schedule"))
+        test_feedback_window_schedule();
+    else if (!strcmp(argv[1], "feedback_loss"))
+        test_feedback_loss();
     else if (!strcmp(argv[1], "wdsm_pressure"))
         test_wdsm_pressure();
     else if (!strcmp(argv[1], "wdsm_runtime_pressure"))

@@ -588,6 +588,19 @@ unsigned will_runtime_page_pull_batch(void *ctx, const will_code_page_t *p) {
     return p ? will_runtime_page_batch(ctx, p->unit.provider) : 0;
 #endif
 }
+will_code_pull_plan_t will_runtime_page_plan(will_runtime_t *r,
+    const will_code_page_t *p, bool enable) {
+    return will_wcode_wcp_page_plan(r && !r->stopping ? r->code : NULL, p, enable);
+}
+will_code_pull_plan_t will_runtime_page_pull_plan(void *ctx,
+    const will_code_page_t *p, bool enable) {
+#ifdef ESP_PLATFORM
+    will_runtime_t *r = ctx;
+    return will_wcode_wcp_page_plan_blocking(r && !r->stopping ? r->code : NULL, p, enable);
+#else
+    return will_runtime_page_plan(ctx, p, enable);
+#endif
+}
 unsigned will_runtime_page_batch(will_runtime_t *r, uint8_t peer) {
     return will_wcode_wcp_page_batch(r ? r->code : NULL, peer);
 }

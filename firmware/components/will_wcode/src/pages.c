@@ -474,15 +474,47 @@ static will_status_t finish_pull(will_code_space_t *s,
     if (!rc) s->stats.bytes += n;
     return rc;
 }
+static bool plan_valid(const will_code_pull_plan_t *plan, unsigned bytes) {
+    if (!plan || !plan->batch || plan->batch > 8192 || !bytes || bytes > PAGE)
+        return false;
+    if (!plan->requests) return plan->tail == 0;
+    return bytes == PAGE && plan->batch == 7188 && plan->tail == 8032 &&
+           plan->requests == 9;
+}
+will_code_pull_plan_t will_wcode_plan_page(unsigned bytes, unsigned max_batch,
+    unsigned single_payload, unsigned stride, unsigned rpc_hdr, bool enable) {
+    will_code_pull_plan_t plan = {.batch = max_batch <= 8192 ? max_batch : 0};
+    /* Only the measured v8 secure 1470-byte compact geometry. Eight
+     * five-fragment chunks plus a six-fragment tail; no extra RPC. */
+    if (enable && bytes == PAGE && max_batch == 8184 &&
+        single_payload == 1442 && stride == 1438 && rpc_hdr == 1)
+        plan = (will_code_pull_plan_t){.batch=7188, .tail=8032, .requests=9};
+    return plan;
+}
+unsigned will_wcode_plan_length(const will_code_pull_plan_t *plan,
+                                unsigned bytes, unsigned offset) {
+    if (!plan_valid(plan, bytes) || offset >= bytes) return 0;
+    if (plan->requests) {
+        unsigned tail_at = plan->batch * (plan->requests - 1u);
+        if (offset == tail_at) return plan->tail;
+        if (offset > tail_at || offset % plan->batch) return 0;
+        return plan->batch;
+    }
+    unsigned remaining = bytes - offset;
+    return remaining <= plan->batch ? remaining : plan->batch;
+}
+
 static will_status_t stream_async(will_code_space_t *s, const will_code_page_t *p,
                                  const will_code_pull_async_t *a, void *ctx,
-                                 unsigned batch, unsigned base, uint8_t *second) {
+                                 const will_code_pull_plan_t *plan,
+                                 unsigned base, uint8_t *second) {
     uint8_t *current = s->buffer;
     /* Keep writes on the existing buffer. The extra PSRAM buffer is only
      * a destination; copying back after finish avoids slow Flash-driver
      * external-memory bounce writes and never races a network producer. */
     uint8_t *next = second;
-    unsigned written = 0, received = batch, amount = batch;
+    unsigned amount = will_wcode_plan_length(plan, p->unit.byte_size, 0);
+    unsigned written = 0, received = amount;
     pull_time_t t;
     will_status_t rc = begin_pull(s, a, ctx, p, 0, current, amount, &t);
     if (rc) return rc;
@@ -493,8 +525,8 @@ static will_status_t stream_async(will_code_space_t *s, const will_code_page_t *
      * with each data write instead. */
     if (!erase_data(s, base)) return WILL_ERR_IO;
     while (written < PAGE) {
-        unsigned upcoming = p->unit.byte_size - received;
-        if (upcoming > batch) upcoming = batch;
+        unsigned upcoming = will_wcode_plan_length(plan, p->unit.byte_size, received);
+        if (!upcoming && received < p->unit.byte_size) return WILL_ERR_INVALID;
         if (upcoming) {
             rc = begin_pull(s, a, ctx, p, received, next, upcoming, &t);
             if (rc) return rc;
@@ -530,8 +562,9 @@ static uint8_t *pipeline_buffer(size_t bytes) {
 #endif
 }
 static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
-                             will_code_pull_t pull, void *ctx, unsigned batch,
+                             will_code_pull_t pull, void *ctx, const will_code_pull_plan_t *plan,
                              const will_code_pull_async_t *async_pull, int *out) {
+    unsigned batch = plan->batch;
     if (!s->durable_known) return WILL_ERR_IO;
     int target = -1, victim = -1, used = 0;
     index_t next = s->index;
@@ -563,7 +596,7 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
         second = pipeline_buffer(sizeof s->buffer);
     bool pipelined = second != NULL;
     if (pipelined) {
-        will_status_t rc = stream_async(s, p, async_pull, ctx, batch, base, second);
+        will_status_t rc = stream_async(s, p, async_pull, ctx, plan, base, second);
         free(second);
         if (rc) return rc;
     } else {
@@ -573,9 +606,14 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
         bool erased = false;
         while (written < PAGE) {
             if (received < p->unit.byte_size) {
-                unsigned n = p->unit.byte_size - received;
-                if (n > batch) n = batch;
-                if (n > sizeof s->buffer - pending) n = sizeof s->buffer - pending;
+                unsigned n = will_wcode_plan_length(plan, p->unit.byte_size, received);
+                if (!n) return WILL_ERR_INVALID;
+                if (n > sizeof s->buffer - pending) {
+                    /* Fixed plans retain coalescing behavior. The selected
+                     * fragment-aligned shape never splits a planned pull. */
+                    if (plan->requests) return WILL_ERR_INVALID;
+                    n = sizeof s->buffer - pending;
+                }
                 uint64_t started = now_us();
                 will_status_t rc = pull(ctx, p, received, s->buffer + pending, n);
                 uint64_t elapsed = now_us() - started;
@@ -594,7 +632,7 @@ static will_status_t install(will_code_space_t *s, const will_code_page_t *p,
             /* Fill the buffer where possible; flush before the next full pull
              * would be split across it. Final padding fills the remaining page. */
             unsigned remaining = p->unit.byte_size - received;
-            unsigned next = remaining < batch ? remaining : batch;
+            unsigned next = will_wcode_plan_length(plan, p->unit.byte_size, received);
             if (remaining && next <= sizeof s->buffer - pending)
                 continue;
             if (!remaining && pending < sizeof s->buffer &&
@@ -660,11 +698,18 @@ will_status_t will_wcode_acquire_page_async(will_code_space_t *s, uintptr_t pc,
                                             will_code_pull_t pull, void *ctx,
                                             unsigned batch,
                                             const will_code_pull_async_t *async_pull) {
-    if (!s || !batch || batch > sizeof s->buffer)
+    const will_code_pull_plan_t plan = {.batch = batch};
+    return will_wcode_acquire_page_planned(s, pc, pull, ctx, &plan, async_pull);
+}
+will_status_t will_wcode_acquire_page_planned(will_code_space_t *s, uintptr_t pc,
+    will_code_pull_t pull, void *ctx, const will_code_pull_plan_t *plan,
+    const will_code_pull_async_t *async_pull) {
+    if (!s || !plan || !plan->batch || plan->batch > sizeof s->buffer)
         return WILL_ERR_INVALID;
     const will_code_page_t *p = will_wcode_lookup(s->manifest, pc);
     if (!p)
         return WILL_ERR_NOT_FOUND;
+    if (!plan_valid(plan, p->unit.byte_size)) return WILL_ERR_INVALID;
     int i;
     for (i = 0; i < N; i++)
         if (matches(s->index.slot + i, p))
@@ -685,7 +730,7 @@ will_status_t will_wcode_acquire_page_async(will_code_space_t *s, uintptr_t pc,
     bool repeat = i < N;
     if (!repeat) {
         begin_bounce(s);
-        will_status_t rc = install(s, p, pull, ctx, batch, async_pull, &i);
+        will_status_t rc = install(s, p, pull, ctx, plan, async_pull, &i);
         free(s->bounce);
         s->bounce = NULL;
         if (rc)

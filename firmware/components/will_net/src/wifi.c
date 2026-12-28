@@ -3,6 +3,7 @@
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "willos/idf_crypto.h"
 #include "net_internal.h"
@@ -15,19 +16,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { RX_WAKE = UINT8_MAX };
+enum { RX_WAKE = UINT8_MAX, FEEDBACK_LEASE_US = 8000 };
 
 typedef struct {
     uint8_t source[6];
     uint16_t length;
+    uint32_t queued_us;
     uint8_t data[WILL_WCP_MAX_FRAME];
 } rx_item_t;
 static struct {
     QueueHandle_t rx, free_slots;
+    SemaphoreHandle_t event;
+    bool coalesced_wake;
+    will_wcp_espnow_diag_t diag;
+    int64_t drain_started_us, window_started_us;
+    unsigned window_wait_limit;
     rx_item_t *pool;
     unsigned callbacks;
     will_wcp_espnow_config_t config;
     will_net_profile_t profile;
+    will_wcp_espnow_phy_policy_t phy_policy;
+    /* Owner-established only by fresh data submissions; aggregate MAC
+     * failure invalidates all leases because callbacks aren't ticket-specific. */
+    int64_t last_data_us[WILL_WCP_MAX_NODES + 1];
     will_net_phy_t applied[WILL_WCP_MAX_NODES + 1];
     uint8_t peer_mac[WILL_WCP_MAX_NODES + 1][6];
     bool active, wifi, started, now, fault;
@@ -39,6 +50,31 @@ static struct {
     uint8_t local[6];
 } backend;
 static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
+
+/* Callback holds a lifetime reference, so the queue/event cannot be
+ * destroyed between selecting the wake target and signalling it. */
+static void notify_owner(bool packet_queued) {
+    portENTER_CRITICAL(&state_lock);
+    const bool coalesced = backend.coalesced_wake;
+    SemaphoreHandle_t event = backend.event;
+    QueueHandle_t rx = backend.rx;
+    ++backend.diag.wake_requests;
+    portEXIT_CRITICAL(&state_lock);
+    if (coalesced && event) {
+        if (xSemaphoreGive(event) != pdTRUE) {
+            portENTER_CRITICAL(&state_lock);
+            ++backend.diag.wake_coalesced;
+            portEXIT_CRITICAL(&state_lock);
+        }
+    } else if (!packet_queued && rx) {
+        uint8_t wake = RX_WAKE;
+        if (xQueueSend(rx, &wake, 0) != pdTRUE) {
+            portENTER_CRITICAL(&state_lock);
+            ++backend.diag.wake_marker_full;
+            portEXIT_CRITICAL(&state_lock);
+        }
+    }
+}
 
 static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
                        int length) {
@@ -52,42 +88,77 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     portEXIT_CRITICAL(&state_lock);
     if (!active)
         return;
-    bool dropped = false;
+    bool dropped = false, pool_empty = false, fifo_full = false;
     uint8_t index;
     if (!memcmp(info->des_addr, backend.local, 6)) {
         if (xQueueReceive(backend.free_slots, &index, 0) != pdTRUE) {
-            dropped = true;
+            dropped = pool_empty = true;
         } else {
             rx_item_t *item = &backend.pool[index];
             memcpy(item->source, info->src_addr, 6);
             item->length = length;
+            item->queued_us = (uint32_t)esp_timer_get_time();
             memcpy(item->data, data, length);
             if (xQueueSend(backend.rx, &index, 0) != pdTRUE) {
                 xQueueSend(backend.free_slots, &index, 0);
-                dropped = true;
-            }
+                dropped = fifo_full = true;
+            } else notify_owner(true);
         }
     }
     portENTER_CRITICAL(&state_lock);
     backend.dropped += dropped;
+    backend.diag.rx_pool_empty += pool_empty;
+    backend.diag.rx_queue_full += fifo_full;
     --backend.callbacks;
     portEXIT_CRITICAL(&state_lock);
 }
 
+/* Called under state_lock after a credit is returned. */
+static void finish_window_wait(int64_t now) {
+    if (backend.window_started_us && backend.pending < backend.window_wait_limit) {
+        backend.diag.window_blocked_us += now - backend.window_started_us;
+        backend.window_started_us = 0;
+        backend.window_wait_limit = 0;
+    }
+}
+
 static void send_cb(const esp_now_send_info_t *info,
                     esp_now_send_status_t status) {
-    (void)info;
     portENTER_CRITICAL(&state_lock);
     if (backend.active && backend.pending) {
-        backend.inflight_us = --backend.pending ? esp_timer_get_time() : 0;
+        const int64_t now = esp_timer_get_time();
+        if (backend.inflight_us && now >= backend.inflight_us) {
+            uint64_t gap = (uint64_t)(now - backend.inflight_us);
+            ++backend.diag.callback_gap_samples;
+            backend.diag.callback_gap_us_total += gap;
+            if (gap > backend.diag.callback_gap_us_max)
+                backend.diag.callback_gap_us_max = gap > UINT32_MAX ? UINT32_MAX : (uint32_t)gap;
+        }
+        backend.inflight_us = --backend.pending ? now : 0;
+        finish_window_wait(now);
+        if (!backend.pending && backend.drain_started_us) {
+            backend.diag.phy_drain_wait_us += now - backend.drain_started_us;
+            backend.drain_started_us = 0;
+        }
+        const bool failed = status != ESP_NOW_SEND_SUCCESS;
+        if (!info) {
+            ++backend.diag.cb_rate_unknown; backend.diag.cb_fail_unknown += failed;
+        } else if (info->rate == WIFI_PHY_RATE_6M) {
+            ++backend.diag.cb_rate6; backend.diag.cb_fail6 += failed;
+        } else if (info->rate == WIFI_PHY_RATE_24M) {
+            ++backend.diag.cb_rate24; backend.diag.cb_fail24 += failed;
+        } else {
+            ++backend.diag.cb_rate_other; backend.diag.cb_fail_other += failed;
+        }
         if (status == ESP_NOW_SEND_SUCCESS)
             ++backend.sent_ok;
-        else
+        else {
             ++backend.sent_failed;
+            memset(backend.last_data_us, 0, sizeof(backend.last_data_us));
+        }
         ++backend.callbacks;
         portEXIT_CRITICAL(&state_lock);
-        uint8_t wake = RX_WAKE;
-        xQueueSend(backend.rx, &wake, 0);
+        notify_owner(false);
         portENTER_CRITICAL(&state_lock);
         --backend.callbacks;
     }
@@ -126,12 +197,20 @@ static void close_backend(void *ctx) {
         vQueueDelete(backend.rx);
     if (backend.free_slots)
         vQueueDelete(backend.free_slots);
+    if (backend.event)
+        vSemaphoreDelete(backend.event);
+    backend.event = NULL;
+    backend.coalesced_wake = false;
+    backend.drain_started_us = backend.window_started_us = 0;
+    backend.window_wait_limit = 0;
     free(backend.pool);
     backend.rx = backend.free_slots = NULL;
     backend.pool = NULL;
     backend.now = backend.started = backend.wifi = backend.fault = false;
     backend.inflight_us = 0;
     backend.pending = 0;
+    backend.phy_policy = WILL_ESPNOW_PHY_PROFILE;
+    memset(backend.last_data_us, 0, sizeof(backend.last_data_us));
     memset(backend.applied, 0, sizeof(backend.applied));
     memset(backend.peer_mac, 0, sizeof(backend.peer_mac));
 }
@@ -169,8 +248,12 @@ static bool has_pending(void) {
 
 static void forget_rate(const uint8_t mac[6]) {
     for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id)
-        if (!memcmp(mac, backend.peer_mac[id], sizeof(backend.peer_mac[id])))
+        if (!memcmp(mac, backend.peer_mac[id], sizeof(backend.peer_mac[id]))) {
             backend.applied[id] = WILL_NET_DEFAULT;
+            portENTER_CRITICAL(&state_lock);
+            backend.last_data_us[id] = 0;
+            portEXIT_CRITICAL(&state_lock);
+        }
 }
 
 will_wcp_status_t will_wcp_espnow_peer_set(const will_wcp_peer_t *peer) {
@@ -189,13 +272,12 @@ will_wcp_status_t will_wcp_espnow_peer_set(const will_wcp_peer_t *peer) {
         existing ? esp_now_mod_peer(&info) : esp_now_add_peer(&info);
     if (err == ESP_OK) {
         forget_rate(info.peer_addr);
-        err = set_rate(info.peer_addr, backend.profile.control.phy);
+        const will_net_phy_t initial = will_net_initial_phy(&backend.profile, backend.phy_policy);
+        err = set_rate(info.peer_addr, initial);
         if (err != ESP_OK && !existing)
             esp_now_del_peer(info.peer_addr);
         if (peer->id && peer->id <= WILL_WCP_MAX_NODES) {
-            backend.applied[peer->id] = err == ESP_OK
-                                          ? backend.profile.control.phy
-                                          : WILL_NET_DEFAULT;
+            backend.applied[peer->id] = err == ESP_OK ? initial : WILL_NET_DEFAULT;
             memcpy(backend.peer_mac[peer->id], peer->mac, sizeof(peer->mac));
         }
     }
@@ -226,6 +308,8 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
     const will_wcp_espnow_config_t *config = ctx;
     const uint8_t zero[16] = {0};
     if (!config || backend.rx || !config->channel || config->channel > 13 ||
+        (unsigned)config->phy_policy > WILL_ESPNOW_PHY_BUSY_LEASE ||
+        (config->custom_rate && config->phy_policy != WILL_ESPNOW_PHY_PROFILE) ||
         config->peer_count > WILL_WCP_MAX_NODES - 1 ||
         (config->secure &&
          (config->peer_count > CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM ||
@@ -234,11 +318,16 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
     if (!will_net_profile_resolve(&config->profile, &backend.profile))
         return WILL_WCP_INVALID;
     backend.config = *config;
+    backend.phy_policy = config->phy_policy;
+    memset(backend.last_data_us, 0, sizeof(backend.last_data_us));
     uint8_t depth = backend.profile.rx_depth;
     backend.rx = xQueueCreate(depth + 1, sizeof(uint8_t));
     backend.free_slots = xQueueCreate(depth, sizeof(uint8_t));
     backend.pool = calloc(depth, sizeof(*backend.pool));
-    if (!backend.rx || !backend.free_slots || !backend.pool) {
+    backend.coalesced_wake = config->coalesced_wake;
+    if (backend.coalesced_wake) backend.event = xSemaphoreCreateBinary();
+    if (!backend.rx || !backend.free_slots || !backend.pool ||
+        (backend.coalesced_wake && !backend.event)) {
         close_backend(ctx);
         return WILL_WCP_BUSY;
     }
@@ -284,6 +373,9 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
         goto failed;
     portENTER_CRITICAL(&state_lock);
     backend.sent_ok = backend.sent_failed = backend.dropped = 0;
+    memset(&backend.diag, 0, sizeof(backend.diag));
+    backend.drain_started_us = backend.window_started_us = 0;
+    backend.window_wait_limit = 0;
     backend.active = true;
     portEXIT_CRITICAL(&state_lock);
     return WILL_WCP_OK;
@@ -301,6 +393,50 @@ static void check_watchdog(int64_t now_us) {
     }
 }
 
+typedef enum { PHY_DATA, PHY_FEEDBACK, PHY_MAINTENANCE, PHY_BUSINESS } phy_class_t;
+static phy_class_t phy_class(const will_wcp_header_t *h) {
+    if (h->flags & 3) return PHY_DATA;
+    switch (h->type) {
+    case WILL_WCP_ACK: case WILL_WCP_NACK: case WILL_WCP_WINDOW: case WILL_WCP_CANCEL:
+        return PHY_FEEDBACK;
+    case WILL_WCP_JOIN: case WILL_WCP_JOIN_REPLY: case WILL_WCP_HEARTBEAT:
+    case WILL_WCP_LEAVE: case WILL_WCP_TIME:
+        return PHY_MAINTENANCE;
+    default: return PHY_BUSINESS;
+    }
+}
+
+/* Called under state_lock. Never count preflight refusals as SDK BUSY. */
+static void window_refusal(unsigned lane, phy_class_t cls, unsigned limit, int64_t now, bool preflight) {
+    will_wcp_espnow_diag_t *d = &backend.diag;
+    if (preflight) {
+        ++d->window_preflight_blocked[lane];
+        if (cls == PHY_FEEDBACK) ++d->window_preflight_feedback;
+        if (cls == PHY_BUSINESS) ++d->window_preflight_business;
+        if (cls == PHY_MAINTENANCE) ++d->window_preflight_maintenance;
+    } else {
+        ++d->window_busy;
+        ++d->window_busy_lane[lane];
+        if (cls == PHY_FEEDBACK) ++d->window_busy_feedback;
+        if (cls == PHY_BUSINESS) ++d->window_busy_business;
+        if (cls == PHY_MAINTENANCE) ++d->window_busy_maintenance;
+    }
+    if (!backend.window_started_us) {
+        backend.window_started_us = now ? now : 1;
+        backend.window_wait_limit = limit;
+    } else if (limit < backend.window_wait_limit) backend.window_wait_limit = limit;
+}
+
+static bool positive_feedback(const will_wcp_header_t *h, const uint8_t *data,
+                              size_t header_size, size_t len) {
+    if (h->type == WILL_WCP_ACK) return true;
+    /* Zero bitmap (BUSY) and negative/cancellation feedback stay at the
+     * original control rate. Only already authenticated outgoing feedback. */
+    return h->type == WILL_WCP_WINDOW && h->length == 9 &&
+           header_size <= len && len - header_size >= 9 &&
+           will_wcp_read_le(data + header_size + 1, 8) != 0;
+}
+
 static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
                                     const uint8_t *data, size_t len) {
     (void)ctx;
@@ -309,16 +445,34 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
     if (!will_wcp_inspect(data, len, &header, &header_size) ||
         !header.dst || header.dst > WILL_WCP_MAX_NODES)
         return WILL_WCP_INVALID;
-    will_net_plane_t plane = will_net_plane(&backend.profile, header.flags & 3);
-    bool changed_rate = !backend.config.custom_rate &&
-        (backend.applied[header.dst] != plane.phy ||
-         memcmp(mac, backend.peer_mac[header.dst], 6));
+    const phy_class_t cls = phy_class(&header);
+    const bool same_peer = !memcmp(mac, backend.peer_mac[header.dst], 6);
+    const bool feedback = cls == PHY_FEEDBACK && positive_feedback(&header,data,header_size,len);
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
+    if (header.type == WILL_WCP_JOIN || header.type == WILL_WCP_JOIN_REPLY)
+        backend.last_data_us[header.dst] = 0;
+    const int64_t last = backend.last_data_us[header.dst];
+    const bool fresh = backend.config.secure && (header.flags & WILL_WCP_AUTH) &&
+                       same_peer && feedback && last &&
+                       now >= last && now-last <= FEEDBACK_LEASE_US;
+    will_net_phy_choice_t choice = will_net_phy_select(&backend.profile, header.flags & 3,
+        backend.phy_policy, backend.applied[header.dst], fresh);
+    will_net_plane_t plane = choice.plane;
+    bool changed_rate = !backend.config.custom_rate &&
+        (backend.applied[header.dst] != plane.phy || !same_peer);
     check_watchdog(now);
     if (!backend.active || backend.fault || backend.pending >= plane.window ||
         (changed_rate && backend.pending)) {
         bool fault = backend.fault || !backend.active;
+        if (!fault) {
+            if (changed_rate && backend.pending) {
+                ++backend.diag.phy_drain_busy;
+                if (!backend.drain_started_us) backend.drain_started_us = now;
+            }
+            if (backend.pending >= plane.window)
+                window_refusal(header.flags & 3, cls, plane.window, now, false);
+        }
         portEXIT_CRITICAL(&state_lock);
         return fault ? WILL_WCP_IO : WILL_WCP_BUSY;
     }
@@ -327,25 +481,115 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
      * cannot alter the PHY of any frame already given to ESP-NOW. */
     if (changed_rate) {
         esp_err_t err = set_rate(mac, plane.phy);
-        if (err != ESP_OK)
+        if (err != ESP_OK) {
+            if (map(err) == WILL_WCP_BUSY) {
+                portENTER_CRITICAL(&state_lock);
+                ++backend.diag.sdk_busy;
+                portEXIT_CRITICAL(&state_lock);
+            }
             return map(err);
+        }
+        portENTER_CRITICAL(&state_lock);
+        ++backend.diag.phy_changes;
+        if (cls == PHY_DATA) ++backend.diag.rate_changes_data;
+        else if (cls == PHY_FEEDBACK) ++backend.diag.rate_changes_feedback;
+        else if (cls == PHY_MAINTENANCE) ++backend.diag.rate_changes_maintenance;
+        else ++backend.diag.rate_changes_business;
+        portEXIT_CRITICAL(&state_lock);
         backend.applied[header.dst] = plane.phy;
         memcpy(backend.peer_mac[header.dst], mac, 6);
     }
     now = esp_timer_get_time();
     portENTER_CRITICAL(&state_lock);
+    /* A MAC failure can invalidate a lease between selection and reservation.
+     * Recompute on the next owner attempt instead of reusing a stale choice.
+     * As with every submit, a callback after reservation affects future frames. */
+    if (choice.reused && (!backend.last_data_us[header.dst] ||
+        now < backend.last_data_us[header.dst] ||
+        now - backend.last_data_us[header.dst] > FEEDBACK_LEASE_US)) {
+        portEXIT_CRITICAL(&state_lock);
+        return WILL_WCP_BUSY;
+    }
     if (!backend.pending++)
         backend.inflight_us = now ? now : 1;
+    /* Record the tentative lease before submit: a failure callback may
+     * run before esp_now_send returns and must be able to revoke it. */
+    if (backend.phy_policy == WILL_ESPNOW_PHY_BUSY_LEASE && !backend.config.custom_rate &&
+        cls == PHY_DATA && plane.phy == backend.profile.data.phy)
+        backend.last_data_us[header.dst] = now ? now : 1;
     portEXIT_CRITICAL(&state_lock);
     esp_err_t err = esp_now_send(mac, data, len);
     if (err != ESP_OK) {
         portENTER_CRITICAL(&state_lock);
-        if (!--backend.pending)
+        if (!--backend.pending) {
             backend.inflight_us = 0;
+            if (backend.drain_started_us) {
+                backend.diag.phy_drain_wait_us += esp_timer_get_time() - backend.drain_started_us;
+                backend.drain_started_us = 0;
+            }
+        }
+        finish_window_wait(esp_timer_get_time());
+        if (cls == PHY_DATA || choice.reused) backend.last_data_us[header.dst] = 0;
+        if (map(err) == WILL_WCP_BUSY) ++backend.diag.sdk_busy;
+        portEXIT_CRITICAL(&state_lock);
+    } else {
+        portENTER_CRITICAL(&state_lock);
+        will_wcp_espnow_diag_t *d = &backend.diag;
+        if (backend.config.custom_rate) ++d->custom_phy_tx;
+        else if (plane.phy == backend.profile.control.phy) {
+            if (cls == PHY_DATA) ++d->data_on_control; else ++d->control_on_control;
+        } else if (plane.phy == backend.profile.data.phy) {
+            if (cls == PHY_DATA) ++d->data_on_data;
+            else {
+                ++d->control_on_data;
+                if (cls == PHY_FEEDBACK) ++d->feedback_on_data;
+                else if (cls == PHY_MAINTENANCE) ++d->maintenance_on_data;
+                else ++d->business_p0_on_data;
+            }
+        }
+        if (choice.reused) ++d->lease_reused;
         portEXIT_CRITICAL(&state_lock);
     }
     return map(err);
 }
+
+static bool can_send_lane(void *ctx, uint8_t lane, uint8_t type) {
+    (void)ctx;
+    if (lane > WILL_WCP_P2) return true;
+    portENTER_CRITICAL(&state_lock);
+    int64_t now = esp_timer_get_time();
+    check_watchdog(now);
+    bool fixed = backend.phy_policy == WILL_ESPNOW_PHY_FIXED_DATA ||
+                 backend.phy_policy == WILL_ESPNOW_PHY_FIXED_CONTROL ||
+                 (backend.phy_policy == WILL_ESPNOW_PHY_PROFILE &&
+                  backend.profile.control.phy == backend.profile.data.phy);
+    unsigned limit = lane ? backend.profile.data.window : backend.profile.control.window;
+    bool blocked = fixed && backend.active && !backend.fault && backend.pending >= limit;
+    if (blocked) {
+        will_wcp_header_t h = {.flags = lane, .type = type};
+        window_refusal(lane, phy_class(&h), limit, now, true);
+    }
+    portEXIT_CRITICAL(&state_lock);
+    return !blocked;
+}
+
+/* Side-effect-free readiness query: a local callback/watchdog must
+ * remain armed. Split-rate PHY transitions and SDK no-memory without
+ * pending work keep the normal bounded poll instead. */
+static bool credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
+    (void)ctx; (void)type;
+    portENTER_CRITICAL(&state_lock);
+    bool fixed = will_net_credit_compatible(&backend.profile, backend.phy_policy,
+                                            backend.config.custom_rate);
+    unsigned control=backend.profile.control.window,data=backend.profile.data.window;
+    unsigned limit=lane==UINT8_MAX?(control>data?control:data):lane?data:control;
+    bool wait=fixed && (lane==UINT8_MAX||lane<=WILL_WCP_P2) && limit &&
+        backend.active&&!backend.fault&&backend.inflight_us&&backend.pending>=limit;
+    portEXIT_CRITICAL(&state_lock);
+    return wait;
+}
+
+static uint64_t trace_now_us(void *ctx) { (void)ctx;return (uint64_t)esp_timer_get_time(); }
 
 static bool can_send(void *ctx) {
     (void)ctx;
@@ -354,6 +598,7 @@ static bool can_send(void *ctx) {
     portENTER_CRITICAL(&state_lock);
     check_watchdog(esp_timer_get_time());
     bool available = backend.active && !backend.fault && backend.pending < limit;
+    if (backend.active && !backend.fault && !available) ++backend.diag.can_send_blocked;
     portEXIT_CRITICAL(&state_lock);
     return available;
 }
@@ -364,16 +609,77 @@ will_wcp_espnow_transport(const will_wcp_espnow_config_t *config) {
                                   .close = close_backend,
                                   .send = send_frame,
                                   .can_send = can_send,
+                                  .can_send_lane = can_send_lane,
+                                  .credit_waiting = credit_waiting,
+                                  .now_us = trace_now_us,
                                   .hmac = hmac,
                                   .ctx = (void *)config};
 }
 
-/* Called by a registered worker before it waits for its owner. A full
- * queue already guarantees a wake. Workers join before backend shutdown. */
+/* Called by a registered worker before it waits for its owner. The event
+ * coalesces control-only work independently of the pool of data RX slots. */
 void will_wcp_espnow_wake(void) {
-    uint8_t wake = RX_WAKE;
-    if (backend.rx)
-        xQueueSend(backend.rx, &wake, 0);
+    portENTER_CRITICAL(&state_lock);
+    bool active = backend.active;
+    if (active) ++backend.callbacks;
+    portEXIT_CRITICAL(&state_lock);
+    if (!active) return;
+    notify_owner(false);
+    portENTER_CRITICAL(&state_lock);
+    --backend.callbacks;
+    portEXIT_CRITICAL(&state_lock);
+}
+
+bool will_wcp_espnow_set_coalesced_wake(bool enabled) {
+    /* Owner only. Lazily allocate once; never free while callbacks can
+     * reference it. Default-off production uses no additional semaphore. */
+    if (!backend.active) return false;
+    if (enabled && !backend.event) {
+        SemaphoreHandle_t event = xSemaphoreCreateBinary();
+        if (!event) return false;
+        portENTER_CRITICAL(&state_lock);
+        backend.event = event;
+        portEXIT_CRITICAL(&state_lock);
+    }
+    portENTER_CRITICAL(&state_lock);
+    backend.coalesced_wake = enabled;
+    portEXIT_CRITICAL(&state_lock);
+    /* Wake the new path against callbacks racing the selection change.
+     * On the coalesced path the owner also checks/drains the RX FIFO before
+     * waiting, so stale marker/data cannot strand work across transition. */
+    notify_owner(false);
+    return true;
+}
+
+bool will_wcp_espnow_set_phy_policy(will_wcp_espnow_phy_policy_t policy) {
+    if ((unsigned)policy > WILL_ESPNOW_PHY_BUSY_LEASE) return false;
+    portENTER_CRITICAL(&state_lock);
+    bool ok = backend.active && !backend.fault &&
+              (!backend.config.custom_rate || policy == WILL_ESPNOW_PHY_PROFILE);
+    if (ok && backend.phy_policy != policy) {
+        backend.phy_policy = policy;
+        memset(backend.last_data_us,0,sizeof(backend.last_data_us));
+        ++backend.diag.policy_changes;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    return ok;
+}
+
+bool will_wcp_espnow_phy_idle(void) {
+    portENTER_CRITICAL(&state_lock);
+    const bool idle = backend.active && !backend.fault && !backend.pending;
+    portEXIT_CRITICAL(&state_lock);
+    return idle;
+}
+
+bool will_wcp_espnow_diag_sample(will_wcp_espnow_diag_t *out) {
+    if (!out) return false;
+    portENTER_CRITICAL(&state_lock);
+    *out = backend.diag;
+    out->pending = backend.pending;
+    bool active = backend.active;
+    portEXIT_CRITICAL(&state_lock);
+    return active;
 }
 
 bool will_wcp_espnow_step(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
@@ -407,20 +713,51 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
         wait = ticks >= portMAX_DELAY ? portMAX_DELAY - 1 : ticks;
     }
     uint8_t index;
-    bool received = xQueueReceive(backend.rx, &index, wait) == pdTRUE;
+    bool received;
+    if (backend.coalesced_wake) {
+        /* The producer posts the RX index or updates credit before give.
+         * Checking the FIFO then taking a binary semaphore is race-free:
+         * arrivals between check and sleep leave a pending token. A FIFO
+         * that remains nonempty after the batch limit triggers next step. */
+        received = xQueueReceive(backend.rx, &index, 0) == pdTRUE;
+        if (!received) {
+            xSemaphoreTake(backend.event, wait);
+            received = xQueueReceive(backend.rx, &index, 0) == pdTRUE;
+        } else xSemaphoreTake(backend.event, 0);
+    } else received = xQueueReceive(backend.rx, &index, wait) == pdTRUE;
+    bool useful_rx = false;
     uint64_t now = esp_timer_get_time() / 1000;
     will_wcp_advance(wcp, now);
-    for (unsigned i = 0; received && i < 8; ++i) {
+    /* With credit waiting enabled, completion-only RX_WAKE tokens no
+     * longer count against the eight real-frame batch. A second absolute
+     * dequeue cap bounds owner work even under concurrent callbacks. */
+    const bool credit_mode=wcp->credit_wait;
+    const unsigned dequeue_cap=credit_mode?(unsigned)backend.profile.rx_depth+8u:8u;
+    unsigned actual_rx=0,skipped=0;
+    for (unsigned i=0; received && i<dequeue_cap; ++i) {
         if (index < backend.profile.rx_depth) {
+            useful_rx = true;
             const rx_item_t *rx = &backend.pool[index];
-            will_wcp_receive(wcp, rx->source, rx->data, rx->length);
+            ++actual_rx;
+            const uint64_t dispatch_us=(uint64_t)esp_timer_get_time();
+            uint32_t queued=(uint32_t)dispatch_us-rx->queued_us;
+            portENTER_CRITICAL(&state_lock);
+            ++backend.diag.rx_queue_samples;
+            backend.diag.rx_queue_us_total += queued;
+            if (queued > backend.diag.rx_queue_us_max) backend.diag.rx_queue_us_max = queued;
+            portEXIT_CRITICAL(&state_lock);
+            will_wcp_receive_observed(wcp,rx->source,rx->data,rx->length,
+                                      dispatch_us-queued,dispatch_us);
             xQueueSend(backend.free_slots, &index, 0);
-        }
-        if (i + 1 < 8)
-            received = xQueueReceive(backend.rx, &index, 0) == pdTRUE;
+        } else if (credit_mode && index==RX_WAKE) ++skipped;
+        if (i+1>=dequeue_cap || actual_rx>=8) break;
+        received=xQueueReceive(backend.rx,&index,0)==pdTRUE;
     }
     portENTER_CRITICAL(&state_lock);
     check_watchdog(esp_timer_get_time());
+    ++backend.diag.owner_steps;
+    backend.diag.credit_wake_markers_skipped+=skipped;
+    if (!useful_rx) ++backend.diag.owner_idle_steps;
     uint32_t ok = backend.sent_ok, failed = backend.sent_failed,
              dropped = backend.dropped;
     backend.sent_ok = backend.sent_failed = backend.dropped = 0;

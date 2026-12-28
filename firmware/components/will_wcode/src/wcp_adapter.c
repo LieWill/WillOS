@@ -14,7 +14,8 @@ typedef struct {
     const will_code_page_t *page;
     void *dest;
     unsigned offset, length;
-    bool query_batch, dispatch;
+    bool query_batch, plan_enabled, dispatch;
+    will_code_pull_plan_t plan;
     will_status_t status;
     TaskHandle_t owner;
     _Atomic(TaskHandle_t) client;
@@ -219,6 +220,17 @@ unsigned will_wcode_wcp_page_batch(const will_wcode_wcp_t *r, uint8_t peer) {
         n = 8192;
     return n & ~3u;
 }
+will_code_pull_plan_t will_wcode_wcp_page_plan(const will_wcode_wcp_t *r,
+    const will_code_page_t *p, bool enable) {
+    will_wcp_peer_limits_t l;
+    if (!r || !p || r->closing ||
+        !will_wcp_peer_limits(r->net, p->unit.provider, &l) || l.max_message <= 5)
+        return (will_code_pull_plan_t){0};
+    const unsigned batch = (l.max_message > 8197 ? 8192 : l.max_message - 5) & ~3u;
+    return will_wcode_plan_page(p->unit.byte_size, batch, l.single_payload,
+        l.payload_stride, l.compact ? 1 : 5,
+        enable && l.secure && l.compact && l.frame_limit == 1470);
+}
 will_wcp_status_t
 will_wcode_wcp_page_request(will_wcode_wcp_t *r, const will_code_page_t *p,
                           unsigned offset, unsigned length, uint32_t timeout,
@@ -273,7 +285,7 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *r) {
         return;
     q->phase = WAITING;
     if (q->query_batch) {
-        q->length = will_wcode_wcp_page_batch(r, q->page->unit.provider);
+        q->plan = will_wcode_wcp_page_plan(r, q->page, q->plan_enabled);
         page_done(q, WILL_OK);
         return;
     }
@@ -376,27 +388,33 @@ will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
 
 unsigned will_wcode_wcp_page_batch_blocking(void *ctx,
                                            const will_code_page_t *p) {
+    return will_wcode_wcp_page_plan_blocking(ctx, p, false).batch;
+}
+will_code_pull_plan_t will_wcode_wcp_page_plan_blocking(void *ctx,
+                                           const will_code_page_t *p, bool enable) {
+    will_code_pull_plan_t none = {0};
     will_wcode_wcp_t *r = ctx;
     if (!r || !p || xPortInIsrContext() ||
         xTaskGetCurrentTaskHandle() == r->request.owner || r->closing)
-        return 0;
+        return none;
     page_request_t *q = &r->request;
     unsigned idle = EMPTY;
     if (!atomic_compare_exchange_strong(&q->phase, &idle, CLAIMED))
-        return 0;
+        return none;
     if (r->closing) {
         q->phase = EMPTY;
-        return 0;
+        return none;
     }
     q->page = p;
     q->query_batch = true;
     q->dispatch = false;
-    q->length = 0;
+    q->plan_enabled = enable;
+    q->plan = none;
     q->phase = QUEUED;
     if (r->config.wake)
         r->config.wake(r->config.ctx);
     while (xSemaphoreTake(q->signal, portMAX_DELAY) != pdTRUE) {}
-    unsigned result = q->status == WILL_OK ? q->length : 0;
+    will_code_pull_plan_t result = q->status == WILL_OK ? q->plan : none;
     q->phase = EMPTY;
     return result;
 }

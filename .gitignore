@@ -8,3 +8,6 @@ wcp_local_profile.h
 
 # Local per-board experiment pairing data
 pair.h
+
+# Retain full local per-operation benchmark data outside release commits.
+/docs/benchmarks/c61-20261228/wcp-*-local/

@@ -46,6 +46,7 @@ static will_code_space_t *space;
 static const will_code_manifest_t *directory;
 static will_code_pull_t pull;
 static will_code_batch_t batch_limit;
+static will_code_plan_t planner;
 static will_code_pull_async_t async_pull;
 static _Atomic(void *) source;
 #ifdef CONFIG_WILL_CODE_TRAP
@@ -177,20 +178,25 @@ static will_status_t start_loader(const will_code_manifest_t *m,
     ready = true;
     return WILL_OK;
 }
-will_status_t will_wcode_start_with_pipeline(const will_code_manifest_t *m,
-                                              will_code_pull_t fetch, void *ctx,
-                                              will_code_batch_t batch,
-                                              const will_code_pull_async_t *async) {
+will_status_t will_wcode_start_with_plan(const will_code_manifest_t *m,
+    will_code_pull_t fetch, void *ctx, will_code_batch_t batch,
+    const will_code_pull_async_t *async, will_code_plan_t plan) {
     unsigned idle = IDLE;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
     will_status_t rc = start_loader(m, fetch, ctx);
     if (!rc) {
         batch_limit = batch;
+        planner = plan;
         async_pull = async ? *async : (will_code_pull_async_t){0};
     }
     phase = IDLE;
     return rc;
+}
+will_status_t will_wcode_start_with_pipeline(const will_code_manifest_t *m,
+    will_code_pull_t fetch, void *ctx, will_code_batch_t batch,
+    const will_code_pull_async_t *async) {
+    return will_wcode_start_with_plan(m, fetch, ctx, batch, async, NULL);
 }
 will_status_t will_wcode_start_with_batch(const will_code_manifest_t *m,
                                           will_code_pull_t fetch, void *ctx,
@@ -234,6 +240,7 @@ will_status_t will_wcode_stop(void *ctx) {
         directory = NULL;
         pull = NULL;
         batch_limit = NULL;
+        planner = NULL;
         async_pull = (will_code_pull_async_t){0};
         source = NULL;
     }
@@ -267,10 +274,15 @@ void __attribute__((used, noinline)) will_code_wait(void) {
             longjmp(unwind, 1);
         }
     const will_code_page_t *page = will_wcode_lookup(directory, pc);
-    unsigned batch = batch_limit && page ? batch_limit(source, page) : 0;
-    if (!batch) batch = 4096;
-    if (batch > 8192) batch = 8192;
-    error = will_wcode_acquire_page_async(space, pc, pull, source, batch,
+    will_code_pull_plan_t plan = planner && page ?
+        planner(source, page, true) : (will_code_pull_plan_t){0};
+    if (!plan.batch) {
+        unsigned batch = batch_limit && page ? batch_limit(source, page) : 0;
+        if (!batch) batch = 4096;
+        if (batch > 8192) batch = 8192;
+        plan = (will_code_pull_plan_t){.batch = batch};
+    }
+    error = will_wcode_acquire_page_planned(space, pc, pull, source, &plan,
         async_pull.begin && async_pull.finish ? &async_pull : NULL);
     if (error)
         longjmp(unwind, 1);

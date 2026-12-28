@@ -57,6 +57,14 @@ typedef struct {
     unsigned bounce_bytes;  /* Zero: no bounce; experimental 4..1024 aligned. */
     bool preerase;          /* No background work without explicit step calls. */
 } will_code_write_options_t;
+/* Fixed (requests=tail=0) or one bounded, full-page fragment-aligned
+ * shape. Transport limits are snapshots; every pull still validates live
+ * peer limits/authentication. No new wire fields or parallel requests. */
+typedef struct { unsigned batch, tail, requests; } will_code_pull_plan_t;
+will_code_pull_plan_t will_wcode_plan_page(unsigned bytes, unsigned max_batch,
+    unsigned single_payload, unsigned stride, unsigned rpc_hdr, bool enable);
+unsigned will_wcode_plan_length(const will_code_pull_plan_t *, unsigned bytes,
+                                unsigned offset);
 typedef struct will_code_space will_code_space_t;
 /* Single loader task owns all calls. Manifest and backend context are borrowed.
  * Pull may block on a separate network owner. A successful acquire pins the
@@ -90,6 +98,9 @@ will_status_t will_wcode_acquire_page(will_code_space_t *, uintptr_t,
 will_status_t will_wcode_acquire_page_async(will_code_space_t *, uintptr_t,
                                             will_code_pull_t, void *, unsigned,
                                             const will_code_pull_async_t *);
+will_status_t will_wcode_acquire_page_planned(will_code_space_t *, uintptr_t,
+    will_code_pull_t, void *, const will_code_pull_plan_t *,
+    const will_code_pull_async_t *);
 will_status_t will_wcode_release_page(will_code_space_t *, uintptr_t);
 will_status_t will_wcode_evict_page(will_code_space_t *, uint32_t);
 will_code_stats_t will_wcode_stats(const will_code_space_t *);
