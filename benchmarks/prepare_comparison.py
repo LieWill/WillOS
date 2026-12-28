@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Overlay only the common v2 benchmark into a fresh detached history checkout.
 
-No private pair.h, generated sdkconfig, application image or run log is copied.
+No private pair.h/config/local, generated sdkconfig, application image or run log is copied.
 The historical firmware tree is left at the selected exact revision.
 """
 import argparse
 from pathlib import Path
 import shutil
 import subprocess
+
+from build_identity import CONFIG_FILES
 
 BASELINE = "852fe8d1eccb7e1e41c5578526c2d34e20a17b12"
 V3 = "c9491b01b392d0fb6395032ada2b8e35c0aea447"
@@ -34,6 +36,12 @@ def main():
         target = dest / "benchmarks" / file
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(suite / file, target)
+    # Copy only public common benchmark inputs, not current firmware Kconfig
+    # or production defaults, and never copy config/local pairing credentials.
+    for file in CONFIG_FILES:
+        target = dest / file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(root / file, target)
     print(f"Prepared {dest} at {args.revision}; install matching private pair.h separately.")
     print("Do not commit this overlay to the historical revision.")
 

@@ -1,0 +1,2 @@
+# Optional official ESP-IDF performance-oriented optimization level only.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y

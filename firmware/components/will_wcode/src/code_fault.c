@@ -63,6 +63,9 @@ static uint32_t mapped[LIMIT];
 enum { IDLE, CLAIMED, ACTIVE, LOAD, RETRY };
 static _Atomic unsigned phase;
 static atomic_bool ready;
+#if WILL_WCODE_DMA_ENABLED && !defined(CONFIG_WILL_CODE_TRAP)
+static bool deferred_unmap;
+#endif
 static TaskHandle_t worker;
 static RvExcFrame saved;
 static jmp_buf unwind;
@@ -175,6 +178,9 @@ static will_status_t start_loader(const will_code_manifest_t *m,
         RV_WRITE_CSR(CSR_PMACFG(14), 0);
         return WILL_ERR_IO;
     }
+#endif
+#if WILL_WCODE_DMA_ENABLED && !defined(CONFIG_WILL_CODE_TRAP)
+    deferred_unmap = false;
 #endif
     directory = m;
     loader = *config;
@@ -376,6 +382,21 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
         phase = IDLE;
         return rc;
     }
+#if WILL_WCODE_DMA_ENABLED
+    /* A prior timeout may leave hardware reading the loader's buffer.
+     * Even warm direct calls must not bypass this completion barrier. */
+    rc = will_wcode_dma_quiesce(space);
+    if (rc) {
+        phase = IDLE;
+        return rc;
+    }
+#ifndef CONFIG_WILL_CODE_TRAP
+    if (deferred_unmap) {
+        if (will_wcode_unmap_idle(space) != WILL_OK) abort();
+        deferred_unmap = false;
+    }
+#endif
+#endif
     worker = xTaskGetCurrentTaskHandle();
     error = WILL_OK;
 #ifdef CONFIG_WILL_CODE_TRAP
@@ -414,7 +435,16 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
 #else
     /* Remove executable aliases so every page touched in the next scope is
      * pinned. */
-    if (will_wcode_unmap_idle(space) != WILL_OK)
+    will_status_t unmap = will_wcode_unmap_idle(space);
+#if WILL_WCODE_DMA_ENABLED
+    if (unmap == WILL_ERR_BUSY) {
+        /* Pending DMA: preserve the original scope failure and defer
+         * clearing aliases. The entry barrier prevents another scope. */
+        deferred_unmap = true;
+        if (error == WILL_OK) error = WILL_ERR_BUSY;
+    } else
+#endif
+    if (unmap != WILL_OK)
         abort();
 #endif
     rc = error;
@@ -442,6 +472,13 @@ will_status_t will_wcode_probe_trap(uintptr_t pc) {
         return WILL_ERR_INVALID;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
+#if WILL_WCODE_DMA_ENABLED
+    will_status_t drained = will_wcode_dma_quiesce(space);
+    if (drained) {
+        phase = IDLE;
+        return drained;
+    }
+#endif
     if (!ready || trap_mask != UINT32_MAX ||
         !alias_matches(pc & ~(uintptr_t)(WILL_CODE_SIZE - 1), TRAP_PA)) {
         phase = IDLE;

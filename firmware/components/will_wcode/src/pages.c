@@ -1,6 +1,9 @@
 #include "willos/wcode/pages.h"
 #include <stdlib.h>
 #include <string.h>
+#if WILL_WCODE_DMA_ENABLED
+#include "dma_bounce.h"
+#endif
 #ifdef ESP_PLATFORM
 #include "esp_rom_crc.h"
 #include "esp_heap_caps.h"
@@ -56,8 +59,17 @@ struct will_code_space {
     bool durable_known, preerase_active, preerase_attempted;
     uint8_t preerase_slot, preerase_progress;
     uint32_t preerase_seq;
+#if WILL_WCODE_DMA_ENABLED
+    will_wcode_dma_t *dma;
+    unsigned dma_pending_bytes;
+    _Alignas(WILL_WCODE_DMA_ALIGN) uint8_t buffer[8192];
+#else
     uint8_t buffer[8192];
+#endif
 };
+#if WILL_WCODE_DMA_ENABLED
+static bool end_bounce(will_code_space_t *s);
+#endif
 static uint64_t now_us(void) {
 #ifdef ESP_PLATFORM
     return (uint64_t)esp_timer_get_time();
@@ -151,7 +163,11 @@ will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
     if (will_wcode_manifest_validate(m) != WILL_OK || !io.read || !io.write ||
         !io.erase || (io.mappings && (!io.map_rx || !io.unmap)))
         return NULL;
+#if WILL_WCODE_DMA_ENABLED
+    will_code_space_t *s = will_wcode_dma_space_alloc(sizeof(*s));
+#else
     will_code_space_t *s = calloc(1, sizeof(*s));
+#endif
     if (!s)
         return NULL;
     s->manifest = m;
@@ -310,6 +326,9 @@ static bool preerase_matches(const will_code_space_t *s, unsigned i) {
 }
 will_status_t will_wcode_configure_io(will_code_space_t *s,
                                      const will_code_write_options_t *options) {
+#if WILL_WCODE_DMA_ENABLED
+    if (s && s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
+#endif
     if (!s) return WILL_ERR_INVALID;
     will_code_write_options_t next = options ? *options : (will_code_write_options_t){0};
     if ((next.write_quantum & 3u) || next.write_quantum > sizeof s->buffer ||
@@ -321,6 +340,9 @@ will_status_t will_wcode_configure_io(will_code_space_t *s,
 }
 will_status_t will_wcode_preerase_step(will_code_space_t *s, bool demand,
                                       bool idle, bool pressure) {
+#if WILL_WCODE_DMA_ENABLED
+    if (s && s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
+#endif
     if (!s) return WILL_ERR_INVALID;
     if (!demand || !s->options.preerase) {
         will_wcode_preerase_discard(s);
@@ -461,8 +483,30 @@ static void begin_bounce(will_code_space_t *s) {
     if (esp_ptr_in_dram(s->buffer)) return;
     const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
     unsigned n = s->options.bounce_bytes;
+#endif
+#if WILL_WCODE_DMA_ENABLED
+    if (will_wcode_dma_source(s->buffer, sizeof s->buffer)) {
+        /* A full payload (<=1024) plus <=63 bytes alignment slack allows
+         * CPU head/tail and a DMA-aligned interior without changing the
+         * Flash write quantum. Keep the original allocation pointer. */
+        size_t size = s->options.bounce_bytes + WILL_WCODE_DMA_ALIGN - 1u;
+#ifdef ESP_PLATFORM
+        /* Extra 4 KiB headroom for the driver, backlog and per-copy
+         * TX/RX descriptors beyond the existing CPU-bounce reserves. */
+        if (heap_caps_get_free_size(caps) >= size + 8192 + 4096 &&
+            heap_caps_get_largest_free_block(caps) >= size + 4096 + 1024)
+#endif
+            s->bounce = will_wcode_dma_bounce_alloc(size);
+        if (s->bounce) {
+            s->dma = will_wcode_dma_open();
+            if (s->dma) ++s->stats.dma_eligible;
+        }
+        if (!s->dma) ++s->stats.dma_setup_failures;
+    }
+#endif
+#ifdef ESP_PLATFORM
     /* Preserve critical internal reserves, including the largest block. */
-    if (heap_caps_get_free_size(caps) >= n + 8192 &&
+    if (!s->bounce && heap_caps_get_free_size(caps) >= n + 8192 &&
         heap_caps_get_largest_free_block(caps) >= n + 4096)
         s->bounce = heap_caps_malloc(n, caps);
     if (s->bounce && (!esp_ptr_in_dram(s->bounce) || ((uintptr_t)s->bounce & 3u))) {
@@ -471,12 +515,78 @@ static void begin_bounce(will_code_space_t *s) {
     }
     sample_heap(s);
 #else
-    s->bounce = malloc(s->options.bounce_bytes);
+    if (!s->bounce) s->bounce = malloc(s->options.bounce_bytes);
 #endif
     if (!s->bounce) s->stats.bounce_fallbacks++;
 }
-static bool write_data(will_code_space_t *s, unsigned position,
-                       const uint8_t *buf, unsigned length) {
+#if WILL_WCODE_DMA_ENABLED
+static bool end_bounce(will_code_space_t *s) {
+    if (s->dma) {
+        if (s->dma_pending_bytes) {
+            if (!will_wcode_dma_poll(s->dma)) return false;
+            ++s->stats.dma_completed;
+            s->stats.dma_bytes += s->dma_pending_bytes;
+            s->dma_pending_bytes = 0;
+        }
+        if (!will_wcode_dma_close(s->dma)) return false;
+        s->dma = NULL;
+    }
+    free(s->bounce);
+    s->bounce = NULL;
+    return true;
+}
+will_status_t will_wcode_dma_quiesce(will_code_space_t *s) {
+    if (!s) return WILL_ERR_INVALID;
+    return !s->dma || end_bounce(s) ? WILL_OK : WILL_ERR_BUSY;
+}
+/* Only s->buffer is a DMA source; stream_async drains its independent
+ * network 'next' buffer before freeing it, including DMA timeout. A
+ * timed-out accepted transfer retains s and the original bounce and is
+ * never followed by a Flash write, CPU copy, or source-buffer reuse. */
+static will_status_t stage_dma(will_code_space_t *s, const uint8_t *buf,
+                               unsigned n, const uint8_t **out) {
+    uint8_t *dst = s->bounce;
+    uintptr_t addr = (uintptr_t)buf, base = (uintptr_t)s->buffer;
+    bool owned = addr >= base && n <= sizeof s->buffer &&
+                 addr - base <= sizeof s->buffer - n;
+    if (s->dma && owned && will_wcode_dma_source(buf, n)) {
+        unsigned residue = (uintptr_t)buf & (WILL_WCODE_DMA_ALIGN - 1u);
+        unsigned head = (WILL_WCODE_DMA_ALIGN - residue) & (WILL_WCODE_DMA_ALIGN - 1u);
+        if (head > n) head = n;
+        unsigned middle = (n - head) & ~(WILL_WCODE_DMA_ALIGN - 1u);
+        if (middle) {
+            dst += residue;
+            unsigned tail = n - head - middle;
+            memcpy(dst, buf, head);
+            memcpy(dst + head + middle, buf + head + middle, tail);
+            uint64_t started = now_us();
+            will_wcode_dma_result_t rc = will_wcode_dma_copy(s->dma, dst + head,
+                                                               buf + head, middle);
+            s->stats.dma_wait_us += now_us() - started;
+            if (rc != WILL_WCODE_DMA_REJECTED) {
+                ++s->stats.dma_submitted;
+                if (rc == WILL_WCODE_DMA_PENDING) {
+                    ++s->stats.dma_timeouts;
+                    s->dma_pending_bytes = middle;
+                    return WILL_ERR_TIMEOUT;
+                }
+                ++s->stats.dma_completed;
+                s->stats.dma_bytes += middle;
+                s->stats.dma_fallback_bytes += head + tail;
+                *out = dst;
+                return WILL_OK;
+            }
+            ++s->stats.dma_submit_failures;
+        }
+    }
+    memcpy(dst, buf, n);
+    s->stats.dma_fallback_bytes += n;
+    *out = dst;
+    return WILL_OK;
+}
+#endif
+static will_status_t write_data(will_code_space_t *s, unsigned position,
+                               const uint8_t *buf, unsigned length) {
     while (length) {
         unsigned n = length;
         if (s->options.write_quantum && (!s->options.bounce_bytes || s->bounce)) {
@@ -487,9 +597,14 @@ static bool write_data(will_code_space_t *s, unsigned position,
         const uint8_t *source = buf;
         if (s->bounce) {
             if (n > s->options.bounce_bytes) n = s->options.bounce_bytes;
+#if WILL_WCODE_DMA_ENABLED
+            will_status_t rc = stage_dma(s, buf, n, &source);
+            if (rc) return rc;
+#else
             memcpy(s->bounce, buf, n);
-            s->stats.bounce_bytes += n;
             source = s->bounce;
+#endif
+            s->stats.bounce_bytes += n;
         }
         s->stats.program_calls++;
         s->stats.program_bytes += n;
@@ -504,13 +619,13 @@ static bool write_data(will_code_space_t *s, unsigned position,
         uint64_t elapsed = now_us() - started;
         s->stats.program_us += elapsed;
         s->stats.write_us += elapsed;
-        if (!ok) return false;
+        if (!ok) return WILL_ERR_IO;
         s->stats.writes++;
         position += n;
         buf += n;
         length -= n;
     }
-    return true;
+    return WILL_OK;
 }
 typedef struct { uint64_t started, accepted; } pull_time_t;
 static will_status_t begin_pull(will_code_space_t *s,
@@ -623,10 +738,11 @@ static will_status_t stream_async(will_code_space_t *s, const will_code_page_t *
         }
         unsigned length = (amount + 3u) & ~3u;
         if (length > amount) memset(current + amount, 0, length - amount);
-        bool ok = write_data(s, base + written, current, length);
-        /* Drain even on I/O failure: the network task still owns next. */
+        will_status_t written_rc = write_data(s, base + written, current, length);
+        /* Drain even on I/O or DMA timeout: the network task still owns
+         * next, distinct from s->buffer retained by the pending DMA. */
         if (upcoming) rc = finish_pull(s, a, ctx, upcoming, &t);
-        if (!ok) return WILL_ERR_IO;
+        if (written_rc) return written_rc;
         if (rc) return rc;
         written += length;
         if (!upcoming) break;
@@ -639,7 +755,8 @@ static will_status_t stream_async(will_code_space_t *s, const will_code_page_t *
     while (written < PAGE) {
         unsigned n = PAGE - written;
         if (n > sizeof s->buffer) n = sizeof s->buffer;
-        if (!write_data(s, base + written, current, n)) return WILL_ERR_IO;
+        rc = write_data(s, base + written, current, n);
+        if (rc) return rc;
         written += n;
     }
     return WILL_OK;
@@ -734,8 +851,8 @@ static will_status_t install_remote_page(will_code_space_t *s, const will_code_p
             }
             unsigned n = pending & ~3u;
             if (n) {
-                if (!write_data(s, base + written, s->buffer, n))
-                    return WILL_ERR_IO;
+                will_status_t rc = write_data(s, base + written, s->buffer, n);
+                if (rc) return rc;
                 written += n;
                 pending -= n;
                 memmove(s->buffer, s->buffer + n, pending);
@@ -872,8 +989,14 @@ static will_status_t acquire_slow(will_code_space_t *s, uintptr_t pc,
     begin_bounce(s);
     rc = install_remote_page(s, p, c->pull, c->ctx, &plan,
         c->async_pull.begin && c->async_pull.finish ? &c->async_pull : NULL, &i);
+#if WILL_WCODE_DMA_ENABLED
+    /* A timed-out DMA is retained; never free its buffers early. The
+     * retryable cleanup gate below fences future mutating operations. */
+    if (!end_bounce(s) && rc == WILL_OK) rc = WILL_ERR_BUSY;
+#else
     free(s->bounce);
     s->bounce = NULL;
+#endif
     if (rc) {
         /* A failed install never publishes a spare. An uncertain index
          * still fences all future mutations until reopen. */
@@ -889,6 +1012,9 @@ static will_status_t acquire_slow(will_code_space_t *s, uintptr_t pc,
 static will_status_t acquire(will_code_space_t *s, uintptr_t pc,
                              const will_wcode_loader_config_t *c,
                              const will_code_pull_plan_t *fixed) {
+#if WILL_WCODE_DMA_ENABLED
+    if (s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
+#endif
     /* A verified, live mapping still needs the same manifest identity and
      * fixed plan validation as every other acquire. It needs no clock read,
      * digest, planner, I/O, or remap. Preserve the existing hit and pin path.
@@ -933,6 +1059,9 @@ will_status_t will_wcode_release_page(will_code_space_t *s, uintptr_t pc) {
     return WILL_ERR_INVALID;
 }
 will_status_t will_wcode_evict_page(will_code_space_t *s, uint32_t id) {
+#if WILL_WCODE_DMA_ENABLED
+    if (s && s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
+#endif
     if (s && !s->durable_known) return WILL_ERR_IO;
     for (int i = 0; s && id && i < N; i++)
         if (s->index.slot[i].id == id) {
@@ -951,6 +1080,9 @@ will_status_t will_wcode_evict_page(will_code_space_t *s, uint32_t id) {
 will_status_t will_wcode_close(will_code_space_t *s) {
     if (!s)
         return WILL_ERR_INVALID;
+#if WILL_WCODE_DMA_ENABLED
+    if (s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
+#endif
     for (int i = 0; i < N; i++)
         if (s->live[i].pins)
             return WILL_ERR_BUSY;
@@ -966,6 +1098,9 @@ will_code_stats_t will_wcode_stats(const will_code_space_t *s) {
 will_status_t will_wcode_unmap_idle(will_code_space_t *s) {
     if (!s)
         return WILL_ERR_INVALID;
+#if WILL_WCODE_DMA_ENABLED
+    if (s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
+#endif
     for (int i = 0; i < N; i++)
         if (!s->live[i].pins && !detach(s, i))
             return WILL_ERR_IO;

@@ -1,0 +1,2 @@
+# Private developer files are never part of portable configuration.
+/local/

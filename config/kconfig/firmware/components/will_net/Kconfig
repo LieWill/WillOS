@@ -1,0 +1,71 @@
+menu "WillOS ESP-NOW transport"
+
+config WILL_NET_EXPLICIT_PHY_PROFILE
+    bool "Override default fixed 24 Mbps with explicit control/data PHY rates"
+    default n
+    help
+        By default both planes use 802.11g at 24 Mbps, including startup
+        and reconnection, with no per-frame rate switch. Enable this
+        option to choose lower rates or restore the legacy 6/24 profile.
+        The old split defaults are deliberately not inherited by an old
+        generated sdkconfig unless this explicit opt-out is selected.
+        An application's nonzero profile fields or custom_rate still
+        override these build defaults.
+
+config WILL_NET_CONTROL_PHY
+    int "Control-plane PHY profile" if WILL_NET_EXPLICIT_PHY_PROFILE
+    range 1 4
+    default 2 if WILL_NET_EXPLICIT_PHY_PROFILE
+    default 3
+    help
+        1 selects 802.11b at 1 Mbps. 2, 3 and 4 select 802.11g
+        at 6, 24 and 54 Mbps respectively. Fixed 24 Mbps is the default.
+
+config WILL_NET_DATA_PHY
+    int "Data-plane PHY profile" if WILL_NET_EXPLICIT_PHY_PROFILE
+    range 1 4
+    default 3
+    help
+        Use the same PHY encoding as WILL_NET_CONTROL_PHY.
+
+config WILL_NET_LEGACY_CREDIT_POLL
+    bool "Use legacy send-credit polling instead of default fixed24 credit events"
+    default n
+    help
+        The fixed 24 Mbps production entry point defaults to waiting for
+        actual pending-credit callbacks or the transport watchdog, while
+        preserving P0 priority and all protocol/application deadlines.
+        Enable to opt out. Explicit split/custom/lease profiles and lower
+        fixed rates retain legacy polling unless a compatible application
+        explicitly requests credit events. A/B probes set their own modes.
+
+config WILL_NET_MULTI_RTO
+    bool "Enable experimental per-peer multi-fragment adaptive RTO"
+    default n
+    help
+        Independent size-class RTO and bounded terminal feedback probes
+        reduce duplicate transmissions in tests but have shown role- and
+        workload-specific tail-latency regressions. Opt in only when the
+        application has verified its latency and reliability requirements.
+
+config WILL_NET_CONTROL_WINDOW
+    int "Control-plane pending transmit window"
+    range 1 8
+    default 2
+
+config WILL_NET_DATA_WINDOW
+    int "Data-plane pending transmit window"
+    range 1 8
+    default 4
+
+config WILL_NET_RX_DEPTH
+    int "Receive buffer count"
+    range 2 64
+    default 16
+
+config WILL_NET_CALLBACK_TIMEOUT_MS
+    int "MAC transmit callback watchdog (ms)"
+    range 10 60000
+    default 1000
+
+endmenu

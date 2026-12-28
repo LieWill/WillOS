@@ -1,0 +1,49 @@
+config WILL_CODE_FAULT
+    bool "Experimental RV32 XIP demand paging (patched SDK)"
+    depends on IDF_TARGET_ESP32C61 && (ESP_SYSTEM_PMP_IDRAM_SPLIT || (ESP_SYSTEM_MEMPROT && ESP_SYSTEM_MEMPROT_PMP))
+    default n
+
+config WILL_CODE_FAULT_TRACE
+    bool "Trace code faults over the console"
+    depends on WILL_CODE_FAULT
+    default n
+    help
+        Log the saved registers after leaving the exception context.
+        Enable for validation only. Console output adds latency to each fault.
+
+config WILL_CODE_TRAP
+    bool "Shared illegal-instruction page (patched IDF 6.1.1)"
+    depends on WILL_CODE_FAULT
+    default y if WILL_PMA_WINDOW
+    default n
+    help
+        Keep verified mappings across calls. Requires the dedicated will_trap
+        partition and trusted RV32 images built with the trap-aware packer.
+
+config WILL_CODE_TRAP_PROBE
+    bool "Probe trap aliases before executing code"
+    depends on WILL_CODE_TRAP
+    default n
+
+config WILL_CODE_TRAP_SWEEP
+    bool "Exercise every aligned PC in the entire WCODE window"
+    depends on WILL_CODE_TRAP_PROBE
+    default n
+
+config WILL_WCODE_ASYNC_DMA
+    bool "Experimental WCODE PSRAM-to-internal bounce copy using DMA"
+    depends on IDF_TARGET_ESP32C61 && SPIRAM && SOC_ASYNC_MEMCPY_SUPPORTED && SOC_PSRAM_DMA_CAPABLE
+    depends on FREERTOS_SUPPORT_STATIC_ALLOCATION && !WILL_PMA_BUDDY
+    default n
+    help
+        Optional asynchronous AHB GDMA copying of aligned PSRAM source data
+        into an internal DMA-capable bounce buffer when the loader enables
+        the existing bounded bounce policy (normally 1024 bytes).
+        CPU handles unaligned edges; unavailable resources may fall back.
+        Wait for RX EOF before calling the normal Flash write API. WillOS
+        partition and NVS operations share a Flash gate. This is not direct
+        Flash DMA or parallel access during cache-off. Accepted DMA timeouts
+        retain the in-flight buffers and gate until completion; other gate
+        operations fail within a bound. Applications must avoid concurrent
+        OTA, direct Flash and uncoordinated SDK persistence, or keep this
+        experiment disabled. Existing CPU copying remains the default.

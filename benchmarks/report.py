@@ -81,9 +81,9 @@ def read_log(path, node, ready, nonce):
         else:
             require(data["BEGIN"], f"{where}: record before BEGIN")
             if tag == "LINK":
-                require(not data["LINK"] and not data["STAGE"] and not data["TOTAL"],
+                require(not data["LINK"] and not data["STAGE"] and not data["DMA"] and not data["TOTAL"],
                         f"{where}: duplicate or late LINK")
-            elif tag in ("STAGE", "TOTAL"):
+            elif tag in ("STAGE", "DMA", "TOTAL"):
                 require(data["LINK"] and not data["TOTAL"], f"{where}: unexpected {tag}")
             else:
                 require(data["TOTAL"], f"{where}: record before TOTAL")
@@ -174,6 +174,33 @@ def validate_stages(runs, mode):
     return stages
 
 
+def validate_dma(runs, stages, mode):
+    """Optional measured extension; older v2 captures have no DMA evidence."""
+    dma = runs[0]["DMA"]
+    require(not runs[1]["DMA"], "DMA stats must be from loader node")
+    if not dma:
+        return [], None
+    require(mode == "full" and sorted(row["i"] for row in dma) == list(range(5)),
+            "invalid DMA stage coverage")
+    settings = {row["configured"] for row in dma}
+    require(len(settings) == 1 and settings <= {0, 1}, "inconsistent DMA configuration")
+    configured = bool(next(iter(settings)))
+    cold = {row["i"]: row for row in stages if row["case"] == "cold"}
+    for row in dma:
+        if not configured:
+            require(not any(row[k] for k in FIELDS["DMA"].split()[3:]),
+                    "activity reported with DMA disabled")
+            continue
+        require(row["completed"] == row["submitted"] and row["timeouts"] == 0,
+                "completed cold load has unfinished or timed out DMA")
+        require(row["eligible"] in (0, 1) and (not row["submitted"] or row["eligible"] == 1),
+                "DMA used without eligible per-install driver")
+        require(bool(row["completed"]) == bool(row["bytes"]), "missing DMA transfer accounting")
+        require(row["bytes"] + row["fallback_bytes"] == cold[row["i"]]["bounce"],
+                "DMA/CPU bounce bytes disagree with stage accounting")
+    return dma, configured
+
+
 def write_csv(path, rows, fields=None):
     with path.open("w", newline="", encoding="utf-8") as out:
         writer = csv.DictWriter(out, fieldnames=fields or list(rows[0]))
@@ -193,6 +220,10 @@ def summarize(folder):
     cfg["physical"] = meta["physical"]
     cfg["link"] = validate_links(runs)
     stages = validate_stages(runs, cfg["mode"])
+    dma, dma_configured = validate_dma(runs, stages, cfg["mode"])
+    # None means the run contains no measured DMA stage records (historical
+    # firmware, or network mode). A configured run can still use CPU fallback.
+    cfg["wcode_dma_configured"] = dma_configured
     samples = [row for r in runs for row in r["SAMPLE"]]
     totals = [r["TOTAL"][0] for r in runs]
     cases = CASES if cfg["mode"] == "full" else NETWORK_CASES
@@ -219,6 +250,7 @@ def summarize(folder):
 
     for filename, rows, fields in (("samples", samples, FIELDS["SAMPLE"].split()),
                                    ("stages", stages, FIELDS["STAGE"].split()),
+                                   ("dma", dma, FIELDS["DMA"].split()),
                                    ("nodes", totals, FIELDS["TOTAL"].split()),
                                    ("summary", summary, None)):
         write_csv(folder / f"{filename}.csv", rows, fields)
@@ -241,6 +273,14 @@ def summarize(folder):
         for k in FIELDS["STAGE"].split()[3:]:
             lines.append(f"- {k} = {statistics.mean(x[k] for x in cold):.2f}")
         lines += ["", "阶段可重叠，不能相加推算总延迟。open_us 在加载计时之外。"]
+        if dma_configured is None:
+            lines += ["", "本轮未采集 DMA 搬运指标，不能据此认定启用、关闭或零回退。"]
+        else:
+            lines += ["", "## WCODE DMA（五次冷加载合计）", "",
+                      f"编译配置：{'启用' if dma_configured else '关闭'}。"
+                      "完成的DMA字节与CPU回退字节分别实测；不代表 Flash 编程使用 DMA。"]
+            for k in FIELDS["DMA"].split()[3:]:
+                lines.append(f"- {k} = {sum(x[k] for x in dma)}")
     else:
         lines += ["本轮 network 模式不执行代码 Flash 冷加载、重开或热调用。"]
     lines += ["", "## 全程网络和资源计数", "",

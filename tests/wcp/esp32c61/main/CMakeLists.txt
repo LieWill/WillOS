@@ -1,3 +1,12 @@
+# Central private header (never tracked); legacy main/ remains accepted.
+set(will_private_dir "")
+set(will_private_path "${CMAKE_CURRENT_LIST_DIR}/../../../../config/local/tests/wcp/esp32c61/main")
+if(EXISTS "${will_private_path}/wcp_local_profile.h")
+    if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/wcp_local_profile.h")
+        message(FATAL_ERROR "Both central and legacy wcp_local_profile.h exist; keep only one")
+    endif()
+    set(will_private_dir "${will_private_path}")
+endif()
 set(runtime_probe "runtime_probe.c")
 if(CONFIG_WILL_PMA_BUDDY)
     set(runtime_probe "buddy_radio.c")
@@ -9,4 +18,4 @@ elseif(CONFIG_WILL_TEST_PERF)
     set(runtime_probe "perf_radio.c")
 endif()
 idf_component_register(SRCS "bench_main.c" "bench_ip.c" "bench_profile.c" "selftest.c" "cluster.c" "${runtime_probe}"
-    INCLUDE_DIRS "." PRIV_REQUIRES esp_mm spi_flash will_wcode will_mmu will_wdsm will_net will_rpc will_runtime will_telemetry mbedtls esp_wifi esp_event esp_netif esp_timer nvs_flash lwip)
+    INCLUDE_DIRS "." PRIV_INCLUDE_DIRS ${will_private_dir} PRIV_REQUIRES esp_mm spi_flash will_wcode will_mmu will_wdsm will_net will_rpc will_runtime will_telemetry mbedtls esp_wifi esp_event esp_netif esp_timer nvs_flash lwip)

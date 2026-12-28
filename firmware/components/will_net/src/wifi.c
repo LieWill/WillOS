@@ -9,6 +9,7 @@
 #include "net_internal.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "willos/port/flash_gate.h"
 #include "sdkconfig.h"
 #include "willos/net/wcp_espnow.h"
 #include "willos/kernel/deadline.h"
@@ -352,13 +353,19 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
         goto failed;
     wifi_init_config_t wifi = WIFI_INIT_CONFIG_DEFAULT();
     wifi.nvs_enable = 0;
-    if (esp_wifi_init(&wifi) != ESP_OK)
-        goto failed;
+    /* PHY initialization/calibration may use NVS, even if Wi-Fi's
+     * ordinary config is in RAM. This lifecycle precedes loader use. */
+    if (!will_port_flash_gate_enter()) goto failed;
+    err = esp_wifi_init(&wifi);
+    will_port_flash_gate_leave();
+    if (err != ESP_OK) goto failed;
     backend.wifi = true;
-    if (esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK ||
-        esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
-        esp_wifi_start() != ESP_OK)
-        goto failed;
+    if (!will_port_flash_gate_enter()) goto failed;
+    err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) err = esp_wifi_start();
+    will_port_flash_gate_leave();
+    if (err != ESP_OK) goto failed;
     backend.started = true;
     if (esp_wifi_set_ps(WIFI_PS_NONE) != ESP_OK ||
         esp_wifi_set_channel(config->channel, WIFI_SECOND_CHAN_NONE) !=
@@ -822,13 +829,15 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
 esp_err_t will_wcp_espnow_next_epoch(uint8_t id, uint64_t *epoch) {
     if (!epoch || !id || id > WILL_WCP_MAX_NODES)
         return ESP_ERR_INVALID_ARG;
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
     esp_err_t err = nvs_flash_init();
     nvs_handle_t handle;
-    if (err != ESP_OK)
+    if (err == ESP_OK)
+        err = nvs_open("will_wcp", NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        will_port_flash_gate_leave();
         return err;
-    err = nvs_open("will_wcp", NVS_READWRITE, &handle);
-    if (err != ESP_OK)
-        return err;
+    }
     char key[12];
     snprintf(key, sizeof(key), "epoch_%u", id);
     uint64_t previous = 0;
@@ -841,6 +850,7 @@ esp_err_t will_wcp_espnow_next_epoch(uint8_t id, uint64_t *epoch) {
     if (err == ESP_OK)
         err = nvs_commit(handle);
     nvs_close(handle);
+    will_port_flash_gate_leave();
     if (err == ESP_OK)
         *epoch = previous + 1;
     return err;

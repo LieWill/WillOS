@@ -1,4 +1,5 @@
 #include "willos/port/port.h"
+#include "willos/port/flash_gate.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
@@ -19,7 +20,9 @@ esp_err_t will_port_info(will_port_info_t *out) {
         .psram_heap_bytes =
             heap_caps_get_total_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT),
     };
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
     esp_err_t result = esp_flash_get_size(NULL, &info.flash_bytes);
+    will_port_flash_gate_leave();
     if (result == ESP_OK)
         *out = info;
     return result;
@@ -28,8 +31,11 @@ esp_err_t will_port_info(will_port_info_t *out) {
 esp_err_t will_port_store_open(const char *label, will_port_store_t *out) {
     if (!label || !out)
         return ESP_ERR_INVALID_ARG;
+    /* Partition table may be lazily loaded/mapped on the first call. */
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
     const esp_partition_t *partition = esp_partition_find_first(
         ESP_PARTITION_TYPE_DATA, WILL_PORT_STORAGE_SUBTYPE, label);
+    will_port_flash_gate_leave();
     if (!partition)
         return ESP_ERR_NOT_FOUND;
     out->partition = partition;
@@ -50,21 +56,30 @@ esp_err_t will_port_store_read(const will_port_store_t *store, size_t offset,
                                void *data, size_t size) {
     if (!data || !valid_range(store, offset, size))
         return ESP_ERR_INVALID_ARG;
-    return esp_partition_read(store->partition, offset, data, size);
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
+    esp_err_t rc = esp_partition_read(store->partition, offset, data, size);
+    will_port_flash_gate_leave();
+    return rc;
 }
 
 esp_err_t will_port_store_write(const will_port_store_t *store, size_t offset,
                                 const void *data, size_t size) {
     if (!data || !valid_range(store, offset, size))
         return ESP_ERR_INVALID_ARG;
-    return esp_partition_write(store->partition, offset, data, size);
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
+    esp_err_t rc = esp_partition_write(store->partition, offset, data, size);
+    will_port_flash_gate_leave();
+    return rc;
 }
 
 esp_err_t will_port_store_erase(const will_port_store_t *store, size_t offset,
                                 size_t size) {
     if (!valid_range(store, offset, size))
         return ESP_ERR_INVALID_ARG;
-    return esp_partition_erase_range(store->partition, offset, size);
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
+    esp_err_t rc = esp_partition_erase_range(store->partition, offset, size);
+    will_port_flash_gate_leave();
+    return rc;
 }
 
 esp_err_t will_port_store_map(const will_port_store_t *store, size_t offset,
@@ -72,9 +87,11 @@ esp_err_t will_port_store_map(const will_port_store_t *store, size_t offset,
     if (!out || !valid_range(store, offset, size))
         return ESP_ERR_INVALID_ARG;
     will_port_mapping_t mapping;
+    if (!will_port_flash_gate_enter()) return ESP_ERR_TIMEOUT;
     esp_err_t result = esp_partition_mmap(store->partition, offset, size,
                                           ESP_PARTITION_MMAP_DATA,
                                           &mapping.data, &mapping.handle);
+    will_port_flash_gate_leave();
     if (result == ESP_OK)
         *out = mapping;
     return result;

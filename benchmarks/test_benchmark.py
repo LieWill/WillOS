@@ -132,6 +132,69 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(len((self.folder/"samples.csv").read_text().splitlines()), 1201)
         self.assertEqual(len((self.folder/"stages.csv").read_text().splitlines()), 1)
 
+    @staticmethod
+    def dma_rows(rows, *, enabled=True, transferred=49152):
+        at = next(i for i, (t, _) in enumerate(rows[0]) if t == "TOTAL")
+        for i in range(5):
+            values = dict(node=1, i=i, configured=int(enabled))
+            if enabled:
+                values.update(eligible=int(bool(transferred)), submitted=int(bool(transferred)),
+                              completed=int(bool(transferred)), bytes=transferred,
+                              fallback_bytes=65536-transferred)
+            rows[0].insert(at+i, ("DMA", row_for("DMA", **values)))
+
+    def test_dma_legacy_unknown(self):
+        fixture(self.folder, mode="full")
+        self.cli(0)
+        self.assertIsNone(json.loads((self.folder/"profile.json").read_text())["wcode_dma_configured"])
+
+    def test_dma_enabled(self):
+        fixture(self.folder, mode="full", modify=self.dma_rows)
+        self.cli(0)
+        self.assertTrue(json.loads((self.folder/"profile.json").read_text())["wcode_dma_configured"])
+        self.assertEqual(len((self.folder/"dma.csv").read_text().splitlines()), 6)
+
+    def test_dma_cpu_fallback_is_valid(self):
+        fixture(self.folder, mode="full", modify=lambda rows: self.dma_rows(rows, transferred=0))
+        self.cli(0)
+
+    def test_dma_disabled(self):
+        fixture(self.folder, mode="full", modify=lambda rows: self.dma_rows(rows, enabled=False))
+        self.cli(0)
+        self.assertFalse(json.loads((self.folder/"profile.json").read_text())["wcode_dma_configured"])
+
+    def test_dma_partial_records_fail(self):
+        def change(rows):
+            self.dma_rows(rows)
+            del rows[0][next(i for i, (t, _) in enumerate(rows[0]) if t == "DMA")]
+        fixture(self.folder, mode="full", modify=change)
+        self.cli(1)
+
+    def test_dma_unfinished_fails(self):
+        def change(rows):
+            self.dma_rows(rows)
+            field_change("DMA", "completed", 0)(rows)
+        fixture(self.folder, mode="full", modify=change)
+        self.cli(1)
+
+    def test_dma_wrong_bytes_fail(self):
+        def change(rows):
+            self.dma_rows(rows)
+            field_change("DMA", "bytes", 65536)(rows)
+        fixture(self.folder, mode="full", modify=change)
+        self.cli(1)
+
+    def test_dma_disabled_activity_fails(self):
+        def change(rows):
+            self.dma_rows(rows, enabled=False)
+            field_change("DMA", "submitted", 1)(rows)
+        fixture(self.folder, mode="full", modify=change)
+        self.cli(1)
+
+    def test_dma_outside_full_fails(self):
+        fixture(self.folder, modify=self.dma_rows)
+        self.cli(1)
+
     def test_no_capture(self):
         fixture(self.folder)
         (self.folder/"capture.json").unlink()

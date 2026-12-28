@@ -1,0 +1,6 @@
+// Both nodes use the same private file. Supply actual STA addresses and keys.
+#define MAC_1 { /* six bytes */ }
+#define MAC_2 { /* six bytes */ }
+#define BENCH_PMK { /* 16 bytes */ }
+#define BENCH_LMK { /* 16 independent bytes */ }
+#define BENCH_CHANNEL 6

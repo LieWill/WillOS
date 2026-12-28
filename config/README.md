@@ -1,0 +1,131 @@
+# WillOS 开发配置
+
+所有第一方**可配置项**集中从这里查找、维护。ESP-IDF 仍使用标准
+Kconfig/menuconfig 和 generated sdkconfig；本目录不是另一套运行时配置解析器。
+
+## 配置入口
+
+| 目录 | 用途 |
+|---|---|
+| [kconfig/firmware/main/Kconfig.projbuild](kconfig/firmware/main/Kconfig.projbuild) | WCP/集群、Leader、成员位图、页面大小、PSRAM/PMA、Quorum、遥测 |
+| [kconfig/firmware/components/will_net/Kconfig](kconfig/firmware/components/will_net/Kconfig) | PHY、发送窗口、RX 深度、回调看门狗、信用事件、实验 RTO |
+| [kconfig/firmware/components/will_mm/Kconfig](kconfig/firmware/components/will_mm/Kconfig) | 本地私有内存池 |
+| [kconfig/firmware/components/will_mmu/Kconfig](kconfig/firmware/components/will_mmu/Kconfig) | PMA 粒度、跨区复制块、Buddy 驻留实验 |
+| [kconfig/firmware/components/will_wcode/Kconfig](kconfig/firmware/components/will_wcode/Kconfig) | WCODE 取指缺页、trap、跟踪及可选 DMA 内存中转 |
+| [kconfig/tests/](kconfig/tests/) | 板级实验选项，保持原项目隔离，不混入生产菜单 |
+| [profiles/firmware/](profiles/firmware/) | 官方 C61 默认 + 目标补充、普通集群、PSRAM、PMA、Buddy 预设 |
+| [profiles/tests/code/](profiles/tests/code/), [profiles/tests/pma/](profiles/tests/pma/), [profiles/tests/wcp/](profiles/tests/wcp/) | 代码/内存/无线板级测试专用预设（包括手动 RUN、旧 PHY A/B） |
+| [profiles/benchmarks/c61/](profiles/benchmarks/c61/) | 双板 v2 严格固定 24 Mbps 性能测试预设 |
+| [profiles/performance.defaults](profiles/performance.defaults) | 可独立追加的 SDK 编译器性能优化级预设（不改网络/Flash 配置） |
+| [profiles/wcode-dma.defaults](profiles/wcode-dma.defaults) | 可追加的 C61 WCODE DMA 实验预设 |
+| [partitions/](partitions/) | 各项目的公开 Flash 分区布局；默认文件名按各项目路径指向此处 |
+| [templates/](templates/) | 节点部署、独立 WCP 测试和 benchmark 的公开配对模板 |
+| [project.cmake](project.cmake) | SDKCONFIG_DEFAULTS 兼容路径和构建级 BENCH/WCP 测试选项 |
+| `local/`（本地创建，Git 忽略） | 开发者私用配对头及自定义 defaults，禁止提交真实 MAC、密钥、固件和日志 |
+
+Kconfig 定义具有组件/项目作用域：旧 `Kconfig`/`Kconfig.projbuild`
+仅保留相对 `rsource` 入口，供 IDF 自动发现。普通生产构建不会意外载入
+板级测试项。外部 ESP-IDF 组件的第三方 Kconfig 仍由 SDK 提供，可通过
+menuconfig 或本地 defaults 配置。
+
+## 使用方式
+
+从仓库根目录，以 ESP-IDF v6.1.1 为例：
+
+```sh
+# 默认 C61 本地固件。项目会自动选择 config/profiles/firmware/sdkconfig.defaults。
+idf.py -C firmware -B /tmp/willos-local -D SDKCONFIG=/tmp/willos-local/sdkconfig build
+
+# 按顺序叠加预设，不改已生成的 sdkconfig。
+idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkconfig \
+    -D 'SDKCONFIG_DEFAULTS=../config/profiles/firmware/sdkconfig.defaults;../config/profiles/firmware/sdkconfig.cluster' build
+
+# 查看/修改当前构建配置的完整菜单，保存到生成的 SDKCONFIG 路径。
+idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkconfig menuconfig
+```
+
+`SDKCONFIG_DEFAULTS` 的相对路径从实际项目目录解析。旧命令（例如
+`sdkconfig.defaults;sdkconfig.cluster`）仍由项目 CMake 自动映射到中心
+公开预设；自定义路径原样保留。目标专用 `.esp32c61` 等后缀的 defaults
+保持 ESP-IDF 自动发现语义。启用新的默认值时使用新的生成目录：
+现存 `sdkconfig` 的显式值优先于 defaults，不能假设编辑 defaults
+会覆盖此前 menuconfig 选择；不要提交生成的 sdkconfig、build 或 SDK 补丁。
+
+如需自定义公共预设以外的开发设置，可将一个 defaults 文件保存到
+`config/local/`，作为列表最后一个参数（建议绝对路径）。不要直接
+编辑原项目目录的兼容镜像。修改中心公开配置后运行：
+
+```sh
+python config/sync_legacy.py --sync
+python config/sync_legacy.py
+git diff --check
+```
+
+默认命令验证 WillOS Kconfig 定义不重复、旧发现入口指向唯一中心源、
+公开 defaults/分区/模板兼容镜像一致、各预设中的 WillOS 配置存在，
+且默认分区文件确实位于中心分区目录。同步只复制这些公开表单，
+不会查阅、覆盖或输出任何 `config/local/`、私有头、生成配置。
+
+## 私密节点部署与测试配对
+
+复制公开模板到对应 `config/local/` 路径，逐节点填实际地址、信道、
+密钥和应用层配置。示例中的地址/密钥仅占位，禁止直接部署。
+
+| 用途 | 模板和本地目标（后缀 .example 删除） |
+|---|---|
+| 正式节点 | `config/templates/firmware/main/wcp_local_profile.h.example` → `config/local/firmware/main/wcp_local_profile.h` |
+| WCP 板级实验 | `config/templates/tests/wcp/esp32c61/main/wcp_local_profile.h.example` → `config/local/tests/wcp/esp32c61/main/wcp_local_profile.h` |
+| v2 benchmark | `config/templates/benchmarks/c61/main/pair.h.example` → `config/local/benchmarks/c61/main/pair.h` |
+
+旧组件内私有头仍可使用；同一个项目中中心私有头与旧私有头同时存在
+会直接拒绝构建，不会静默选择其中一份。WCODE 实验的 `tests/code/pair.py`
+会为指定 PACK 生成独立私密 `pair.h`，保持其原有生成/使用流程，不把真实密钥纳入版本库。
+
+生产 `local_radio.profile`、`custom_rate`、`phy_policy` 与
+`local_wcp` 内的运行时控制项（节点ID/成员/加密、MTU、heartbeat、重试、
+时隙等）通过模板关联的 C 型别定义填写；运行时 API 明确的非零 profile
+仍优先于构建默认。默认 PHY 依然是 24/24 Mbps、窗口 2/4、RX16、
+MAC 看门狗 1000 ms、正式固定24信用事件开启；实验多片 RTO 默认关闭。
+实验 `6/24` 只在明确的独立旧 profile 预设中使用。
+
+## 构建级参数与可选实验
+
+- `BENCH_NODE=1|2`、`BENCH_MODE=network|full`：见
+  [v2 benchmark](../benchmarks/README.md)。默认 network、两端身份/配置核验、
+  同一 nonce、手动 RUN（full 另需明确允许 Flash），不能上电自动测试。
+- `WCP_SANITIZE=ON|OFF`：主机 CTest ASan/UBSan 开关，默认 ON。
+- WCODE 独立实验的 `PACK`、`WCODE_MODE`、`RADIO`、`OFFLINE_MISS`
+  由 [tests/code/build.sh](../tests/code/build.sh) 和调用方选择，并不等同
+  ESP-IDF Kconfig；生成 SDKCONFIG/工具链/构建目录也可独立指定。
+- `profiles/performance.defaults` 仅显式启用官方 `CONFIG_COMPILER_OPTIMIZATION_PERF=y`，
+  默认优化等级不变，独立于 DMA 与网络；编译优化会改变生成的 sdkconfig/hash、
+  CPU 时间和可能的代码布局，不能将该模式与旧 -Og 原始 benchmark 直接归因。
+- `CONFIG_WILL_WCODE_ASYNC_DMA` 默认关闭，只有支持 PSRAM DMA 的 C61 且选择
+  既有 bounce 策略时才使用内存中转。可在实验 defaults 列表末尾追加
+  `../config/profiles/wcode-dma.defaults`（firmware 项目相对路径），或通过
+  menuconfig 显式开启。PSRAM GDMA 提交后必须等待 RX EOF，再调用正常 Flash 写入 API；
+  WillOS 内置分区/NVS 操作共享 Flash gate。已受理的 DMA 超时保留在途 buffer 和 gate
+  直到迟到 ISR，其他 gate 操作有界失败。外部应用 OTA、直接 Flash 或不经该门控的 SDK
+  后台持久化必须避免并发，否则关闭此实验。该选项不做主 Flash 直接 DMA、不跳过写入校验，
+  不承诺写 Flash 与 DMA 并行或已经实板测得收益。
+- DMA 启用不强制改变 PSRAM 的普通 malloc 分配策略；若 WCODE 源缓冲实际位于内部 RAM，
+  保留原先直接写入路径，不为制造 DMA 计数而增加一次复制。仅对外部 DMA 可达且对齐的
+  源、内部 DMA bounce 和满足保守堆余量条件的实际搬运启用；有效中转不超过 1 KiB，另有
+  对齐及 GDMA 驱动/描述符开销。需要观察真实传输时，使用配置一致的双 C61 `full` 基准，
+  追加 `../../config/profiles/wcode-dma.defaults`（相对于 `benchmarks/c61`），并确认
+  两端生成的 `CONFIG_WILL_WCODE_ASYNC_DMA=y`，关注 `dma.csv` 中的完成字节和 CPU 回退，
+  不把编译开关等同于实际搬运。该实验要求 FreeRTOS 静态信号量，暂不与独立
+  `WILL_PMA_BUDDY` 稀疏 MMU 实验同时启用；应用必须遵守单加载器所有权及对外部
+  直接 MMU/cache-state 操作的协调约束。同一设备不得让独立 loader/mapper 并发执行
+  `esp_mmu_map_virt`/unmap（包括 `will_port_store_unmap`）与仍在途的 PSRAM DMA。
+  其他应用/OTA 的直接 Flash 操作使用公开的
+  `will_port_flash_gate_enter/leave`（失败不得继续）；无法协调时保持 DMA 关闭。
+- 编译期构造的固定协议线格式、容量上限、算法常量不作为额外用户级配置
+  重复定义；需要修改它们时需按相应模块的协议兼容性评估。
+
+历史 852fe8d/V3 基准对照仍可由
+`benchmarks/prepare_comparison.py` 准备：它仅复制同一套公开探针和对应中心
+benchmark 配置，不把新生产 Kconfig 或私密配置覆盖到旧源码。
+严格 AB/BA 比较仍要求双方实际 sdkconfig SHA256 一致；新增选项会改变
+生成文件时必须按新的共同兼容配置实验或使用历史版本，不可篡改、忽略或
+伪造生成配置的哈希。历史报告保持原口径，不重算为新测试。

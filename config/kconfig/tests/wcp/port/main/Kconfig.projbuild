@@ -1,0 +1,8 @@
+menu "WillOS hardware experiment"
+    config WILL_PORT_PROBE_EXEC
+        bool "Run an experimental instruction mapping probe"
+        default n
+    config WILL_PORT_PROBE_FAULT
+        bool "Deliberately generate an instruction fault at the end"
+        default n
+endmenu

@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.22.1)
+include("${CMAKE_CURRENT_LIST_DIR}/../../config/project.cmake")
+will_project_config()
 set(EXTRA_COMPONENT_DIRS
     "../../firmware/components/will_kernel"
     "../../firmware/components/will_mmu"
@@ -17,15 +19,8 @@ set(EXTRA_COMPONENT_DIRS
     "../../firmware/components/will_wcode"
     "../../firmware/components/will_wdsm"
     "../../firmware/components/will_telemetry")
-set(BENCH_MODE "network" CACHE STRING "Benchmark workload: network (no WCODE Flash data writes) or full")
-set_property(CACHE BENCH_MODE PROPERTY STRINGS network full)
-if(NOT BENCH_MODE MATCHES "^(network|full)$")
-    message(FATAL_ERROR "Set -DBENCH_MODE=network or full")
-endif()
+will_benchmark_options()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-if(NOT BENCH_NODE MATCHES "^[12]$")
-    message(FATAL_ERROR "Set -DBENCH_NODE=1 or 2")
-endif()
 project(will_benchmark)
 # The benchmark is intentionally independent of the production app target.
 # Hash the final generated sdkconfig and actual source/SDK state on each build,

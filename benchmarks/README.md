@@ -12,7 +12,7 @@
 
 ## 构建（两角色独立生成 sdkconfig）
 
-复制 `benchmarks/c61/main/pair.h.example` 到 `main/pair.h`，填写两块板的 STA MAC，随机16字节 PMK/独立16字节 LMK；两角色使用同一份私有文件。不要提交此文件、编译产物或 Flash 镜像。以下在可用 ESP-IDF v6.1.1 环境执行。
+从仓库根目录复制 `config/templates/benchmarks/c61/main/pair.h.example` 到 `config/local/benchmarks/c61/main/pair.h`（先创建目录，旧的 `benchmarks/c61/main/pair.h` 仍兼容，但不能同时存在两份），填写两块板的 STA MAC，随机16字节 PMK/独立16字节 LMK；两角色使用同一份私有文件。不要提交此文件、编译产物或 Flash 镜像。探针构建预设统一位于 [config/profiles/benchmarks/c61](../config/profiles/benchmarks/c61)，旧路径仍兼容。以下在可用 ESP-IDF v6.1.1 环境执行。
 
 ```sh
 cd benchmarks/c61
@@ -60,12 +60,14 @@ Windows 可用 COM3/COM8 等实际设备名。默认不主动复位；已确认 
 | profile.json | 共同构建/配置/协商及两端 app SHA、物理角色、nonce |
 | samples.csv / summary.csv | 每批墙钟us、有效字节、操作数、均值及 nearest-rank 分位 |
 | stages.csv | full阶段记录；network仅标题 |
+| dma.csv | 支持该统计的固件逐次冷加载 DMA/CPU bounce 数据；无记录表示未采集（例如历史固件或 network），不是成功执行零次 |
 | nodes.csv | 两端回调速率、PHY变化、资源与协议统计 |
 | report.md | 单轮摘要 |
 
 - 读写和热调用分位是批内每次平均，不表示单次尾延迟；5组时P95/P99等于最大值。有效吞吐率排除组间空闲，并非无线PHY速率。
 - `retry/fast/mac_fail/busy/queue_ms` 仅在fetch/move的请求端操作窗口记录；其余组零表示未采集，非实测无重试。队列等待是累计软件首次发送前等待（并非从墙钟直接扣减的单一阶段），`busy` 是远端零接收窗口事件。
 - `feedback_matched` 为同ticket/分片的关联事件，`feedback_late = feedback_late_ack + feedback_late_window` 只计严格本机 enqueue < retry-decision < dispatch。避免重试为候选，非实际空口节省。历史852没有credit等待时长及额外RX避免计数，输出 `credit_timing=0/avoid_tracking=0` 与零占位；不得解读为实测零。
+- 可选 `CONFIG_WILL_WCODE_ASYNC_DMA` 默认关闭。启用后仅对符合条件的内存→内部 bounce 搬运提交 GDMA，并在普通 Flash API 前等待完成；没有宣称 Flash 写入本身用 DMA 或与 PSRAM DMA 并行。`dma.csv` 的 `configured` 是编译配置，`eligible/submitted/completed/bytes/fallback_bytes` 记录实际处理路径，`setup_failures/submit_failures/timeouts/wait_us` 区分建链、提交和等待；启用不等于每字节实际由 DMA 搬运。用于评估同条件下的 cold 实测，不改变跑测武装要求。
 - 冷加载不含准备性淘汰、open及批次查询；阶段可能交叠，不能直接求和。Flash擦除和写入受初始槽状态影响，须单独记录，不能用未配对旧结果作因果归因。映射热命中不再读性能时钟；只给slow-path记录lookup/fault分项。历史852不提供lookup/plan分项，零表示缺该项。
 - 无并发饱和、多物理节点、事务持久化、断电恢复、硬件异常入口或长时压力结论。
 

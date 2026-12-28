@@ -52,12 +52,13 @@ flowchart TD
 
 ```text
 WillOS/
+├── config/                # 唯一配置定义、构建预设、分区和私密配置模板
 ├── firmware/
 │   ├── main/              # app_main、节点部署配置和应用钩子
 │   ├── components/        # 分层 ESP-IDF 组件
 │   ├── patches/           # 独立实验所需 SDK 补丁
-│   ├── sdkconfig.defaults # C61 默认本地配置
-│   └── sdkconfig.cluster  # 集群 + Quorum + 100ms 遥测回归配置
+│   ├── sdkconfig.defaults # config/ 中预设的兼容镜像
+│   └── sdkconfig.cluster  # 同上，集群回归预设
 ├── tests/
 │   ├── wcp/               # 主机 CTest、故障注入、板级例程、基准、ELF 样本
 │   ├── code/              # XIP / WCODE 取指与分页独立实验
@@ -88,6 +89,8 @@ riscv32-esp-elf-gcc --version
 
 SDK 安装参考 [v6.1.1 官方发布](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) 和 [ESP32-C61 官方入门指南](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c61/get-started/index.html)。安装完整发布包（含子模块）和匹配工具链；普通固件不需要修改 SDK。
 
+开发配置统一维护在 [config/](config/README.md)：Kconfig 定义、所有项目 sdkconfig 预设、分区表、公开模板及按节点的私密头配置。常用设置集中在 `config/profiles/firmware/`；旧路径的 SDKCONFIG_DEFAULTS 参数仍兼容。修改公开配置后运行 `python config/sync_legacy.py --sync` 并检查差异。
+
 以下命令均在仓库根目录执行。构建目录放在仓库外，避免提交本地配置和固件产物。从 v5.5.4 迁移时使用新的构建目录和 sdkconfig，不要复用旧版 CMakeCache 或生成文件。
 
 ### 2. 运行主机回归
@@ -110,12 +113,12 @@ idf.py -C firmware -B /tmp/willos-local-idf611 -D SDKCONFIG=/tmp/willos-local-id
 
 默认目标为 ESP32-C61、8 MB Flash；WCP 默认关闭。正常启动日志包含平台信息和 `LOCAL`。
 
-若只需复现集群交叉编译（不烧录、不需要实际无线密钥），可使用独立的 [sdkconfig.cluster](firmware/sdkconfig.cluster)：
+若只需复现集群交叉编译（不烧录、不需要实际无线密钥），可使用独立的 [sdkconfig.cluster](config/profiles/firmware/sdkconfig.cluster)：
 
 ```bash
 idf.py -C firmware -B /tmp/willos-cluster-check-idf611 \
     -D SDKCONFIG=/tmp/willos-cluster-check-idf611/sdkconfig \
-    -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.cluster' build
+    -D 'SDKCONFIG_DEFAULTS=../config/profiles/firmware/sdkconfig.defaults;../config/profiles/firmware/sdkconfig.cluster' build
 ```
 
 该配置启用 WCP、集群、Quorum 和 100 ms 遥测，不改变普通固件的默认配置。完整官方 SDK 已安装且不使用外部组件时，若组件 Registry 网络检查阻塞，可临时设置 `IDF_COMPONENT_MANAGER=0` 后构建。
@@ -123,8 +126,11 @@ idf.py -C firmware -B /tmp/willos-cluster-check-idf611 \
 ### 4. 配置集群（2–8 节点）
 
 ```bash
-# 保留已有本地配置
-test -f firmware/main/wcp_local_profile.h || cp firmware/main/wcp_local_profile.h.example firmware/main/wcp_local_profile.h
+# 保留已有本地配置。若旧 firmware/main/wcp_local_profile.h 已存在，继续用旧路径，不创建第二份。
+if [ ! -f firmware/main/wcp_local_profile.h ] && [ ! -f config/local/firmware/main/wcp_local_profile.h ]; then
+    mkdir -p config/local/firmware/main
+    cp config/templates/firmware/main/wcp_local_profile.h.example config/local/firmware/main/wcp_local_profile.h
+fi
 idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluster-idf611/sdkconfig menuconfig
 ```
 
@@ -139,7 +145,7 @@ idf.py -C firmware -B /tmp/willos-cluster-idf611 -D SDKCONFIG=/tmp/willos-cluste
 | `WILL_MEMBER_QUORUM` | 可选，默认全员同步；开启后允许含领导者的严格多数服务 |
 | `WILL_TELEMETRY_PERIOD_MS` | 0 禁用；例如 100 表示最短 100 ms 采样间隔 |
 
-逐板编辑 `firmware/main/wcp_local_profile.h`。模板只是普通 WCP 占位配置，**不能直接用于安全集群**：
+逐板编辑 `config/local/firmware/main/wcp_local_profile.h`（或已有的旧私有头）。模板只是普通 WCP 占位配置，**不能直接用于安全集群**：
 
 - `local_wcp.local_id` 唯一，`secure = true`；为其他每台板配置真实 STA MAC、ID、`encrypted = true` 和 16 字节 LMK，每对设备使用独立、两端一致的密钥。
 - `local_radio.channel` 全组一致，并配置实际 16 字节 PMK。默认 **802.11g 固定 24/24 Mbps**（不是频率或信道带宽）；P0 控制/数据面提交窗口仍为 2/4。已配对的 peer 启动、重连和各 lane 发送均使用同一速率，不逐帧改速。生产启动日志应显示 `ESP-NOW PHY control=24 Mbps data=24 Mbps windows=2/4 mode=fixed`。

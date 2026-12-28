@@ -74,6 +74,10 @@ typedef struct {
     int64_t open_us, radio_us, wait_us;
     uint64_t plan_us, lookup_us, erase_us, write_us, verify_us, commit_us, map_us;
     uint64_t pipeline, fallback, bounce, bounce_fallback, sectors, internal, external;
+#if defined(WILL_WCODE_DMA_STATS_VERSION) && WILL_WCODE_DMA_ENABLED
+    uint64_t dma_eligible, dma_submitted, dma_completed, dma_bytes, dma_fallback_bytes;
+    uint64_t dma_timeouts, dma_setup_failures, dma_submit_failures, dma_wait_us;
+#endif
 } stage_t;
 /* Fixed small array, used only by the loader, published before loaded=1.
  * Do not print during any measured workload or between code rounds. */
@@ -92,6 +96,22 @@ static void print_stages(void) {
                r->erase_us, r->write_us, r->verify_us, r->commit_us, r->map_us,
                r->pipeline, r->fallback, r->bounce, r->bounce_fallback,
                r->sectors, r->internal, r->external);
+#ifdef WILL_WCODE_DMA_STATS_VERSION
+        if (!r->reopen) {
+#if WILL_WCODE_DMA_ENABLED
+            printf("BENCH_DMA node=1 i=%u configured=1 eligible=%llu submitted=%llu completed=%llu "
+                   "bytes=%llu fallback_bytes=%llu timeouts=%llu setup_failures=%llu "
+                   "submit_failures=%llu wait_us=%llu\n", r->index, r->dma_eligible,
+                   r->dma_submitted, r->dma_completed, r->dma_bytes, r->dma_fallback_bytes,
+                   r->dma_timeouts, r->dma_setup_failures, r->dma_submit_failures, r->dma_wait_us);
+#else
+            /* No DMA code/counters are allocated in the disabled build. */
+            printf("BENCH_DMA node=1 i=%u configured=0 eligible=0 submitted=0 completed=0 "
+                   "bytes=0 fallback_bytes=0 timeouts=0 setup_failures=0 submit_failures=0 wait_us=0\n",
+                   r->index);
+#endif
+        }
+#endif
     }
 }
 
@@ -284,7 +304,18 @@ static int code_round(unsigned index) {
             .verify_us=a.verify_us, .commit_us=a.commit_us-before.commit_us, .map_us=a.map_us,
             .pipeline=a.pipeline_pages, .fallback=a.pipeline_fallbacks, .bounce=a.bounce_bytes,
             .bounce_fallback=a.bounce_fallbacks, .sectors=sectors,
-            .internal=a.program_internal_bytes, .external=a.program_external_bytes
+            .internal=a.program_internal_bytes, .external=a.program_external_bytes,
+#if defined(WILL_WCODE_DMA_STATS_VERSION) && WILL_WCODE_DMA_ENABLED
+            .dma_eligible=a.dma_eligible-before.dma_eligible,
+            .dma_submitted=a.dma_submitted-before.dma_submitted,
+            .dma_completed=a.dma_completed-before.dma_completed,
+            .dma_bytes=a.dma_bytes-before.dma_bytes,
+            .dma_fallback_bytes=a.dma_fallback_bytes-before.dma_fallback_bytes,
+            .dma_timeouts=a.dma_timeouts-before.dma_timeouts,
+            .dma_setup_failures=a.dma_setup_failures-before.dma_setup_failures,
+            .dma_submit_failures=a.dma_submit_failures-before.dma_submit_failures,
+            .dma_wait_us=a.dma_wait_us-before.dma_wait_us
+#endif
         };
         if (pass) {
             unsigned sum = 0;

@@ -1,0 +1,2 @@
+# Optional experiment; append after the selected project defaults.
+CONFIG_WILL_WCODE_ASYNC_DMA=y

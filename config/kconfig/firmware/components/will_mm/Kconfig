@@ -1,0 +1,6 @@
+menu "WillOS private memory"
+    config WILL_LOCAL_SLOTS
+        int "Reserved internal heap slots (4 KiB each)"
+        range 1 8
+        default 4
+endmenu

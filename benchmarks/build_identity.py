@@ -11,10 +11,17 @@ import hashlib
 from pathlib import Path
 import subprocess
 
+CONFIG_FILES = (
+    "config/.gitignore", "config/project.cmake",
+    "config/profiles/benchmarks/c61/sdkconfig.defaults",
+    "config/partitions/benchmarks/c61/partitions.csv",
+    "config/templates/benchmarks/c61/main/pair.h.example",
+)
+
 SUITE_FILES = (
     "build_identity.py", "c61/CMakeLists.txt", "c61/main/CMakeLists.txt",
     "c61/main/suite.c", "c61/main/run_command.h", "c61/partitions.csv", "c61/sdkconfig.defaults",
-)
+) + tuple("../" + name for name in CONFIG_FILES)
 
 def git(root, *args):
     return subprocess.check_output(["git", "-C", str(root), *args])
@@ -47,6 +54,20 @@ def tree(root, subtree):
     return hash_files(root, listed(root, "--", subtree) +
                       listed(root, "--others", "--exclude-standard", "--", subtree))
 
+def firmware_identity(root):
+    original = tree(root, "firmware")
+    # Historical worktrees have no central production definitions: the common
+    # benchmark overlay must not change their firmware identity.
+    if not (root / "config/kconfig/firmware").is_dir():
+        return original
+    h = hashlib.sha256()
+    field(h, original)
+    for subtree in ("config/kconfig/firmware", "config/profiles/firmware",
+                    "config/partitions/firmware"):
+        field(h, subtree)
+        field(h, tree(root, subtree))
+    return h.hexdigest()
+
 def sdk_identity(sdk):
     h = hashlib.sha256()
     def repository(root, relative):
@@ -74,7 +95,7 @@ def main():
     p.add_argument("--mode", choices=("network", "full"), required=True)
     args = p.parse_args()
     source = git(args.source, "rev-parse", "HEAD").decode().strip()
-    firmware = tree(args.source, "firmware")
+    firmware = firmware_identity(args.source)
     sdk = sdk_identity(args.sdk)
     suite = hash_files(args.suite, SUITE_FILES)
     config = hashlib.sha256(args.sdkconfig.read_bytes()).hexdigest()

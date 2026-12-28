@@ -1,5 +1,14 @@
 #pragma once
 #include "willos/wcode/catalog.h"
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#define WILL_WCODE_DMA_STATS_VERSION 1
+#if (defined(CONFIG_WILL_WCODE_ASYNC_DMA) && CONFIG_WILL_WCODE_ASYNC_DMA) || defined(WILL_WCODE_DMA_TEST)
+#define WILL_WCODE_DMA_ENABLED 1
+#else
+#define WILL_WCODE_DMA_ENABLED 0
+#endif
 
 enum {
     WILL_CODE_BASE = 0x43e00000,
@@ -47,6 +56,14 @@ typedef struct {
     uint64_t program_calls, program_bytes, program_us;
     uint64_t program_internal_bytes, program_external_bytes, program_unknown_bytes;
     uint64_t bounce_bytes, bounce_fallbacks;
+#if WILL_WCODE_DMA_ENABLED
+    /* Only compiled into the opted-in profile. Counts real accepted and
+     * completed copies, not requests for DMA. fallback_bytes is CPU-staged
+     * bounce payload; a timed-out transfer is never written to Flash. */
+    uint64_t dma_eligible, dma_submitted, dma_completed, dma_bytes;
+    uint64_t dma_fallback_bytes, dma_timeouts, dma_setup_failures,
+        dma_submit_failures, dma_wait_us;
+#endif
     /* Background erase units succeeded, elapsed time including failures,
      * completed tokens, spent tokens, discarded tokens and failed commands. */
     uint64_t preerase_units, preerase_us, preerase_prepared, preerase_used,
@@ -100,7 +117,14 @@ will_status_t will_wcode_acquire_lazy(will_code_space_t *, uintptr_t,
                                       const will_wcode_loader_config_t *);
 will_code_space_t *will_wcode_open(const will_code_manifest_t *,
                                    will_code_backend_t);
+/* BUSY means pins or a quarantined DMA transaction remain. The caller
+ * must retain the space and retry; nothing is freed on BUSY. */
 will_status_t will_wcode_close(will_code_space_t *);
+#if WILL_WCODE_DMA_ENABLED
+/* Nonblocking completion/reclamation check for an execution scope that
+ * would otherwise bypass acquire (or alias cleanup after a failed fault). */
+will_status_t will_wcode_dma_quiesce(will_code_space_t *);
+#endif
 /* Loader-only experiments. NULL restores defaults. No extra task; each
  * preerase_step erases at most one 4 KiB unit. Pressure/idle pause progress;
  * loss of demand discards the token. No publication before SHA + CRC commit. */

@@ -17,6 +17,8 @@ FIELDS = {
               "cb_rate_other cb_rate_unknown phy_changes phy_drain_wait_us phy_drain_busy pending credit_timing avoid_tracking"),
     "STAGE": ("node case i open_us plan_us lookup_us pulls radio_us wait_us erase_us write_us "
               "verify_us commit_us map_us pipeline fallback bounce bounce_fallback sectors internal external"),
+    "DMA": ("node i configured eligible submitted completed bytes fallback_bytes timeouts "
+            "setup_failures submit_failures wait_us"),
     "SAMPLE": "node case bytes ops i us retry fast mac_fail busy queue_ms",
     "END": "node nonce status reason",
 }
