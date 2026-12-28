@@ -46,6 +46,8 @@ typedef struct {
     bool (*credit_waiting)(void *ctx, uint8_t lane, uint8_t type);
     /* Optional shared local monotonic microsecond time, for diagnostics only. */
     uint64_t (*now_us)(void *ctx);
+    /* Optional monotonic clock in the same domain as advance, for expiry. */
+    uint64_t (*deadline_now_ms)(void *ctx);
 } will_wcp_transport_t;
 
 typedef enum { WILL_TIME_SYNC_LEGACY = 0, WILL_TIME_SYNC_CONSUMER_ONLY } will_time_sync_policy_t;
@@ -214,11 +216,14 @@ typedef struct {
     uint32_t submit_busy, control_full;
     uint32_t preflight_blocked[3], preflight_control_blocked;
     uint32_t credit_wait_armed, credit_wait_suppressed, credit_wait_released;
+    uint32_t credit_wait_lane_armed[2], credit_wait_lane_suppressed[2], credit_wait_lane_released[2];
+    uint64_t credit_wait_ms[2]; /* owner-observed intervals, control / data */
     /* Validated matched feedback, one observation/item. Ordered means a
      * previously successful retry decision for the same live ticket and
      * acknowledged fragment can be correlated. Late is strict local order
      * enqueue < retry decision < owner dispatch. No RF-loss inference. */
     uint32_t feedback_observed, feedback_retry_ordered;
+    uint32_t feedback_due_before_dispatch, feedback_due_retry_avoided;
     uint32_t feedback_retry_late_ack, feedback_retry_late_window, feedback_retry_ambiguous;
     uint32_t feedback_dispatch_us_total, feedback_dispatch_us_max;
     /* Latest successful retry per transaction slot. Private caller-owned

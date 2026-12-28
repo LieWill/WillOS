@@ -175,8 +175,8 @@ static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
             uint64_t fresh = received & ~tx->acknowledged;
             if (!fresh || (received | tx->acknowledged) == full(tx->count))
                 return;
-            tx->acknowledged |= received;
             net_trace_feedback(w,tx,h->type,fresh);
+            tx->acknowledged |= received;
             multi_feedback(w,&w->peers[h->src],tx,fresh,false);
             w->peers[h->src].status.seen_ms = w->now;
             /* One early retry per gap. Repeated bitmaps cannot drain retries. */

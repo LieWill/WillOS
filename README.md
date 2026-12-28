@@ -6,6 +6,8 @@ WillOS 基于 ESP-IDF / FreeRTOS，为 ESP32-C61（目标模组 N8R2）提供统
 
 当前集群采用配置指定的单领导者协调、节点间直连的数据面。支持 1 个本地节点或最多 8 个集群节点（含领导者），所有节点使用同一套源代码，分别配置角色、节点 ID、MAC 地址和密钥。
 
+[双 C61 标准基准套件](benchmarks/README.md) 提供独立固件、双串口采集与 CSV 性能报告。
+
 ## 功能与状态
 
 | 能力 | 当前实现 |
@@ -199,7 +201,7 @@ ctest --test-dir /tmp/willos-host -R 'wcp_serial_(single_fetch|single_move|press
 | --- | --- |
 | 通信、帧格式、安全和状态机 | [WCP 协议](docs/wcp/protocol_spec.md) · [配置约束](docs/wcp/protocol_constraints.md) |
 | 地址空间、WDSM 与数据一致性 | [内存模型](docs/memory-model.md) · [地址与 PMA 实验](docs/vmem.md) · [C61 Buddy 双板实测](docs/c61-buddy-lab.md) |
-| 函数目录、ELF、分页加载 | [代码加载](docs/code-loading.md) · [分页实验](docs/code-paging.md) · [WCODE 例程](tests/wcp/wcode/README.md) |
+| 函数目录、ELF、分页加载 | [代码加载](docs/code-loading.md) · [分页实验](docs/code-paging.md) · [WCODE 例程](tests/wcp/wcode/README.md) · [WCP 与 WCODE Flash V3](docs/wcp/flash-v3.md) |
 | 固件生命周期、模块与应用 | [运行时](docs/runtime.md) · [组件索引](firmware/components/README.md) |
 | 主机回归、板级实验与实测计划 | [测试说明](tests/wcp/README.md) · [实机基准模板](docs/wcp/benchmark_report.md) |
 | 开发进度与历史方案 | [实施状态](docs/implementation-status.md) · [历史规划](docs/archive/planning/README.md) |

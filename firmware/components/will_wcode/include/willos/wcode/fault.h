@@ -8,7 +8,6 @@ will_status_t will_wcode_start(const will_code_manifest_t *, will_code_pull_t,
                                void *);
 /* Optional per-page transport limit, called in the loader task. Return zero
  * when unavailable to retain the default 4096-byte batch. */
-typedef unsigned (*will_code_batch_t)(void *, const will_code_page_t *);
 will_status_t will_wcode_start_with_batch(const will_code_manifest_t *,
                                           will_code_pull_t, void *,
                                           will_code_batch_t);
@@ -19,7 +18,11 @@ will_status_t will_wcode_start_with_pipeline(const will_code_manifest_t *,
                                           will_code_batch_t,
                                           const will_code_pull_async_t *);
 /* Explicit opt-in planner; NULL preserves the existing fixed-batch path. */
-typedef will_code_pull_plan_t (*will_code_plan_t)(void *, const will_code_page_t *, bool);
+/* io is explicit. Zero io keeps the backend's native grouping. */
+will_status_t will_wcode_start_configured(const will_code_manifest_t *,
+                                         const will_wcode_loader_config_t *);
+/* Loader task only, between execution scopes. One sector per call. */
+will_status_t will_wcode_background_step(bool demand, bool idle, bool pressure);
 will_status_t will_wcode_start_with_plan(const will_code_manifest_t *,
     will_code_pull_t, void *, will_code_batch_t, const will_code_pull_async_t *,
     will_code_plan_t);

@@ -229,7 +229,7 @@ will_code_pull_plan_t will_wcode_wcp_page_plan(const will_wcode_wcp_t *r,
     const unsigned batch = (l.max_message > 8197 ? 8192 : l.max_message - 5) & ~3u;
     return will_wcode_plan_page(p->unit.byte_size, batch, l.single_payload,
         l.payload_stride, l.compact ? 1 : 5,
-        enable && l.secure && l.compact && l.frame_limit == 1470);
+        enable);
 }
 will_wcp_status_t
 will_wcode_wcp_page_request(will_wcode_wcp_t *r, const will_code_page_t *p,

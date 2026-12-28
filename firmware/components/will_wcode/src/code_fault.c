@@ -1,4 +1,5 @@
 #include "esp_attr.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "riscv/csr.h"
@@ -44,10 +45,8 @@ extern bool will_sdk_code_map(uint32_t, uint32_t, bool);
 static will_port_store_t store;
 static will_code_space_t *space;
 static const will_code_manifest_t *directory;
-static will_code_pull_t pull;
-static will_code_batch_t batch_limit;
-static will_code_plan_t planner;
-static will_code_pull_async_t async_pull;
+static will_wcode_loader_config_t loader;
+static uint64_t background_us;
 static _Atomic(void *) source;
 #ifdef CONFIG_WILL_CODE_TRAP
 enum { LIMIT = WILL_CODE_SLOTS - 1 };
@@ -133,11 +132,12 @@ will_code_stats_t will_wcode_fault_stats(void) {
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return (will_code_stats_t){0};
     will_code_stats_t stats = space ? will_wcode_stats(space) : (will_code_stats_t){0};
+    stats.background_us = background_us;
     phase = IDLE;
     return stats;
 }
 static will_status_t start_loader(const will_code_manifest_t *m,
-                               will_code_pull_t fetch, void *ctx) {
+                                  const will_wcode_loader_config_t *config) {
     if (space)
         return WILL_ERR_BUSY;
     will_code_backend_t b;
@@ -159,6 +159,10 @@ static will_status_t start_loader(const will_code_manifest_t *m,
     b.unmap = unmap;
     b.mappings = LIMIT;
     space = will_wcode_open(m, b);
+    if (space && will_wcode_configure_io(space, &config->io) != WILL_OK) {
+        will_wcode_close(space);
+        space = NULL;
+    }
 #ifdef CONFIG_WILL_CODE_TRAP
     if (!space || !init_aliases()) {
         if (space)
@@ -173,25 +177,46 @@ static will_status_t start_loader(const will_code_manifest_t *m,
     }
 #endif
     directory = m;
-    pull = fetch;
-    source = ctx;
+    loader = *config;
+    background_us = 0;
+    source = config->ctx;
     ready = true;
     return WILL_OK;
+}
+will_status_t will_wcode_start_configured(const will_code_manifest_t *m,
+                                          const will_wcode_loader_config_t *c) {
+    if (!c || (!!c->async_pull.begin != !!c->async_pull.finish) ||
+        ((c->io.write_quantum | c->io.bounce_bytes) & 3u) ||
+        c->io.write_quantum > 8192 || c->io.bounce_bytes > 1024)
+        return WILL_ERR_INVALID;
+    unsigned idle = IDLE;
+    if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
+        return WILL_ERR_BUSY;
+    will_status_t rc = start_loader(m, c);
+    phase = IDLE;
+    return rc;
+}
+will_status_t will_wcode_background_step(bool demand, bool idle, bool pressure) {
+    unsigned state = IDLE;
+    if (xPortInIsrContext() || !xPortCanYield()) return WILL_ERR_INVALID;
+    if (!atomic_compare_exchange_strong(&phase, &state, CLAIMED))
+        return WILL_ERR_BUSY;
+    int64_t start = esp_timer_get_time();
+    will_status_t rc = space ? will_wcode_preerase_step(space, demand, idle, pressure)
+                             : WILL_ERR_INVALID;
+    background_us += esp_timer_get_time() - start;
+    phase = IDLE;
+    return rc;
 }
 will_status_t will_wcode_start_with_plan(const will_code_manifest_t *m,
     will_code_pull_t fetch, void *ctx, will_code_batch_t batch,
     const will_code_pull_async_t *async, will_code_plan_t plan) {
-    unsigned idle = IDLE;
-    if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
-        return WILL_ERR_BUSY;
-    will_status_t rc = start_loader(m, fetch, ctx);
-    if (!rc) {
-        batch_limit = batch;
-        planner = plan;
-        async_pull = async ? *async : (will_code_pull_async_t){0};
-    }
-    phase = IDLE;
-    return rc;
+    will_wcode_loader_config_t c = {
+        .pull = fetch, .ctx = ctx, .batch = batch, .planner = plan,
+        .io = {.write_quantum = 1024, .bounce_bytes = 1024},
+    };
+    if (async && async->begin && async->finish) c.async_pull = *async;
+    return will_wcode_start_configured(m, &c);
 }
 will_status_t will_wcode_start_with_pipeline(const will_code_manifest_t *m,
     will_code_pull_t fetch, void *ctx, will_code_batch_t batch,
@@ -238,10 +263,7 @@ will_status_t will_wcode_stop(void *ctx) {
         asm volatile("fence iorw,iorw; fence.i" ::: "memory");
         space = NULL;
         directory = NULL;
-        pull = NULL;
-        batch_limit = NULL;
-        planner = NULL;
-        async_pull = (will_code_pull_async_t){0};
+        loader = (will_wcode_loader_config_t){0};
         source = NULL;
     }
     phase = IDLE;
@@ -273,17 +295,7 @@ void __attribute__((used, noinline)) will_code_wait(void) {
             error = WILL_ERR_IO;
             longjmp(unwind, 1);
         }
-    const will_code_page_t *page = will_wcode_lookup(directory, pc);
-    will_code_pull_plan_t plan = planner && page ?
-        planner(source, page, true) : (will_code_pull_plan_t){0};
-    if (!plan.batch) {
-        unsigned batch = batch_limit && page ? batch_limit(source, page) : 0;
-        if (!batch) batch = 4096;
-        if (batch > 8192) batch = 8192;
-        plan = (will_code_pull_plan_t){.batch = batch};
-    }
-    error = will_wcode_acquire_page_planned(space, pc, pull, source, &plan,
-        async_pull.begin && async_pull.finish ? &async_pull : NULL);
+    error = will_wcode_acquire_lazy(space, pc, &loader);
     if (error)
         longjmp(unwind, 1);
 #ifdef CONFIG_WILL_CODE_TRAP

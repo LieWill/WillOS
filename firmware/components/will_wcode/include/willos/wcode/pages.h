@@ -51,15 +51,18 @@ typedef struct {
      * completed tokens, spent tokens, discarded tokens and failed commands. */
     uint64_t preerase_units, preerase_us, preerase_prepared, preerase_used,
         preerase_discarded, preerase_failed;
+    uint64_t lookup_us, plan_wait_us, fault_total_us, background_us;
+    uint64_t read_errors, hash_errors, erase_sector_count, erase_page_count;
+    uint64_t install_success_count, install_failure_count;
+    uint32_t min_internal_free, min_largest_internal;
 } will_code_stats_t;
 typedef struct {
     unsigned write_quantum; /* Zero: existing write grouping; 4-byte aligned. */
     unsigned bounce_bytes;  /* Zero: no bounce; experimental 4..1024 aligned. */
     bool preerase;          /* No background work without explicit step calls. */
 } will_code_write_options_t;
-/* Fixed (requests=tail=0) or one bounded, full-page fragment-aligned
- * shape. Transport limits are snapshots; every pull still validates live
- * peer limits/authentication. No new wire fields or parallel requests. */
+/* Fixed (requests=tail=0) or aligned repeated batches plus a final tail.
+ * The transport must validate live limits again on each request. */
 typedef struct { unsigned batch, tail, requests; } will_code_pull_plan_t;
 will_code_pull_plan_t will_wcode_plan_page(unsigned bytes, unsigned max_batch,
     unsigned single_payload, unsigned stride, unsigned rpc_hdr, bool enable);
@@ -78,6 +81,19 @@ typedef struct {
     will_status_t (*begin)(void *, const will_code_page_t *, unsigned, void *, unsigned);
     will_status_t (*finish)(void *);
 } will_code_pull_async_t;
+typedef unsigned (*will_code_batch_t)(void *, const will_code_page_t *);
+typedef will_code_pull_plan_t (*will_code_plan_t)(void *, const will_code_page_t *, bool);
+typedef struct {
+    will_code_pull_t pull;
+    will_code_pull_async_t async_pull;
+    will_code_batch_t batch;
+    will_code_plan_t planner;
+    will_code_write_options_t io;
+    void *ctx;
+} will_wcode_loader_config_t;
+/* Resolve the network plan only on a verified miss. */
+will_status_t will_wcode_acquire_lazy(will_code_space_t *, uintptr_t,
+                                      const will_wcode_loader_config_t *);
 will_code_space_t *will_wcode_open(const will_code_manifest_t *,
                                    will_code_backend_t);
 will_status_t will_wcode_close(will_code_space_t *);

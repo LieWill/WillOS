@@ -92,7 +92,7 @@ will_wcp_status_t will_wcp_start(will_wcp_t *w) {
         w->config.transport.close(w->config.transport.ctx);
         return WILL_WCP_INVALID;
     }
-    w->credit_blocked=false;
+    memset(w->credit_blocked,0,sizeof(w->credit_blocked));
     w->running = w->started_before = true;
     return WILL_WCP_OK;
 }
@@ -101,7 +101,7 @@ void will_wcp_stop(will_wcp_t *w) {
     if (!w || !w->running || w->stopping)
         return;
     w->stopping = true;
-    w->credit_blocked=false;
+    memset(w->credit_blocked,0,sizeof(w->credit_blocked));
     for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         peer_t *p = &w->peers[id];
         if (p->status.online)
@@ -333,20 +333,40 @@ bool will_wcp_cancel(will_wcp_t *w, uint32_t ticket) {
     return false;
 }
 
+bool net_tx_expired(const will_wcp_t *w, const tx_t *tx, uint64_t now) {
+    uint64_t ttl = ((uint64_t)w->config.retry_ms * 32 +
+        (uint64_t)w->config.slot_count * w->config.slot_ms * 16) * 16;
+    return (now >= tx->enqueued && now - tx->enqueued >= ttl) ||
+        (tx->expires && now >= tx->expires) ||
+        (w->adaptive && tx->sequence && now >= tx->first_sent &&
+         now - tx->first_sent >= 1500);
+}
+
+void net_expire_tx(will_wcp_t *w) {
+    for (unsigned i = 0; i < TX_SLOTS; ++i) {
+        tx_t *tx = &w->tx[i];
+        if (tx->dst && net_tx_expired(w, tx, w->now))
+            net_finish(w, tx, WILL_WCP_TIMEOUT);
+    }
+}
+
+void net_refresh_tx(will_wcp_t *w) {
+    if (!w->config.transport.deadline_now_ms) return;
+    uint64_t now = w->config.transport.deadline_now_ms(w->config.transport.ctx);
+    if (now <= w->now) return;
+    w->now = now;
+    net_expire_tx(w);
+}
+
 void will_wcp_advance(will_wcp_t *w, uint64_t now) {
     if (!w || !w->running || now < w->now)
         return;
     w->now = now;
+    net_expire_tx(w);
     uint64_t interval = w->config.heartbeat_ms;
     uint64_t assembly_ttl =
         (uint64_t)w->config.retry_ms * 32 +
         (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
-    uint64_t tx_ttl = assembly_ttl * 16;
-    for (unsigned i = 0; i < TX_SLOTS; ++i)
-        if (w->tx[i].dst && (now - w->tx[i].enqueued >= tx_ttl ||
-            (w->tx[i].expires && now >= w->tx[i].expires) ||
-            (w->adaptive && w->tx[i].sequence && now - w->tx[i].first_sent >= 1500)))
-            net_finish(w, &w->tx[i], WILL_WCP_TIMEOUT);
     for (unsigned i = 0; i < RX_SLOTS; ++i) {
         assembly_t *a = &w->rx[i];
         if (a->header.src && a->report_due && now >= a->report_due) {
@@ -483,11 +503,13 @@ bool will_wcp_secure(const will_wcp_t *w) { return w && w->config.secure; }
 uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
     if (!w || !w->running) return 0;
     uint64_t next = UINT64_MAX;
-    const bool credit_gate=net_credit_gate(w);
+    const bool control_gate=net_credit_gate(w, 0);
+    const bool data_gate = net_credit_gate(w, 1) ||
+        (control_gate && (w->control_count || w->stats.queue_depth[0]));
     uint64_t ttl = (uint64_t)w->config.retry_ms * 32 +
                    (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
 #define EARLIER(t) do { uint64_t due = (t); if (due < next) next = due; } while (0)
-    if (!credit_gate && w->control_count) EARLIER(w->now + 1);
+    if (!control_gate && w->control_count) EARLIER(w->now + 1);
     for (unsigned i=1; i<=WILL_WCP_MAX_NODES; ++i) {
         const peer_t *p=&w->peers[i];
         if (!p->config.id) continue;
@@ -512,6 +534,7 @@ uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
             EARLIER(t->busy_until);
             continue;
         }
+        bool credit_gate = t->priority ? data_gate : control_gate;
         unsigned inflight=0;
         for(unsigned f=0; f<t->count; ++f) {
             if(!(t->sent & bit(f)) || (t->acknowledged & bit(f))) continue;

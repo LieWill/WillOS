@@ -118,6 +118,10 @@ will_status_t will_runtime_page_pull(void *, const will_code_page_t *, unsigned,
                                      void *, unsigned);
 /* Optional pipeline adapter. Only the loader task may begin and finish. */
 extern const will_code_pull_async_t will_runtime_page_pull_async;
+#ifdef CONFIG_WILL_CODE_FAULT
+/* Loader task only. Owner must be servicing actions. Stop before close. */
+will_status_t will_runtime_code_background_step(will_runtime_t *, bool demand);
+#endif
 #endif
 unsigned will_runtime_page_batch(will_runtime_t *, uint8_t);
 /* Adapter for will_wcode_start_with_batch. */

@@ -112,8 +112,10 @@ struct will_wcp {
     uint32_t next_ticket, control_sequence;
     unsigned turn, control_count, control_burst;
     uint8_t guard_cooldown;
-    bool lane_preflight, credit_wait, credit_blocked;
-    uint8_t credit_lane, credit_type;
+    bool lane_preflight, credit_wait, credit_blocked[2];
+    uint8_t credit_lane[2], credit_type[2];
+    uint64_t credit_since[2];
+    bool draining_feedback;
     uint64_t feedback_enqueue_us, feedback_dispatch_us;
     bool feedback_priority;
     uint8_t feedback_overtakes;
@@ -136,14 +138,21 @@ static inline uint64_t full(unsigned count) {
     return count == 64 ? UINT64_MAX : bit(count) - 1;
 }
 
-bool net_credit_gate(const will_wcp_t *w);
-bool net_credit_defer(will_wcp_t *w);
+void net_expire_tx(will_wcp_t *w);
+void net_refresh_tx(will_wcp_t *w);
+bool net_credit_gate(const will_wcp_t *w, unsigned group);
+bool net_credit_defer(will_wcp_t *w, unsigned group);
 void net_credit_arm(will_wcp_t *w,uint8_t lane,uint8_t type);
 uint64_t net_trace_now_us(will_wcp_t *w);
 void net_trace_retry(will_wcp_t *w,const tx_t *tx,unsigned fragment,uint64_t decision_us);
 void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t received);
-will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
-                           const uint8_t *data);
+will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
+                           const uint8_t *data, const tx_t *tx);
+static inline will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer,
+                                          will_wcp_header_t *h, const uint8_t *data) {
+    return net_emit_tx(w, peer, h, data, NULL);
+}
+bool net_tx_expired(const will_wcp_t *, const tx_t *, uint64_t);
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                  uint32_t transaction, const uint8_t *data, uint8_t length);
 /* BUSY means a selected frame cannot yet use the transport. Keep its

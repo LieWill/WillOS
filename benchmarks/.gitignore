@@ -1,0 +1,6 @@
+c61/build*/
+c61/sdkconfig
+c61/sdkconfig.old
+c61/main/pair.h
+runs/
+__pycache__/

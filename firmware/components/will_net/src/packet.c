@@ -17,30 +17,45 @@ bool will_wcp_set_credit_wait(will_wcp_t *w, bool enabled) {
     if (!w || (enabled && (!w->config.transport.credit_waiting ||
                            !w->config.transport.can_send_lane))) return false;
     w->config.credit_wait = w->credit_wait = enabled;
-    w->credit_blocked = false;
+    memset(w->credit_blocked, 0, sizeof(w->credit_blocked));
     return true;
 }
 
-bool net_credit_gate(const will_wcp_t *w) {
-    return w->credit_wait && w->credit_blocked &&
-        w->config.transport.credit_waiting(w->config.transport.ctx,w->credit_lane,w->credit_type);
+bool net_credit_gate(const will_wcp_t *w, unsigned group) {
+    return w->credit_wait && w->credit_blocked[group] &&
+        w->config.transport.credit_waiting(w->config.transport.ctx,
+            w->credit_lane[group], w->credit_type[group]);
 }
 
 void net_credit_arm(will_wcp_t *w,uint8_t lane,uint8_t type) {
     if (!w->credit_wait || !w->config.transport.credit_waiting(
             w->config.transport.ctx,lane,type)) return;
-    if (!w->credit_blocked && w->trace) ++w->trace->credit_wait_armed;
-    w->credit_blocked=true; w->credit_lane=lane; w->credit_type=type;
+    unsigned first = lane == UINT8_MAX ? 0 : lane ? 1 : 0;
+    unsigned last = lane == UINT8_MAX ? 1 : first;
+    for (unsigned group = first; group <= last; ++group) {
+        if (!w->credit_blocked[group]) w->credit_since[group] = w->now;
+        if (!w->credit_blocked[group] && w->trace) {
+            ++w->trace->credit_wait_armed;
+            ++w->trace->credit_wait_lane_armed[group];
+        }
+        w->credit_blocked[group]=true;
+        w->credit_lane[group]=lane;
+        w->credit_type[group]=type;
+    }
 }
 
-bool net_credit_defer(will_wcp_t *w) {
-    if (!w->credit_blocked) return false;
-    if (net_credit_gate(w)) {
-        if (w->trace) ++w->trace->credit_wait_suppressed;
+bool net_credit_defer(will_wcp_t *w, unsigned group) {
+    if (!w->credit_blocked[group]) return false;
+    if (net_credit_gate(w, group)) {
+        if (w->trace) { ++w->trace->credit_wait_suppressed; ++w->trace->credit_wait_lane_suppressed[group]; }
         return true;
     }
-    if (w->trace) ++w->trace->credit_wait_released;
-    w->credit_blocked=false;
+    if (w->trace) {
+        ++w->trace->credit_wait_released;
+        ++w->trace->credit_wait_lane_released[group];
+        w->trace->credit_wait_ms[group] += w->now - w->credit_since[group];
+    }
+    w->credit_blocked[group]=false;
     return false;
 }
 
@@ -64,6 +79,19 @@ void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t recei
     if (!t || !w->config.secure || !arrive || dispatch<arrive ||
         (type!=WILL_WCP_ACK && type!=WILL_WCP_WINDOW)) return;
     ++t->feedback_observed;
+    for (unsigned f=0; f<tx->count; ++f) {
+        if ((received & bit(f)) && (tx->sent & bit(f)) &&
+            !(tx->acknowledged & bit(f)) && tx->deadline[f] &&
+            dispatch / 1000 >= tx->deadline[f]) {
+            ++t->feedback_due_before_dispatch;
+            if (w->draining_feedback && !(tx->fast & bit(f)) &&
+                tx->busy_until <= w->now && arrive / 1000 <= tx->deadline[f] &&
+                (t->retry_event_ticket[tx-w->tx] != tx->ticket ||
+                 t->retry_event_us[tx-w->tx] < arrive))
+                ++t->feedback_due_retry_avoided;
+            break;
+        }
+    }
     uint64_t wait=dispatch-arrive;
     uint32_t wait32=wait>UINT32_MAX?UINT32_MAX:(uint32_t)wait;
     t->feedback_dispatch_us_total+=wait32;
@@ -81,8 +109,8 @@ void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t recei
     } else if (retry==arrive || retry>=dispatch) ++t->feedback_retry_ambiguous;
 }
 
-will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
-                           const uint8_t *data) {
+will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
+                           const uint8_t *data, const tx_t *tx) {
     if ((w->lane_preflight || w->credit_wait) && !w->config.transport.can_send_lane(
             w->config.transport.ctx, h->flags & 3, h->type)) {
         if (w->trace) {
@@ -122,6 +150,11 @@ will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
         length = will_wcp_compact(frame, length, h);
     if (length > w->frame_limit)
         return WILL_WCP_INVALID;
+    /* Encoding/authentication may have crossed an absolute deadline.
+     * Only the caller owns completion; do not invoke callbacks here. */
+    if (tx && w->config.transport.deadline_now_ms &&
+        net_tx_expired(w, tx, w->config.transport.deadline_now_ms(w->config.transport.ctx)))
+        return WILL_WCP_TIMEOUT;
     will_wcp_status_t result = w->config.transport.send(
         w->config.transport.ctx, peer->config.mac, frame, length);
     if (result == WILL_WCP_OK) {

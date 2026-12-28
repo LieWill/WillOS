@@ -92,6 +92,8 @@ static net_send_step_t send_application(will_wcp_t *w) {
         unsigned turn = w->turn;
         unsigned lane = boost ? WILL_WCP_P0 : weights[turn];
         if (!boost) w->turn = (turn + 1) % sizeof(weights);
+        if (net_credit_defer(w, lane ? 1 : 0))
+            continue;
         if (!w->stats.queue_depth[lane])
             continue;
         tx_t *best = NULL;
@@ -170,7 +172,11 @@ static net_send_step_t send_application(will_wcp_t *w) {
         bool probe = tx->attempts[fragment] && terminal_probe(w,tx)==fragment;
         uint64_t retry_stamp = w->trace && tx->attempts[fragment] ? net_trace_now_us(w) : 0;
         will_wcp_status_t status =
-            net_emit(w, p, &h, length ? tx->data + offset : NULL);
+            net_emit_tx(w, p, &h, length ? tx->data + offset : NULL, tx);
+        if (status == WILL_WCP_TIMEOUT) {
+            net_finish(w, tx, status);
+            return NET_SEND_PROGRESS;
+        }
         if (status == WILL_WCP_BUSY) {
             /* Preserve the weighted turn across completions. Otherwise a
              * different lane can refill ESP-NOW before the PHY can switch. */
@@ -330,19 +336,25 @@ void will_wcp_flush(will_wcp_t *w) {
     if (!w || !w->running || (!w->control_count && !w->stats.queue_depth[0] &&
                              !w->stats.queue_depth[1] && !w->stats.queue_depth[2]))
         return;
-    if (net_credit_defer(w)) return;
     const will_wcp_transport_t *transport = &w->config.transport;
     for (unsigned i = 0; i < 8; ++i) {
+        net_refresh_tx(w);
+        /* Do not refill data while a refused control turn is draining.
+         * A data-only gate never holds back control traffic. */
+        if ((w->control_count || w->stats.queue_depth[0]) && net_credit_defer(w, 0))
+            break;
         if (transport->can_send && !transport->can_send(transport->ctx)) {
             net_credit_arm(w, UINT8_MAX, 0);
             break;
         }
         bool application_first = w->control_burst >= 4;
         net_send_step_t step = application_first ? send_application(w)
-                                                 : net_send_control(w);
-        if (step == NET_SEND_NONE) {
+            : net_credit_defer(w, 0) ? NET_SEND_NONE : net_send_control(w);
+        if (step == NET_SEND_NONE ||
+            (application_first && step == NET_SEND_BUSY && net_credit_gate(w, 1))) {
             application_first = !application_first;
-            step = application_first ? send_application(w) : net_send_control(w);
+            step = application_first ? send_application(w)
+                : net_credit_defer(w, 0) ? NET_SEND_NONE : net_send_control(w);
         }
         if (step != NET_SEND_PROGRESS)
             break;

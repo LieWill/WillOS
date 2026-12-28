@@ -5,6 +5,7 @@
 
 #ifdef ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
@@ -42,6 +43,7 @@ struct will_runtime {
     bool control_budget;
     will_runtime_owner_stats_t owner_stats;
 #ifdef ESP_PLATFORM
+    TaskHandle_t owner;
     QueueHandle_t actions;
     atomic_uint posting;
     atomic_bool stopping;
@@ -192,6 +194,7 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
         return NULL;
     atomic_init(&runtime->dirty, 0);
 #ifdef ESP_PLATFORM
+    runtime->owner = xTaskGetCurrentTaskHandle();
     atomic_init(&runtime->stopping, false);
     atomic_init(&runtime->posting, 0);
     if (config) {
@@ -333,6 +336,38 @@ static will_status_t page_finish(void *ctx) {
 const will_code_pull_async_t will_runtime_page_pull_async = {
     .begin = page_begin, .finish = page_finish,
 };
+#ifdef CONFIG_WILL_CODE_FAULT
+typedef struct {
+    SemaphoreHandle_t signal;
+    bool idle;
+} erase_gate_t;
+
+static void sample_erase_gate(will_runtime_t *r, void *ctx) {
+    erase_gate_t *gate = ctx;
+    will_runtime_background_t sample;
+    gate->idle = r && will_runtime_background_sample(r, &sample) &&
+                 !uxQueueMessagesWaiting(r->actions) && !atomic_load(&r->dirty);
+    xSemaphoreGive(gate->signal);
+}
+
+/* Called by the loader, never the network owner. A new owner snapshot is
+ * required for each sector. Shutdown drains posted actions with NULL. */
+will_status_t will_runtime_code_background_step(will_runtime_t *r, bool demand) {
+    if (!r || xPortInIsrContext() || !xPortCanYield() ||
+        xTaskGetCurrentTaskHandle() == r->owner) return WILL_ERR_INVALID;
+    if (!demand) return will_wcode_background_step(false, false, true);
+    StaticSemaphore_t storage;
+    erase_gate_t gate = {.signal = xSemaphoreCreateBinaryStatic(&storage)};
+    if (!gate.signal) return WILL_ERR_BUSY;
+    will_status_t rc = will_runtime_post(r, sample_erase_gate, &gate);
+    if (rc == WILL_OK) {
+        while (xSemaphoreTake(gate.signal, portMAX_DELAY) != pdTRUE) {}
+        rc = gate.idle ? will_wcode_background_step(true, true, false) : WILL_ERR_BUSY;
+    }
+    vSemaphoreDelete(gate.signal);
+    return rc;
+}
+#endif
 #endif
 
 will_status_t will_runtime_close(will_runtime_t *runtime) {

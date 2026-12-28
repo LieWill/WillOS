@@ -482,20 +482,28 @@ int main(void) {
     assert(!will_wcode_release_page(s, B));
     assert(!will_wcode_close(s));
     puts("PASS write quantum, small bounce, durable preerase, partial/failure/reset, CRC fence");
-    /* Only the measured v8 compact geometry enables the new plan. */
+    /* Negotiated geometry, including short pages and narrow peers. */
     const will_code_pull_plan_t fixed = will_wcode_plan_page(P, 8184, 1442, 1438, 1, false);
     const will_code_pull_plan_t aligned = will_wcode_plan_page(P, 8184, 1442, 1438, 1, true);
     assert(fixed.batch == 8184 && !fixed.requests && !fixed.tail);
     assert(aligned.batch == 7188 && aligned.tail == 8032 && aligned.requests == 9);
-    const will_code_pull_plan_t fallback[] = {
-        will_wcode_plan_page(P, 8184, 194, 194, 5, true),
-        will_wcode_plan_page(P, 8184, 1442, 1438, 5, true),
-        will_wcode_plan_page(P-1, 8184, 1442, 1438, 1, true),
-        will_wcode_plan_page(P, 8184, 0, 0, 0, true),
-        will_wcode_plan_page(P, 4096, 1442, 1438, 1, true),
+    const unsigned geometry[][5] = {
+        {P,8184,194,194,5}, {P,8184,1442,1438,5},
+        {P-1,8184,1442,1438,1}, {P,4096,1442,1438,1}
     };
-    for (unsigned i = 0; i < sizeof fallback / sizeof fallback[0]; ++i)
-        assert(!fallback[i].requests && !fallback[i].tail && fallback[i].batch == (i == 4 ? 4096 : 8184));
+    for (unsigned i = 0; i < sizeof geometry / sizeof geometry[0]; ++i) {
+        const unsigned *g = geometry[i];
+        will_code_pull_plan_t plan = will_wcode_plan_page(g[0],g[1],g[2],g[3],g[4],true);
+        unsigned requests = 0;
+        for (unsigned pos = 0; pos < g[0]; ++requests) {
+            unsigned n = will_wcode_plan_length(&plan, g[0], pos);
+            assert(n && n <= g[1] && n <= g[0]-pos);
+            assert(pos + n == g[0] || !(n & 3u));
+            pos += n;
+        }
+        assert(requests == (g[0] + g[1] - 1) / g[1]);
+    }
+    assert(!will_wcode_plan_page(P,8184,0,0,0,true).requests);
     assert(!will_wcode_plan_length(&aligned, P, 1));
     assert(!will_wcode_plan_length(&aligned, P-1, 0));
     assert(!will_wcode_plan_length(&aligned, P, P));

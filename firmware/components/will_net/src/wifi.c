@@ -27,7 +27,7 @@ typedef struct {
 static struct {
     QueueHandle_t rx, free_slots;
     SemaphoreHandle_t event;
-    bool coalesced_wake;
+    bool coalesced_wake, credit_event;
     will_wcp_espnow_diag_t diag;
     int64_t drain_started_us, window_started_us;
     unsigned window_wait_limit;
@@ -55,7 +55,7 @@ static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
  * destroyed between selecting the wake target and signalling it. */
 static void notify_owner(bool packet_queued) {
     portENTER_CRITICAL(&state_lock);
-    const bool coalesced = backend.coalesced_wake;
+    const bool coalesced = backend.coalesced_wake || backend.credit_event;
     SemaphoreHandle_t event = backend.event;
     QueueHandle_t rx = backend.rx;
     ++backend.diag.wake_requests;
@@ -72,6 +72,19 @@ static void notify_owner(bool packet_queued) {
             portENTER_CRITICAL(&state_lock);
             ++backend.diag.wake_marker_full;
             portEXIT_CRITICAL(&state_lock);
+        }
+    }
+    /* A callback may have selected a wake path just before the owner
+     * switched modes. Bridge that transition after publishing the work. */
+    portENTER_CRITICAL(&state_lock);
+    bool current = backend.coalesced_wake || backend.credit_event;
+    event = backend.event;
+    portEXIT_CRITICAL(&state_lock);
+    if (current != coalesced) {
+        if (current && event) xSemaphoreGive(event);
+        else if (!packet_queued && rx) {
+            uint8_t marker = RX_WAKE;
+            xQueueSend(rx, &marker, 0);
         }
     }
 }
@@ -201,6 +214,7 @@ static void close_backend(void *ctx) {
         vSemaphoreDelete(backend.event);
     backend.event = NULL;
     backend.coalesced_wake = false;
+    backend.credit_event = false;
     backend.drain_started_us = backend.window_started_us = 0;
     backend.window_wait_limit = 0;
     free(backend.pool);
@@ -589,6 +603,7 @@ static bool credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
     return wait;
 }
 
+static uint64_t deadline_now_ms(void *ctx) { (void)ctx; return (uint64_t)esp_timer_get_time() / 1000; }
 static uint64_t trace_now_us(void *ctx) { (void)ctx;return (uint64_t)esp_timer_get_time(); }
 
 static bool can_send(void *ctx) {
@@ -612,6 +627,7 @@ will_wcp_espnow_transport(const will_wcp_espnow_config_t *config) {
                                   .can_send_lane = can_send_lane,
                                   .credit_waiting = credit_waiting,
                                   .now_us = trace_now_us,
+                                  .deadline_now_ms = deadline_now_ms,
                                   .hmac = hmac,
                                   .ctx = (void *)config};
 }
@@ -695,6 +711,17 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
                            void *ctx, uint64_t service_deadline) {
     if (!wcp || !backend.rx || backend.fault)
         return false;
+    if (wcp->credit_wait && !backend.event) {
+        SemaphoreHandle_t event = xSemaphoreCreateBinary();
+        if (!event) return false;
+        portENTER_CRITICAL(&state_lock);
+        backend.event = event;
+        portEXIT_CRITICAL(&state_lock);
+    }
+    portENTER_CRITICAL(&state_lock);
+    bool switched = backend.credit_event != wcp->credit_wait;
+    backend.credit_event = wcp->credit_wait;
+    portEXIT_CRITICAL(&state_lock);
     uint64_t deadline = will_wcp_next_deadline(wcp);
     if (service_deadline < deadline)
         deadline = service_deadline;
@@ -714,7 +741,8 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
     }
     uint8_t index;
     bool received;
-    if (backend.coalesced_wake) {
+    if (switched) wait = 0;
+    if (backend.coalesced_wake || backend.credit_event) {
         /* The producer posts the RX index or updates credit before give.
          * Checking the FIFO then taking a binary semaphore is race-free:
          * arrivals between check and sleep leave a pending token. A FIFO
@@ -727,12 +755,13 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
     } else received = xQueueReceive(backend.rx, &index, wait) == pdTRUE;
     bool useful_rx = false;
     uint64_t now = esp_timer_get_time() / 1000;
-    will_wcp_advance(wcp, now);
+    net_refresh_tx(wcp);
     /* With credit waiting enabled, completion-only RX_WAKE tokens no
      * longer count against the eight real-frame batch. A second absolute
      * dequeue cap bounds owner work even under concurrent callbacks. */
     const bool credit_mode=wcp->credit_wait;
-    const unsigned dequeue_cap=credit_mode?(unsigned)backend.profile.rx_depth+8u:8u;
+    unsigned rx_budget = 8;
+    const unsigned dequeue_cap = credit_mode ? (unsigned)backend.profile.rx_depth + 12u : 8u;
     unsigned actual_rx=0,skipped=0;
     for (unsigned i=0; received && i<dequeue_cap; ++i) {
         if (index < backend.profile.rx_depth) {
@@ -749,10 +778,28 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
             will_wcp_receive_observed(wcp,rx->source,rx->data,rx->length,
                                       dispatch_us-queued,dispatch_us);
             xQueueSend(backend.free_slots, &index, 0);
-        } else if (credit_mode && index==RX_WAKE) ++skipped;
-        if (i+1>=dequeue_cap || actual_rx>=8) break;
+        } else if (index==RX_WAKE) ++skipped;
+        if (credit_mode && actual_rx == 8 && rx_budget == 8 &&
+            uxQueueMessagesWaiting(backend.rx)) {
+            net_refresh_tx(wcp);
+            for (unsigned slot = 0; slot < TX_SLOTS && rx_budget == 8; ++slot) {
+                const tx_t *tx = &wcp->tx[slot];
+                if (!tx->dst || tx->reserved || tx->busy_until > wcp->now) continue;
+                uint64_t pending = tx->sent & ~tx->acknowledged & ~tx->fast;
+                for (unsigned f = 0; f < tx->count; ++f)
+                    if ((pending & bit(f)) && tx->deadline[f] <= wcp->now) {
+                        rx_budget = 12;
+                        wcp->draining_feedback = true;
+                        break;
+                    }
+            }
+        }
+        if (i+1>=dequeue_cap || actual_rx>=rx_budget) break;
         received=xQueueReceive(backend.rx,&index,0)==pdTRUE;
     }
+    wcp->draining_feedback = false;
+    now = (uint64_t)esp_timer_get_time() / 1000;
+    will_wcp_advance(wcp, now);
     portENTER_CRITICAL(&state_lock);
     check_watchdog(esp_timer_get_time());
     ++backend.diag.owner_steps;
@@ -766,6 +813,7 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
     if (!backend.fault) {
         if (tick)
             tick(wcp, now, ctx);
+        net_refresh_tx(wcp);
         will_wcp_flush(wcp);
     }
     return !backend.fault;
