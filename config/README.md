@@ -15,7 +15,7 @@ Kconfig/menuconfig 和 generated sdkconfig；本目录不是另一套运行时�
 | [kconfig/tests/](kconfig/tests/) | 板级实验选项，保持原项目隔离，不混入生产菜单 |
 | [profiles/firmware/](profiles/firmware/) | 官方 C61 默认 + 目标补充、普通集群、PSRAM、PMA、Buddy 预设 |
 | [profiles/tests/code/](profiles/tests/code/), [profiles/tests/pma/](profiles/tests/pma/), [profiles/tests/wcp/](profiles/tests/wcp/) | 代码/内存/无线板级测试专用预设（包括手动 RUN、旧 PHY A/B） |
-| [profiles/benchmarks/c61/](profiles/benchmarks/c61/) | 双板 v2 严格固定 24 Mbps 性能测试预设 |
+| [profiles/benchmarks/c61/](profiles/benchmarks/c61/) | 双板历史 v2 严格固定 24 Mbps 对照预设（非生产默认） |
 | [profiles/performance.defaults](profiles/performance.defaults) | 可独立追加的 SDK 编译器性能优化级预设（不改网络/Flash 配置） |
 | [profiles/wcode-dma.defaults](profiles/wcode-dma.defaults) | 可追加的 C61 WCODE DMA 实验预设 |
 | [profiles/wcp-piggyback.defaults](profiles/wcp-piggyback.defaults) | 可追加的双端协商 WCP ACK/WINDOW 捎带实验（默认关闭） |
@@ -86,9 +86,11 @@ git diff --check
 生产 `local_radio.profile`、`custom_rate`、`phy_policy` 与
 `local_wcp` 内的运行时控制项（节点ID/成员/加密、MTU、heartbeat、重试、
 时隙等）通过模板关联的 C 型别定义填写；运行时 API 明确的非零 profile
-仍优先于构建默认。默认 PHY 依然是 24/24 Mbps、窗口 2/4、RX16、
-MAC 看门狗 1000 ms、正式固定24信用事件开启；实验多片 RTO 默认关闭。
-实验 `6/24` 只在明确的独立旧 profile 预设中使用。
+仍优先于构建默认。生产默认 PHY 为固定 HT20 MCS7 SGI 72.2/72.2 Mbps
+（2.4 GHz，20 MHz），所有对端数量一致，窗口2/4、RX16、MAC看门狗1000ms、
+固定速率信用事件开启；实验多片RTO默认关闭。显式 PHY 选择1..6对应
+802.11b 1/802.11g 6/24/54/HT40 150/HT20 72.2；旧6/24和固定24/54
+使用明确的独立覆盖预设。HT40须两个lane都选5且主信道6。
 
 ## 构建级参数与可选实验
 

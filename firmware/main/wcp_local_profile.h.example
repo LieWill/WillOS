@@ -3,11 +3,12 @@ static const will_wcp_config_t local_wcp = {
     .local_id = 1, .frame_limit = 0, .peer_count = 1,
     .peers = {{ .id = 2, .mac = {0x02, 0, 0, 0, 0, 2} }},
 };
-/* A zero profile on C61 channel 6 with one peer selects HT40/150.
- * For mixed peers, explicitly set both planes to WILL_NET_11G_24M.
- * To opt into a lower explicit rate, set BOTH profile.control.phy and
- * profile.data.phy to WILL_NET_11G_6M (or use the explicit Kconfig profile).
- * Fixed24 production uses callback-backed credit events; enable
+/* A zero profile uses fixed HT20 MCS7 SGI 72.2 Mbps on both
+ * planes (20 MHz, 2.4 GHz), for all peer counts. No pair-specific HT40
+ * override. For legacy or mixed devices, explicitly set BOTH
+ * profile.control.phy and profile.data.phy to WILL_NET_11G_24M,
+ * WILL_NET_11G_54M, or WILL_NET_11G_6M (or explicit Kconfig).
+ * Fixed HT20 production uses callback-backed credit events; enable
  * CONFIG_WILL_NET_LEGACY_CREDIT_POLL to opt out. An explicit fixed-rate
  * local_wcp.credit_wait can opt in at another known fixed rate.
  * Multi-fragment RTO remains optional (CONFIG_WILL_NET_MULTI_RTO or

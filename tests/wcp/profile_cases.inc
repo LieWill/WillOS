@@ -39,13 +39,13 @@ static void test_profile(void) {
     test_legacy_cluster_ticks();
     will_net_profile_t requested = {0}, resolved;
     assert(will_net_profile_resolve(&requested, &resolved));
-    assert(resolved.control.phy == WILL_NET_11G_24M && resolved.control.window == 2);
-    assert(resolved.data.phy == WILL_NET_11G_24M && resolved.data.window == 4);
+    assert(resolved.control.phy == WILL_NET_HT20_72M2 && resolved.control.window == 2);
+    assert(resolved.data.phy == WILL_NET_HT20_72M2 && resolved.data.window == 4);
     assert(resolved.rx_depth == 16 && resolved.timeout_ms == 1000);
-    /* The production zero profile configures the peer once at 24 Mbps;
+    /* The production zero profile configures the peer once at HT20 72.2 Mbps;
      * control, data, feedback and renewed sessions never require a lane
      * rate switch. The rate selector preserves exactly 2/4 credits. */
-    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_PROFILE)==WILL_NET_11G_24M);
+    assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_PROFILE)==WILL_NET_HT20_72M2);
     assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,true,false));
     assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,false,false));
     assert(will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_PROFILE,false,false,true));
@@ -53,12 +53,16 @@ static void test_profile(void) {
     assert(!will_net_credit_deployment(&resolved,WILL_ESPNOW_PHY_BUSY_LEASE,false,true,true));
 
     for (unsigned lane=WILL_WCP_P0;lane<=WILL_WCP_P2;++lane) {
-        will_net_phy_choice_t z=will_net_phy_select(&resolved,lane,WILL_ESPNOW_PHY_PROFILE,WILL_NET_11G_24M,true);
-        assert(z.plane.phy==WILL_NET_11G_24M && !z.reused && z.plane.window==(lane==WILL_WCP_P0?2:4));
+        will_net_phy_choice_t z=will_net_phy_select(&resolved,lane,WILL_ESPNOW_PHY_PROFILE,WILL_NET_HT20_72M2,true);
+        assert(z.plane.phy==WILL_NET_HT20_72M2 && !z.reused && z.plane.window==(lane==WILL_WCP_P0?2:4));
     }
     /* Explicit low/custom profile values keep their old API contract;
      * fixed-mode initial rate equals the effective control selection. */
     requested.control.phy=WILL_NET_11G_6M;
+    assert(will_net_profile_resolve(&requested,&resolved));
+    assert(resolved.control.phy==WILL_NET_11G_6M && resolved.data.phy==WILL_NET_HT20_72M2);
+    /* Both explicit values retain the historical 6/24 profile. */
+    requested.data.phy=WILL_NET_11G_24M;
     assert(will_net_profile_resolve(&requested,&resolved));
     assert(resolved.control.phy==WILL_NET_11G_6M && resolved.data.phy==WILL_NET_11G_24M);
     assert(will_net_initial_phy(&resolved,WILL_ESPNOW_PHY_PROFILE)==WILL_NET_11G_6M);
@@ -111,7 +115,7 @@ static void test_profile(void) {
     requested.data.window = 9;
     assert(!will_net_profile_resolve(&requested, &resolved));
     requested.data.window = 1;
-    requested.control.phy = WILL_NET_HT40_150M + 1;
+    requested.control.phy = WILL_NET_HT20_72M2 + 1;
     assert(!will_net_profile_resolve(&requested, &resolved));
     /* HT40 must be configured on both planes and keeps fixed-rate
      * credit events while preserving the existing window sizes. */

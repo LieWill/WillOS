@@ -2,7 +2,7 @@
 
 自测使用真实 ESP-NOW 后端，在同一套固件上支持 2、4、8 节点。每块板独立输出 PASS 或 FAIL。基准测试模式及 SDK 构建命令见 [WCP 例程总说明](../README.md)。
 
-普通自测的PHY随正式系统使用固定24/24 Mbps默认；实验入口不自动继承正式集群的信用事件开启策略，便于历史负载复现，可显式配置测试credit策略。历史PHY/WCP独立A/B使用 `sdkconfig.defaults;sdkconfig.wcp-phy` 或 `sdkconfig.defaults;sdkconfig.wcp-policy`，这两份专用配置明确启用旧6/24 profile、2/4 credit及手动RUN；探针启动时核验基线且在不符时退出，不把新生产默认误作旧基线。请用新的SDKCONFIG或检查显式兼容选项，勿对未授权/含业务数据的板直接运行基准。
+普通自测的PHY随正式系统使用固定 HT20 72.2/72.2 Mbps（20 MHz）默认；实验入口不自动继承正式集群的信用事件开启策略，便于历史负载复现，可显式配置测试credit策略。历史PHY/WCP独立A/B使用 `sdkconfig.defaults;sdkconfig.wcp-phy` 或 `sdkconfig.defaults;sdkconfig.wcp-policy`，这两份专用配置明确启用旧6/24 profile、2/4 credit及手动RUN；探针启动时核验基线且在不符时退出，不把新生产默认误作旧基线。请用新的SDKCONFIG或检查显式兼容选项，勿对未授权/含业务数据的板直接运行基准。
 
 ## 主从事务自测
 
@@ -141,6 +141,6 @@ python3 perf_wcp_policy_compare.py role1.log role2.log --operations operations.c
 
 ### 固定24 Mbps 自适应反馈 A/B
 
-`sdkconfig.wcp-adaptive-feedback` 独立比较multi RTO、反馈优先、信用等待、三项组合（可关闭combo）。生产默认仍24/24、信用事件开启；此独立A/B的基线强制从旧信用等待和旧RTO开始，候选按相位启停（不继承生产默认）。试验沿用显式6/24用于分类、初始peer与所有实发固定24、原2/4窗。每候选/负载2对×250 P0，并行RAM 4KiB和64KiB摘要校验。每相位先等量、未计时的4KiB/64KiB热身，通过双边排空再ARM计时，估计器自然保留本会话学习（并非每相位冷估计）。输出分class训练/当前估计和严格已认证局部反馈时间关系，未测弱链路、8物理板或Flash路径。
+`sdkconfig.wcp-adaptive-feedback` 独立比较multi RTO、反馈优先、信用等待、三项组合（可关闭combo）。当前生产默认固定HT20 72.2、信用事件开启；此独立A/B的基线强制从旧信用等待和旧RTO开始，候选按相位启停（不继承生产默认）。试验沿用显式6/24用于分类、初始peer与所有实发固定24、原2/4窗。每候选/负载2对×250 P0，并行RAM 4KiB和64KiB摘要校验。每相位先等量、未计时的4KiB/64KiB热身，通过双边排空再ARM计时，估计器自然保留本会话学习（并非每相位冷估计）。输出分class训练/当前估计和严格已认证局部反馈时间关系，未测弱链路、8物理板或Flash路径。
 
 用户指定两块真实测试设备：四种物理板×角色分别建独立profile/编译目录，不能把原本面向某块物理板的两个普通角色App直接互换（对端将等于自身）。核验fresh本机MAC、目标角色/对端MAC、实际编译角色对象执行、最终ELF code/App摘要、完整8MiB备份、已匹配的真实分区，才做App-only写入；四份镜像均须提前验证且不同。仅测试App，勿刷启动器/分区、全片擦除、eFuse、业务数据和WCODE区。手动RUN前等待双方ready。结束后须捕获双方 `result` 与独立唯一 `export_done`，不要仅凭首个PASS停止串口，缺失原数据保持验证失败。解析器对旧日志仍兼容，统计输出完整验证状态。

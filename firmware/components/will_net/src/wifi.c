@@ -100,11 +100,17 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
     if (active) {
         ++backend.callbacks;
 #if CONFIG_IDF_TARGET_ESP32C61
-        // HT-SIG: MCS7, CBW40 and short GI. Check received frames, not
-        // the unassociated station's secondary-channel configuration.
-        if (info->rx_ctrl && info->rx_ctrl->cur_bb_format == RX_BB_FORMAT_HT &&
-            (info->rx_ctrl->he_siga1 & 0x800000ffu) == 0x80000087u)
-            ++backend.diag.rx_ht40_sgi7;
+        // HT-SIG: MCS7 and short GI; CBW distinguishes HT20 from HT40.
+        // Check actual received frames, not only the requested configuration.
+        if (info->rx_ctrl && info->rx_ctrl->cur_bb_format == RX_BB_FORMAT_HT) {
+            uint32_t sig = info->rx_ctrl->he_siga1 & 0x800000ffu;
+            if (sig == 0x80000087u)
+                ++backend.diag.rx_ht40_sgi7;
+            else if (sig == 0x80000007u &&
+                     info->rx_ctrl->channel == backend.config.channel &&
+                     info->rx_ctrl->second == 0)
+                ++backend.diag.rx_ht20_sgi7;
+        }
 #endif
     }
     portEXIT_CRITICAL(&state_lock);
@@ -263,6 +269,7 @@ static esp_err_t set_rate(const uint8_t mac[6], will_net_phy_t phy) {
         [WILL_NET_11G_24M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_24M},
         [WILL_NET_11G_54M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_54M},
         [WILL_NET_HT40_150M] = {.phymode = WIFI_PHY_MODE_HT40, .rate = WIFI_PHY_RATE_MCS7_SGI},
+        [WILL_NET_HT20_72M2] = {.phymode = WIFI_PHY_MODE_HT20, .rate = WIFI_PHY_RATE_MCS7_SGI},
     };
     esp_now_rate_config_t rate = backend.config.custom_rate
                                      ? backend.config.rate : rates[phy];
@@ -403,6 +410,22 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
             printf("ESP-NOW HT40 setup failed channel=%u\n", config->channel);
             goto failed;
         }
+    } else if (!config->custom_rate &&
+               (backend.profile.control.phy == WILL_NET_HT20_72M2 ||
+                backend.profile.data.phy == WILL_NET_HT20_72M2)) {
+        // A single 20 MHz channel supports the fixed HT20 default on any
+        // configured primary channel and explicit HT20/legacy split profiles.
+        // Use the same setup sequence verified on C61: protocol -> width ->
+        // primary channel, before adding or configuring any ESP-NOW peer.
+        const uint8_t protocols = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+        wifi_bandwidth_t bw;
+        if (esp_wifi_set_protocol(WIFI_IF_STA, protocols) != ESP_OK ||
+            esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW20) != ESP_OK ||
+            esp_wifi_set_channel(config->channel, WIFI_SECOND_CHAN_NONE) != ESP_OK ||
+            esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) != ESP_OK || bw != WIFI_BW20) {
+            printf("ESP-NOW HT20 setup failed channel=%u\n", config->channel);
+            goto failed;
+        }
     }
     uint32_t version;
     if (esp_now_get_version(&version) != ESP_OK ||
@@ -509,9 +532,10 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
                 esp_err_t added=esp_now_add_peer(&info);
                 if (added!=ESP_OK) return map(added);
             }
-            esp_err_t configured=set_rate(group,backend.profile.control.phy);
+            const will_net_phy_t initial = will_net_initial_phy(&backend.profile, backend.phy_policy);
+            esp_err_t configured=set_rate(group,initial);
             if (configured!=ESP_OK) return map(configured);
-            backend.applied[0]=backend.profile.control.phy;
+            backend.applied[0]=initial;
             memcpy(backend.peer_mac[0],group,6);
         }
     }

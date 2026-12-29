@@ -7,7 +7,7 @@
 - 使用两块专用 ESP32-C61HR2（8 MiB Flash、2 MiB PSRAM），ESP-IDF v6.1.1；保留原 SDK commit、补丁、编译优化、物理板位、距离、方向、供电和信道。**不要在普通业务板或者尚未确认的旧 v1 固件上调用复位/烧录命令**：旧 v1 上电会自动跑测试。
 - v2 复位/上电仅输出 `BENCH_READY`，每秒重报，不初始化网络、不预约 NVS epoch、不执行测试。采集端验证两个不同角色的固件与统一构建参数后，明确授权才向两板发送同一 `RUN <32位十六进制nonce>`。每次启动只接受一个有效命令；不会自动重跑。使用 C61 原生 USB Serial/JTAG **主控制台**作为输入，副控制台只能输出不能接收 RUN。
 - 两模式开始后会写入一次 NVS WCP 启动代次；`full` 另在节点1的 0x700000–0x7fffff 代码分区安装/淘汰测试页及持久索引。默认 `network` 不做代码 Flash 数据区擦写，也不做后台预擦。full 的真实C61可执行地址映射须按[代码分页文档](../docs/code-paging.md)准备同一专用 SDK 补丁版及匹配 bootloader；用未修改的官方SDK交叉编译通过不等于映射已实测通过。先核对并备份需保留的分区、数据和固件；无需擦除整片 Flash。
-- 正式默认是 PHY **24 Mbps**（不是24 MHz信道宽度）、P0/数据共享在途计数的2/4上限、RX16、MAC callback watchdog1000ms、credit event开启，多片实验RTO、反馈额外插队、控制保护和时隙关闭。探针先用与生产相同的配置解析和信用策略函数检查这些设置，再显式传入固定 profile；不接受残留的 split/custom/legacy credit/multi-RTO 配置。两端在实际 Runtime ACTIVE 后核对真实协商的1470 B、single1442、stride1438、8192 B消息、compact、secure、owner优先级5。
+- 本 v2 历史可比探针显式固定 PHY **24 Mbps**（不是24 MHz信道宽度，不代表当前生产默认HT20 72.2 Mbps，见 [新PHY选型实测](../docs/benchmarks/c61-20261229/README.md)）、P0/数据共享在途计数的2/4上限、RX16、MAC callback watchdog1000ms、credit event开启，多片实验RTO、反馈额外插队、控制保护和时隙关闭。探针先用与生产相同的配置解析和信用策略函数检查这些设置，再显式传入固定 profile；不接受残留的 split/custom/legacy credit/multi-RTO 配置。两端在实际 Runtime ACTIVE 后核对真实协商的1470 B、single1442、stride1438、8192 B消息、compact、secure、owner优先级5。
 - 节点1是协调者、读取方和加载方；节点2是初始对象所有者/提供方。应用和双方构建身份由固件本身输出，不把请求帧长视作协商帧长。节点2将本轮 nonce 写入单独的普通 WDSM 标记页，节点1从远端读取并验证成功后才开始远程测量/代码加载，防止错轮误运行。禁止泄露配对资料。
 
 ## 构建（两角色独立生成 sdkconfig）

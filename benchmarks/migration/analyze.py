@@ -14,12 +14,13 @@ def analyze(folder):
     require(meta["mode"] == "network", "migration probe requires network mode")
     runs = [read_log(folder / f"node{n}.log", n, meta["ready"][str(n)], meta["nonce"])
             for n in (1, 2)]
-    fast = runs[0]["LINK"][0]["control_phy"] == 150
+    phy = runs[0]["LINK"][0]["control_phy"]
+    fast = phy in (72, 150)  # v2 integer 72 denotes nominal 72.2 Mbps.
     if fast:
         from bench_protocol import LINK_PROFILE
-        expected = dict(LINK_PROFILE, control_phy=150, data_phy=150)
+        expected = dict(LINK_PROFILE, control_phy=phy, data_phy=phy)
         for n, run in enumerate(runs, 1):
-            require(run["LINK"][0] == dict(expected, node=n), "unexpected HT40 link")
+            require(run["LINK"][0] == dict(expected, node=n), "unexpected HT link")
     else:
         validate_links(runs)
     rows, summary = [], []
@@ -39,8 +40,9 @@ def analyze(folder):
                     [f"MIG_PHY mcs7_sgi={t['tx']}".encode()], "MCS7 callback mismatch")
             received = [x for x in data if x.startswith(b"MIG_RX ")]
             peer_tx = runs[2-n]["TOTAL"][0]["tx"]
-            require(received == [f"MIG_RX ht40_sgi7={peer_tx}".encode()],
-                    "peer TX and HT40 short GI receive counts differ")
+            width = "ht40" if phy == 150 else "ht20"
+            require(received == [f"MIG_RX {width}_sgi7={peer_tx}".encode()],
+                    "peer TX and selected HT width / short GI receive counts differ")
         totals = [line for line in data if line.startswith(b"MIG_TOTAL ")]
         require(totals == [b"MIG_TOTAL sparse=52 saved=159328 received=52"], "sparse counts")
         records = [line for line in data if line.startswith(b"MIG ")]

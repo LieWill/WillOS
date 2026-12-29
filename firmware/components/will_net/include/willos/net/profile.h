@@ -13,6 +13,8 @@ typedef enum {
     WILL_NET_11G_24M,
     WILL_NET_11G_54M,
     WILL_NET_HT40_150M,
+    /* Append: preserve the numeric values of existing profiles. */
+    WILL_NET_HT20_72M2,
 } will_net_phy_t;
 
 typedef struct {
@@ -91,24 +93,19 @@ static inline bool will_net_credit_deployment(const will_net_profile_t *profile,
     return will_net_credit_compatible(profile, policy, custom_rate) &&
         (explicit_request || (default_enabled &&
             (will_net_initial_phy(profile, policy) == WILL_NET_11G_24M ||
-             will_net_initial_phy(profile, policy) == WILL_NET_HT40_150M)));
+             will_net_initial_phy(profile, policy) == WILL_NET_HT40_150M ||
+             will_net_initial_phy(profile, policy) == WILL_NET_HT20_72M2)));
 }
 
-/* The tested two-board deployment uses primary 6 and upper secondary.
- * Never infer peer capability for other topologies or override explicit rates. */
+/* Compatibility shim for previous callers. The resolver now has the same
+ * fixed HT20 default regardless of peer count or primary channel. */
 static inline void will_net_pair_defaults(will_net_profile_t *profile, unsigned peers,
                                            unsigned channel, bool custom) {
-#if defined(CONFIG_IDF_TARGET_ESP32C61) && CONFIG_IDF_TARGET_ESP32C61 && !defined(CONFIG_WILL_NET_EXPLICIT_PHY_PROFILE)
-    if (peers == 1 && channel == 6 && !custom &&
-        !profile->control.phy && !profile->data.phy)
-        profile->control.phy = profile->data.phy = WILL_NET_HT40_150M;
-#else
     (void)profile; (void)peers; (void)channel; (void)custom;
-#endif
 }
 
-/* A zero rate inherits the build default (fixed 24 Mbps on both planes
- * unless the explicit Kconfig profile is enabled). Explicit nonzero
+/* A zero rate inherits the build default (fixed HT20 MCS7 SGI, 72.2 Mbps
+ * on both planes unless the explicit Kconfig profile is enabled). Explicit nonzero
  * app fields are still honored, including lower-rate compatibility. */
 static inline bool will_net_profile_resolve(const will_net_profile_t *requested,
                                             will_net_profile_t *resolved) {
@@ -120,17 +117,16 @@ static inline bool will_net_profile_resolve(const will_net_profile_t *requested,
         .control = {CONFIG_WILL_NET_CONTROL_PHY, CONFIG_WILL_NET_CONTROL_WINDOW},
         .data = {CONFIG_WILL_NET_DATA_PHY, CONFIG_WILL_NET_DATA_WINDOW},
 #else
-        /* A stale generated header can contain the former 6/24 defaults.
-         * Only the explicit compatibility option can select them. */
-        .control = {WILL_NET_11G_24M, CONFIG_WILL_NET_CONTROL_WINDOW},
-        .data = {WILL_NET_11G_24M, CONFIG_WILL_NET_DATA_WINDOW},
+        /* Ignore stale generated PHY defaults unless explicitly overridden. */
+        .control = {WILL_NET_HT20_72M2, CONFIG_WILL_NET_CONTROL_WINDOW},
+        .data = {WILL_NET_HT20_72M2, CONFIG_WILL_NET_DATA_WINDOW},
 #endif
         .rx_depth = CONFIG_WILL_NET_RX_DEPTH,
         .timeout_ms = CONFIG_WILL_NET_CALLBACK_TIMEOUT_MS,
     };
 #else
     const will_net_profile_t defaults = {
-        .control = {WILL_NET_11G_24M, 2}, .data = {WILL_NET_11G_24M, 4},
+        .control = {WILL_NET_HT20_72M2, 2}, .data = {WILL_NET_HT20_72M2, 4},
         .rx_depth = 16, .timeout_ms = 1000,
     };
 #endif
@@ -147,8 +143,8 @@ static inline bool will_net_profile_resolve(const will_net_profile_t *requested,
         profile.rx_depth = defaults.rx_depth;
     if (!profile.timeout_ms)
         profile.timeout_ms = defaults.timeout_ms;
-    if ((unsigned)profile.control.phy > WILL_NET_HT40_150M ||
-        (unsigned)profile.data.phy > WILL_NET_HT40_150M ||
+    if ((unsigned)profile.control.phy > WILL_NET_HT20_72M2 ||
+        (unsigned)profile.data.phy > WILL_NET_HT20_72M2 ||
         ((profile.control.phy == WILL_NET_HT40_150M) !=
          (profile.data.phy == WILL_NET_HT40_150M)) ||
         profile.control.window > 8 || profile.data.window > 8 ||

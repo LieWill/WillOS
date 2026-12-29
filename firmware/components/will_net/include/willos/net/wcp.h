@@ -67,7 +67,7 @@ typedef struct {
      * A started ticket keeps its selected policy through completion. */
     bool multi_rto;
     /* Explicit transport capability request. The deployment entry point
-     * selects the fixed24 production default; generic/legacy callers zero
+     * selects the fixed HT20 72.2 Mbps production default; generic/legacy callers zero
      * initialize this field and retain their prior polling behavior. */
     bool credit_wait;
     /* Opt-in; authenticated compact peers negotiate support at JOIN.

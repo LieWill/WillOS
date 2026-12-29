@@ -14,12 +14,13 @@ def analyze(folder):
     require(meta["mode"] == "network", "migration probe requires network mode")
     runs = [read_log(folder / f"node{n}.log", n, meta["ready"][str(n)], meta["nonce"])
             for n in (1, 2)]
-    fast = runs[0]["LINK"][0]["control_phy"] == 150
+    phy = runs[0]["LINK"][0]["control_phy"]
+    fast = phy in (72, 150)  # v2 integer 72 denotes nominal 72.2 Mbps.
     if fast:
         from bench_protocol import LINK_PROFILE
-        expected = dict(LINK_PROFILE, control_phy=150, data_phy=150)
+        expected = dict(LINK_PROFILE, control_phy=phy, data_phy=phy)
         for n, run in enumerate(runs, 1):
-            require(run["LINK"][0] == dict(expected, node=n), "unexpected HT40 link")
+            require(run["LINK"][0] == dict(expected, node=n), "unexpected HT link")
     else:
         validate_links(runs)
     rows, summary = [], []
@@ -38,9 +39,10 @@ def analyze(folder):
             require([x for x in data if x.startswith(b"MIG_PHY ")] ==
                     [f"MIG_PHY mcs7_sgi={t['tx']}".encode()], "MCS7 callback mismatch")
             received = [x for x in data if x.startswith(b"MIG_RX ")]
+            width = b"ht40" if phy == 150 else b"ht20"
             require(len(received) == 1 and
-                    re.fullmatch(rb"MIG_RX ht40_sgi7=[1-9][0-9]*", received[0]),
-                    "missing HT40 short GI receive evidence")
+                    re.fullmatch(rb"MIG_RX " + width + rb"_sgi7=[1-9][0-9]*", received[0]),
+                    "missing selected HT width / short GI receive evidence")
         totals = [line for line in data if line.startswith(b"PEER_TOTAL ")]
         require(len(totals) == 1, "missing peer counters")
         print("node", n, totals[0].decode())

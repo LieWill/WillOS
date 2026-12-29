@@ -1,5 +1,7 @@
 # 双 C61 分布式内存与代码分发性能问题报告
 
+最新 P2P 架构的实机 PHY 选型和完整系统测试见 [2026-12-29 双 C61 基准](../c61-20261229/README.md)。本目录保留旧版历史结果。
+
 后续 WCP 固定24 Mbps / 信用事件默认策略及独立 A/B：见 [WCP 验证摘要](wcp-default-policy.md)。以下是更早的 WCP v7 基准，不与新策略性能结果混合。
 
 2026-12-28，WillOS [146659f](https://github.com/LieWill/WillOS/commit/146659ff73d6619dd1b6b5b1851702962d030ff6)，两块 C61HR2、每板 2 MiB PSRAM，ESP-IDF v6.1.1-dirty。节点 1 为主节点，节点 2 为工作节点。WCP v7、加密 ESP-NOW、帧预算 1470 B、普通 256 页软件驻留配置。两轮测试双方均 PASS。当前没有数据损坏证据，也没有旧版同条件基准可判定性能回退。

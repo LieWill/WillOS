@@ -12,7 +12,7 @@ typedef struct {
     will_wcp_peer_t peers[WILL_WCP_MAX_NODES - 1];
     will_net_profile_t profile; /* custom_rate overrides both PHY rates. */
     bool coalesced_wake; /* experimental: separate binary event from RX FIFO */
-    will_wcp_espnow_phy_policy_t phy_policy; /* zero: resolved profile, default 24/24 Mbps */
+    will_wcp_espnow_phy_policy_t phy_policy; /* zero: resolved profile, default fixed HT20 72.2 Mbps */
 } will_wcp_espnow_config_t;
 typedef void (*will_wcp_espnow_tick_t)(will_wcp_t *, uint64_t now_ms, void *);
 /* ESP-NOW/Wi-Fi STA are exclusively owned by this backend. Configure while
@@ -43,7 +43,7 @@ typedef struct {
     /* Aggregate SDK callback metadata only; not matched to WCP tickets or
      * air-interface retry/actual airtime. Unknown includes absent metadata. */
     uint32_t cb_rate6, cb_rate24, cb_rate_other, cb_rate_unknown;
-    uint32_t rx_ht40_sgi7;
+    uint32_t rx_ht40_sgi7, rx_ht20_sgi7;
     uint32_t cb_mcs7_sgi; /* subset of cb_rate_other, width checked separately */
     uint32_t cb_fail6, cb_fail24, cb_fail_other, cb_fail_unknown;
     uint32_t window_busy_lane[3], window_preflight_blocked[3];

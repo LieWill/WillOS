@@ -1,0 +1,9 @@
+experiment,scope,phy,nominal_mbps,bandwidth_mhz,case,n,open_us,plan_us,lookup_us,pulls,radio_us,wait_us,erase_us,write_us,verify_us,commit_us,map_us,pipeline,fallback,bounce,bounce_fallback,sectors,internal,external,cases,local_maps,hits,downloads,writes,erases,commit,radio_requests,elapsed_us
+full_ABBA,pooled,11g_OFDM54,54,20,cold,6,15007.833,0,95.333,3,104713.333,41024.167,10959.667,61435,9388.667,26339.167,280,1,0,16384,0,4,16384,0,,,,,,,,,
+full_ABBA,pooled,11g_OFDM54,54,20,reopen,6,14000.167,0,145,0,0,0,0,0,9971.833,0,182.5,0,0,0,0,0,0,0,,,,,,,,,
+full_ABBA,pooled,HT20_MCS7_SGI,72.2,20,cold,6,13865.833,0,89.5,3,96203,39915.667,10262.833,53665.333,9412.5,26283.167,176.333,1,0,16384,0,4,16384,0,,,,,,,,,
+full_ABBA,pooled,HT20_MCS7_SGI,72.2,20,reopen,6,14304.167,0,36.167,0,0,0,0,0,9886.667,0,259.167,0,0,0,0,0,0,0,,,,,,,,,
+full_ABBA,A1-54-X,11g_OFDM54,54,20,provider_xip,,,,,,,,,,,,,,,,,,,,32,4,1,0,0,0,0,0,10731
+full_ABBA,B1-72-Y,HT20_MCS7_SGI,72.2,20,provider_xip,,,,,,,,,,,,,,,,,,,,32,4,1,0,0,0,0,0,10733
+full_ABBA,B2-72-X,HT20_MCS7_SGI,72.2,20,provider_xip,,,,,,,,,,,,,,,,,,,,32,4,1,0,0,0,0,0,10740
+full_ABBA,A2-54-Y,11g_OFDM54,54,20,provider_xip,,,,,,,,,,,,,,,,,,,,32,4,1,0,0,0,0,0,10732

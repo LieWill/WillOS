@@ -1,43 +1,48 @@
 menu "WillOS ESP-NOW transport"
 
 config WILL_NET_EXPLICIT_PHY_PROFILE
-    bool "Override default fixed 24 Mbps with explicit control/data PHY rates"
+    bool "Override default fixed HT20 72.2 Mbps with explicit control/data PHY rates"
     default n
     help
-        By default both planes use 802.11g at 24 Mbps, including startup
-        and reconnection, with no per-frame rate switch. Enable this
-        option to choose lower rates or restore the legacy 6/24 profile.
-        The old split defaults are deliberately not inherited by an old
-        generated sdkconfig unless this explicit opt-out is selected.
-        An application's nonzero profile fields or custom_rate still
-        override these build defaults.
+        By default both planes use 802.11n HT20 MCS7 short GI (72.2 Mbps,
+        20 MHz, 2.4 GHz), including startup/reconnection and authenticated
+        broadcast, without per-frame rate switching. This is the same
+        default for every peer count and configured primary channel.
+        Enable this option to choose compatibility rates or a split profile.
+        Old generated sdkconfig values are ignored unless this explicit
+        opt-out is selected. An application's nonzero profile fields or
+        custom_rate still override these build defaults.
 
 config WILL_NET_CONTROL_PHY
     int "Control-plane PHY profile" if WILL_NET_EXPLICIT_PHY_PROFILE
-    range 1 4
-    default 2 if WILL_NET_EXPLICIT_PHY_PROFILE
-    default 3
+    range 1 6
+    default 6
     help
-        1 selects 802.11b at 1 Mbps. 2, 3 and 4 select 802.11g
-        at 6, 24 and 54 Mbps respectively. Fixed 24 Mbps is the default.
+        1 = 802.11b 1 Mbps; 2/3/4 = 802.11g 6/24/54 Mbps.
+        5 = HT40 MCS7 SGI 150 Mbps (both planes, primary 6 only);
+        6 = HT20 MCS7 SGI 72.2 Mbps (default).
+        For explicit fixed 24/54 Mbps set both planes to 3/4;
+        for the legacy split 6/24 Mbps select 2/3.
 
 config WILL_NET_DATA_PHY
     int "Data-plane PHY profile" if WILL_NET_EXPLICIT_PHY_PROFILE
-    range 1 4
-    default 3
+    range 1 6
+    default 6
     help
         Use the same PHY encoding as WILL_NET_CONTROL_PHY.
+        HT40 requires both planes to use HT40.
 
 config WILL_NET_LEGACY_CREDIT_POLL
-    bool "Use legacy send-credit polling instead of default fixed24 credit events"
+    bool "Use legacy send-credit polling instead of default fixed HT20 credit events"
     default n
     help
-        The fixed 24 Mbps production entry point defaults to waiting for
-        actual pending-credit callbacks or the transport watchdog, while
-        preserving P0 priority and all protocol/application deadlines.
+        The fixed HT20 72.2 Mbps production entry point defaults to waiting
+        for actual pending-credit callbacks or the transport watchdog,
+        while preserving P0 priority and all protocol/application deadlines.
         Enable to opt out. Explicit split/custom/lease profiles and lower
-        fixed rates retain legacy polling unless a compatible application
-        explicitly requests credit events. A/B probes set their own modes.
+        fixed rates retain their established policy unless a compatible
+        application explicitly requests credit events. A/B probes select
+        their own modes.
 
 config WILL_NET_MULTI_RTO
     bool "Enable experimental per-peer multi-fragment adaptive RTO"

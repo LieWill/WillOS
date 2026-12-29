@@ -167,10 +167,13 @@ static void finish(int reason) {
         const unsigned min_psram = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
         const unsigned stack = uxTaskGetStackHighWaterMark(NULL);
 #ifdef BENCH_MIGRATION
-        if (profile.control.phy == WILL_NET_HT40_150M) {
+        if (profile.control.phy == WILL_NET_HT40_150M ||
+            profile.control.phy == WILL_NET_HT20_72M2) {
+            bool wide = profile.control.phy == WILL_NET_HT40_150M;
+            unsigned received = wide ? d.rx_ht40_sgi7 : d.rx_ht20_sgi7;
             printf("MIG_PHY mcs7_sgi=%u\n", (unsigned)d.cb_mcs7_sgi);
-            printf("MIG_RX ht40_sgi7=%u\n", (unsigned)d.rx_ht40_sgi7);
-            if (!d.rx_ht40_sgi7 || !d.cb_mcs7_sgi || d.cb_mcs7_sgi != n.tx_frames) {
+            printf("MIG_RX %s_sgi7=%u\n", wide ? "ht40" : "ht20", received);
+            if (!received || !d.cb_mcs7_sgi || d.cb_mcs7_sgi != n.tx_frames) {
                 printf("BENCH_END node=%u nonce=%s status=FAIL reason=-55\n", id, nonce);
                 return;
             }
@@ -508,7 +511,8 @@ static bool negotiated(will_wcp_t *net, bool output) {
     will_wcp_peer_limits_t l;
     if (!will_wcp_peer_limits(net, 3-id, &l)) return false;
     if (output) {
-        static const unsigned mbps[] = {0, 1, 6, 24, 54, 150};
+        /* v2 encodes nominal rate as an integer; 72 denotes HT20 72.2. */
+        static const unsigned mbps[] = {0, 1, 6, 24, 54, 150, 72};
         printf("BENCH_LINK node=%u frame=%u stride=%u single=%u max_message=%u "
                "compact=%u secure=%u control_phy=%u data_phy=%u control_window=%u data_window=%u "
                "rx_depth=%u timeout_ms=%u credit_wait=%u multi_rto=0 feedback_priority=0 control_guard=0 owner_prio=%u\n",
@@ -679,13 +683,12 @@ static bool fixed_profile(void) {
         .rx_depth = 16, .timeout_ms = 1000
     };
     will_net_profile_t resolved;
-#ifdef BENCH_MIGRATION
-    will_net_pair_defaults(&inherit, 1, BENCH_CHANNEL, false);
-#endif
     if (!will_net_profile_resolve(&inherit, &resolved) ||
 #ifdef BENCH_MIGRATION
         resolved.control.phy != resolved.data.phy ||
-        (resolved.control.phy != WILL_NET_HT40_150M && resolved.control.phy != WILL_NET_11G_24M) ||
+        (resolved.control.phy != WILL_NET_HT40_150M &&
+         resolved.control.phy != WILL_NET_HT20_72M2 &&
+         resolved.control.phy != WILL_NET_11G_24M) ||
 #else
         resolved.control.phy != required.control.phy || resolved.data.phy != required.data.phy ||
 #endif
@@ -772,7 +775,7 @@ void app_main(void) {
 #endif
     const esp_app_desc_t *desc = esp_app_get_description();
     if (!desc || BENCH_CHANNEL < 1 || BENCH_CHANNEL > 13 || !fixed_profile()) {
-        puts("benchmark refuses incompatible fixed24 profile");
+        puts("benchmark refuses incompatible fixed-PHY profile");
         return;
     }
     for (unsigned i = 0; i < sizeof desc->app_elf_sha256; ++i)

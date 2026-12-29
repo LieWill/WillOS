@@ -11,7 +11,7 @@ idf.py -B build_peer1 -DSDKCONFIG="$PWD/build_peer1/sdkconfig" -DBENCH_NODE=1 -D
 idf.py -B build_peer2 -DSDKCONFIG="$PWD/build_peer2/sdkconfig" -DBENCH_NODE=2 -DBENCH_MODE=network -DBENCH_PEER=ON build
 ```
 
-设备识别和安全采集流程见 [双板说明](../README.md)。采集完成后执行：
+设备识别和安全采集流程见 [双板说明](../README.md)。标准历史 v2 预设显式固定24 Mbps；要测当前生产默认HT20 72.2 Mbps，可将显式 PHY 两通道均设6（或关闭显式覆盖），解析器核对MCS7 SGI及实际HT20 SIG。历史HT40只可显式两通道均5且主信道6。采集完成后执行：
 
 ```sh
 python benchmarks/peer/analyze.py runs/run01

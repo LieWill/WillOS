@@ -218,7 +218,7 @@ void app_main(void) {
     will_wcp_espnow_config_t *radio = &profile.radio;
 #ifdef CONFIG_WILL_TEST_WCP_POLICY
     /* Historical A/B probes intentionally use the legacy layered 6/24
-     * profile and original credit windows, even when production is 24/24.
+     * profile and original credit windows, even when production is fixed HT20.
      * Require explicit test config rather than silently changing baseline. */
     will_net_profile_t baseline;
     if (radio->custom_rate || radio->phy_policy != WILL_ESPNOW_PHY_PROFILE ||

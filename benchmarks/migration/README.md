@@ -16,8 +16,8 @@ gcc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 按[双板说明](../README.md)配置私有配对文件和角色，分别在新构建目录使用
 `-DBENCH_MODE=network -DBENCH_MIGRATION=ON -DBENCH_SNAPSHOT=OFF`。
-若复用 PHY 探针目录，追加 `-DBENCH_PHY=OFF`。默认双 C61 信道 6 使用 HT40，
-对照组可启用显式 PHY 配置并将两条通道均设为 3（24 Mbps）。
+若复用 PHY 探针目录，追加 `-DBENCH_PHY=OFF`。历史 v2 预设显式固定24 Mbps（两通道均3）；
+若验证当前生产默认HT20 MCS7 SGI 72.2 Mbps，请将两通道均设6（显式覆盖开启，或使用生产默认）。历史HT40只能显式两通道均5且主信道6。专项日志整数72表示72.2 Mbps，解析器另核对实际MCS7 SGI与HT20/40接收SIG。
 保持两板角色、固件配置和供电一致，使用 network 模式 capture.py 采集。
 专项只测迁移，使用专门的解析器。
 

@@ -86,7 +86,6 @@ static void run_wcp(void) {
     }
 #endif
     will_net_profile_t resolved;
-    will_net_pair_defaults(&radio.profile, config.peer_count, radio.channel, radio.custom_rate);
     if (!will_net_profile_resolve(&radio.profile, &resolved)) {
         ESP_LOGE(TAG, "Invalid ESP-NOW rate or buffer profile");
         return;
@@ -101,11 +100,11 @@ static void run_wcp(void) {
         ESP_LOGI(TAG, "ESP-NOW explicit custom rate; pending windows=%u/%u",
                  (unsigned)resolved.control.window, (unsigned)resolved.data.window);
     } else {
-        static const unsigned mbps[] = {0, 1, 6, 24, 54, 150};
+        static const char *const mbps[] = {"0", "1", "6", "24", "54", "150", "72.2"};
         will_net_phy_t control = will_net_initial_phy(&resolved, radio.phy_policy);
         will_net_phy_t data = will_net_phy_select(&resolved, WILL_WCP_P1,
             radio.phy_policy, WILL_NET_DEFAULT, false).plane.phy;
-        ESP_LOGI(TAG, "ESP-NOW PHY control=%u Mbps data=%u Mbps windows=%u/%u mode=%s",
+        ESP_LOGI(TAG, "ESP-NOW PHY control=%s Mbps data=%s Mbps windows=%u/%u mode=%s",
                  mbps[control], mbps[data], (unsigned)resolved.control.window,
                  (unsigned)resolved.data.window,
                  control == data ? "fixed" : "explicit split");
