@@ -97,8 +97,16 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
         return;
     portENTER_CRITICAL(&state_lock);
     bool active = backend.active;
-    if (active)
+    if (active) {
         ++backend.callbacks;
+#if CONFIG_IDF_TARGET_ESP32C61
+        // HT-SIG: MCS7, CBW40 and short GI. Check received frames, not
+        // the unassociated station's secondary-channel configuration.
+        if (info->rx_ctrl && info->rx_ctrl->cur_bb_format == RX_BB_FORMAT_HT &&
+            (info->rx_ctrl->he_siga1 & 0x800000ffu) == 0x80000087u)
+            ++backend.diag.rx_ht40_sgi7;
+#endif
+    }
     portEXIT_CRITICAL(&state_lock);
     if (!active)
         return;
@@ -155,6 +163,8 @@ static void send_cb(const esp_now_send_info_t *info,
             backend.drain_started_us = 0;
         }
         const bool failed = status != ESP_NOW_SEND_SUCCESS;
+        if (info && info->rate == WIFI_PHY_RATE_MCS7_SGI)
+            ++backend.diag.cb_mcs7_sgi;
         if (!info) {
             ++backend.diag.cb_rate_unknown; backend.diag.cb_fail_unknown += failed;
         } else if (info->rate == WIFI_PHY_RATE_6M) {
@@ -248,6 +258,7 @@ static esp_err_t set_rate(const uint8_t mac[6], will_net_phy_t phy) {
         [WILL_NET_11G_6M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_6M},
         [WILL_NET_11G_24M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_24M},
         [WILL_NET_11G_54M] = {.phymode = WIFI_PHY_MODE_11G, .rate = WIFI_PHY_RATE_54M},
+        [WILL_NET_HT40_150M] = {.phymode = WIFI_PHY_MODE_HT40, .rate = WIFI_PHY_RATE_MCS7_SGI},
     };
     esp_now_rate_config_t rate = backend.config.custom_rate
                                      ? backend.config.rate : rates[phy];
@@ -289,8 +300,10 @@ will_wcp_status_t will_wcp_espnow_peer_set(const will_wcp_peer_t *peer) {
         forget_rate(info.peer_addr);
         const will_net_phy_t initial = will_net_initial_phy(&backend.profile, backend.phy_policy);
         err = set_rate(info.peer_addr, initial);
-        if (err != ESP_OK && !existing)
+        if (err != ESP_OK && !existing) {
+            printf("ESP-NOW rate setup failed phy=%u error=%d\n", (unsigned)initial, err);
             esp_now_del_peer(info.peer_addr);
+        }
         if (peer->id && peer->id <= WILL_WCP_MAX_NODES) {
             backend.applied[peer->id] = err == ESP_OK ? initial : WILL_NET_DEFAULT;
             memcpy(backend.peer_mac[peer->id], peer->mac, sizeof(peer->mac));
@@ -374,6 +387,19 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
         esp_now_init() != ESP_OK)
         goto failed;
     backend.now = true;
+    if (!config->custom_rate && backend.profile.control.phy == WILL_NET_HT40_150M) {
+        // Match the paired HT40 probe. Both peers must use the same secondary.
+        const uint8_t protocols = WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N;
+        wifi_bandwidth_t bw;
+        if (config->channel != 6 ||
+            esp_wifi_set_protocol(WIFI_IF_STA, protocols) != ESP_OK ||
+            esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW40) != ESP_OK ||
+            esp_wifi_set_channel(config->channel, WIFI_SECOND_CHAN_ABOVE) != ESP_OK ||
+            esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) != ESP_OK || bw != WIFI_BW40) {
+            printf("ESP-NOW HT40 setup failed channel=%u\n", config->channel);
+            goto failed;
+        }
+    }
     uint32_t version;
     if (esp_now_get_version(&version) != ESP_OK ||
         (version != 1 && version != 2))

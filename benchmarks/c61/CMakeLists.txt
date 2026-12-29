@@ -28,6 +28,17 @@ project(will_benchmark)
 idf_build_get_property(BENCH_SDKCONFIG SDKCONFIG)
 idf_build_get_property(BENCH_PYTHON PYTHON)
 set(BENCH_IDENTITY_DIR "${CMAKE_BINARY_DIR}/bench_identity")
+if(BENCH_MIGRATION)
+    if(BENCH_SNAPSHOT OR NOT BENCH_MODE STREQUAL "network")
+        message(FATAL_ERROR "Migration requires network mode without snapshot")
+    endif()
+    set(probe_option --migration)
+elseif(BENCH_SNAPSHOT)
+    if(NOT BENCH_MODE STREQUAL "network")
+        message(FATAL_ERROR "Snapshot probe requires network mode")
+    endif()
+    set(probe_option --snapshot)
+endif()
 add_custom_target(bench_identity ALL
     COMMAND "${BENCH_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/../build_identity.py"
         --source "${CMAKE_CURRENT_SOURCE_DIR}/../.."
@@ -35,7 +46,7 @@ add_custom_target(bench_identity ALL
         --sdk "$ENV{IDF_PATH}"
         --sdkconfig "${BENCH_SDKCONFIG}"
         --out "${BENCH_IDENTITY_DIR}/bench_identity.h"
-        --mode "${BENCH_MODE}"
+        --mode "${BENCH_MODE}" ${probe_option}
     BYPRODUCTS "${BENCH_IDENTITY_DIR}/bench_identity.h"
     VERBATIM)
 idf_component_get_property(BENCH_MAIN_LIB main COMPONENT_LIB)

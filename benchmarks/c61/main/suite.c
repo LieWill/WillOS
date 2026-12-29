@@ -23,7 +23,12 @@
 
 enum { BASE = 0x10000000, SIZE = 4096, PAGE = 32, FLAG = 33,
        WARM = 3, COUNT = 200, FETCH_RUNS = COUNT + WARM,
-       MOVES = 100, MOVE_RUNS = MOVES + WARM,
+       MOVES = 100,
+#ifdef BENCH_MIGRATION
+       MOVE_RUNS = MOVES + 4,
+#else
+       MOVE_RUNS = MOVES + WARM,
+#endif
        LOCAL = 100, LOCAL_RUNS = LOCAL + WARM,
        COLD = BENCH_FULL ? 5 : 0, HOT = 1000, OWNER_PRIORITY = 5,
        EXPECT_FRAME = 1470, EXPECT_STRIDE = 1438, EXPECT_SINGLE = 1442,
@@ -62,6 +67,9 @@ static unsigned loader_stack;
 typedef struct {
     const char *name;
     unsigned bytes, ops, index;
+#ifdef BENCH_SNAPSHOT
+    unsigned tx, rx;
+#endif
     int64_t us;
     uint64_t retry, fast, mac_fail, busy, queue;
 } sample_t;
@@ -158,6 +166,25 @@ static void finish(int reason) {
         const unsigned largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         const unsigned min_psram = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
         const unsigned stack = uxTaskGetStackHighWaterMark(NULL);
+#ifdef BENCH_MIGRATION
+        if (profile.control.phy == WILL_NET_HT40_150M) {
+            printf("MIG_PHY mcs7_sgi=%u\n", (unsigned)d.cb_mcs7_sgi);
+            printf("MIG_RX ht40_sgi7=%u\n", (unsigned)d.rx_ht40_sgi7);
+            if (!d.rx_ht40_sgi7 || !d.cb_mcs7_sgi || d.cb_mcs7_sgi != n.tx_frames) {
+                printf("BENCH_END node=%u nonce=%s status=FAIL reason=-55\n", id, nonce);
+                return;
+            }
+        }
+        will_wdsm_stats_t ms;
+        will_wdsm_stats(will_runtime_memory(rt), &ms);
+        printf("MIG_TOTAL sparse=%llu saved=%llu received=%llu\n",
+               ms.sparse_sent, ms.sparse_saved, ms.sparse_received);
+        if (ms.sparse_sent != MOVE_RUNS/2 || ms.sparse_received != MOVE_RUNS/2 ||
+            ms.sparse_saved != (MOVE_RUNS/2)*(4096-1032) || used != MOVES) {
+            printf("BENCH_END node=%u nonce=%s status=FAIL reason=-54\n", id, nonce);
+            return;
+        }
+#endif
         print_stages();
         printf("BENCH_TOTAL node=%u tx=%llu rx=%llu retries=%llu fast=%llu fragment=%llu "
                "mac_failed=%llu dropped=%llu auth_failed=%llu ctrl_wait_ms=%llu data_wait_ms=%llu "
@@ -178,10 +205,18 @@ static void finish(int reason) {
                min_heap, largest, min_psram, stack, loader_stack);
         for (unsigned i = 0; i < used; ++i) {
             const sample_t *r = &samples[i];
+#ifdef BENCH_MIGRATION
+            printf("MIG case=%s i=%u us=%lld retry=%llu\n",
+                   r->name, r->index, r->us, r->retry);
+#elif defined(BENCH_SNAPSHOT)
+            printf("SNAP case=%s i=%u us=%lld tx=%u rx=%u retry=%llu\n",
+                   r->name, r->index, r->us, r->tx, r->rx, r->retry);
+#else
             printf("BENCH_SAMPLE node=%u case=%s bytes=%u ops=%u i=%u us=%lld "
                    "retry=%llu fast=%llu mac_fail=%llu busy=%llu queue_ms=%llu\n",
                    id, r->name, r->bytes, r->ops, r->index, r->us,
                    r->retry, r->fast, r->mac_fail, r->busy, r->queue);
+#endif
         }
     }
     printf("BENCH_END node=%u nonce=%s status=%s reason=%d\n", id, nonce, reason ? "FAIL" : "PASS", reason);
@@ -384,7 +419,7 @@ static void alloc_done(will_status_t status, will_page_id_t page, void *ctx) {
 
 /* Keep the 32-operation local batch comparable without monopolizing the
  * network owner for 200+ ms before the first measured remote request. */
-static void local_batch(will_wdsm_memory_t *m) {
+static void __attribute__((unused)) local_batch(will_wdsm_memory_t *m) {
     unsigned i = local_batches++;
     int64_t t = esp_timer_get_time();
     for (unsigned j = 0; j < 32; ++j)
@@ -408,6 +443,9 @@ static void nonce_done(will_status_t status, void *ctx) {
     if (status) { finish(-37); return; }
     if (!memcmp(peer_nonce, nonce, sizeof peer_nonce)) {
         nonce_verified = true;
+#ifdef BENCH_MIGRATION
+        fetches = 2*FETCH_RUNS;
+#endif
         return;
     }
     // The provider's allocation callback may not yet have initialized the
@@ -427,6 +465,10 @@ static void fetch_done(will_status_t status, void *ctx) {
     if (i >= WARM) record("fetch", n, 1, i-WARM, us, true);
 }
 
+#ifdef BENCH_MIGRATION
+#include "../../migration/probe.h"
+#endif
+
 static uint64_t complete_at;
 static void moved(will_status_t status, will_page_id_t page, void *ctx) {
     (void)ctx;
@@ -434,6 +476,11 @@ static void moved(will_status_t status, will_page_id_t page, void *ctx) {
     pending = false;
     if (status) { finish(status); return; }
     if (page == FLAG && id == 1 && atomic_load(&loaded) == 1) { complete_at = esp_timer_get_time()/1000 + 2000; return; }
+#ifdef BENCH_MIGRATION
+    if (page != PAGE) { finish(-50); return; }
+    migration_result(us);
+    return;
+#endif
     if (page != PAGE || will_mem_read(will_runtime_memory(rt), ref, 0, buf, SIZE) ||
         !check(SIZE)) { finish(-6); return; }
 
@@ -445,7 +492,7 @@ static bool negotiated(will_wcp_t *net, bool output) {
     will_wcp_peer_limits_t l;
     if (!will_wcp_peer_limits(net, 3-id, &l)) return false;
     if (output) {
-        static const unsigned mbps[] = {0, 1, 6, 24, 54};
+        static const unsigned mbps[] = {0, 1, 6, 24, 54, 150};
         printf("BENCH_LINK node=%u frame=%u stride=%u single=%u max_message=%u "
                "compact=%u secure=%u control_phy=%u data_phy=%u control_window=%u data_window=%u "
                "rx_depth=%u timeout_ms=%u credit_wait=%u multi_rto=0 feedback_priority=0 control_guard=0 owner_prio=%u\n",
@@ -467,6 +514,10 @@ static bool drained(will_wcp_t *net) {
         !d.pending && !p.control_queued && !p.lane_depth[0] && !p.lane_depth[1] &&
         !p.lane_depth[2];
 }
+
+#ifdef BENCH_SNAPSHOT
+#include "../../snapshot/probe.h"
+#endif
 
 static void tick(will_wcp_t *net, uint64_t now, void *ctx) {
     (void)ctx;
@@ -492,7 +543,15 @@ static void tick(will_wcp_t *net, uint64_t now, void *ctx) {
     if (pending) return;
     will_wdsm_memory_t *m = will_runtime_memory(rt);
     if (id == 2 && allocated_count == 1 && local_batches < LOCAL_RUNS) {
+#ifdef BENCH_MIGRATION
+        set_source(m, 0);
+        local_batches = LOCAL_RUNS;
+#elif defined(BENCH_SNAPSHOT)
+        if (will_mem_write(m, ref, 0, buf, SIZE)) { finish(-40); return; }
+        local_batches = LOCAL_RUNS;
+#else
         local_batch(m);
+#endif
         return;
     }
     will_page_entry_t e, flag;
@@ -510,6 +569,24 @@ static void tick(will_wcp_t *net, uint64_t now, void *ctx) {
         if (now - nonce_wait_start > 5000) { finish(-38); return; }
         memset(peer_nonce, 0, sizeof peer_nonce);
         rc = will_mem_fetch(m, marker, 0, peer_nonce, sizeof peer_nonce, 5000, nonce_done, NULL);
+#ifdef BENCH_SNAPSHOT
+    } else if (allocated_count == 2 || nonce_verified) {
+        pending = false;
+        if (e.owner != 2 || e.ownership != 1) { finish(-43); return; }
+        if (id == 2) {
+            if (flag.owner == 1) complete_at = now + 2000;
+            return;
+        }
+        pending = true;
+        if (turn < 2*(PAIRS+SKIP)) {
+            if (snapshot_start(m)) finish(-44);
+        } else {
+            atomic_store(&loaded, 1);
+            if (used != 2*PAIRS || will_mem_acquire(m, marker, 5000, moved, NULL))
+                finish(-45);
+        }
+        return;
+#endif
     } else if (id == 1 && nonce_verified && flag.owner == 2 && fetches < 2*FETCH_RUNS) {
         unsigned n = fetches < FETCH_RUNS ? 4 : SIZE;
         memset(buf, 0, n);
@@ -523,6 +600,10 @@ static void tick(will_wcp_t *net, uint64_t now, void *ctx) {
         rc = will_mem_acquire(m, ref, 5000, moved, NULL);
     } else if (id == 1 && e.owner == 2 && moves == MOVE_RUNS &&
                (e.ownership == 2*MOVE_RUNS+1 || launched)) {
+#ifdef BENCH_MIGRATION
+        atomic_store(&loaded, 1);
+        launched = true;
+#endif
         if (!launched) {
             launched = true;
             if (xTaskCreate(loader, "perf_code", 12288, NULL, 3, NULL) != pdPASS)
@@ -576,17 +657,25 @@ static void wait_run(void) {
 /* Use the same resolution/deployment helpers as firmware/main/app_main.c.
  * Reject non-default build overrides instead of silently hiding them. */
 static bool fixed_profile(void) {
-    const will_net_profile_t inherit = {0};
+    will_net_profile_t inherit = {0};
     const will_net_profile_t required = {
         .control = {WILL_NET_11G_24M, 2}, .data = {WILL_NET_11G_24M, 4},
         .rx_depth = 16, .timeout_ms = 1000
     };
     will_net_profile_t resolved;
+#ifdef BENCH_MIGRATION
+    will_net_pair_defaults(&inherit, 1, BENCH_CHANNEL, false);
+#endif
     if (!will_net_profile_resolve(&inherit, &resolved) ||
+#ifdef BENCH_MIGRATION
+        resolved.control.phy != resolved.data.phy ||
+        (resolved.control.phy != WILL_NET_HT40_150M && resolved.control.phy != WILL_NET_11G_24M) ||
+#else
         resolved.control.phy != required.control.phy || resolved.data.phy != required.data.phy ||
+#endif
         resolved.control.window != required.control.window || resolved.data.window != required.data.window ||
         resolved.rx_depth != required.rx_depth || resolved.timeout_ms != required.timeout_ms ||
-        !will_net_profile_resolve(&required, &profile))
+        !will_net_profile_resolve(&resolved, &profile))
         return false;
 #if defined(CONFIG_WILL_NET_LEGACY_CREDIT_POLL) && CONFIG_WILL_NET_LEGACY_CREDIT_POLL
     const bool default_credit = false;

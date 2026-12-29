@@ -486,10 +486,9 @@ static void begin_bounce(will_code_space_t *s) {
 #endif
 #if WILL_WCODE_DMA_ENABLED
     if (will_wcode_dma_source(s->buffer, sizeof s->buffer)) {
-        /* A full payload (<=1024) plus <=63 bytes alignment slack allows
-         * CPU head/tail and a DMA-aligned interior without changing the
-         * Flash write quantum. Keep the original allocation pointer. */
-        size_t size = s->options.bounce_bytes + WILL_WCODE_DMA_ALIGN - 1u;
+        /* Two contiguous internal banks, one DMA-owned and one CPU-owned.
+         * Preserve the small CPU-only allocation if headroom is limited. */
+        size_t size = 2u * WILL_WCODE_DMA_BANK;
 #ifdef ESP_PLATFORM
         /* Extra 4 KiB headroom for the driver, backlog and per-copy
          * TX/RX descriptors beyond the existing CPU-bounce reserves. */
@@ -543,50 +542,49 @@ will_status_t will_wcode_dma_quiesce(will_code_space_t *s) {
  * network 'next' buffer before freeing it, including DMA timeout. A
  * timed-out accepted transfer retains s and the original bounce and is
  * never followed by a Flash write, CPU copy, or source-buffer reuse. */
-static will_status_t stage_dma(will_code_space_t *s, const uint8_t *buf,
-                               unsigned n, const uint8_t **out) {
-    uint8_t *dst = s->bounce;
-    uintptr_t addr = (uintptr_t)buf, base = (uintptr_t)s->buffer;
-    bool owned = addr >= base && n <= sizeof s->buffer &&
-                 addr - base <= sizeof s->buffer - n;
-    if (s->dma && owned && will_wcode_dma_source(buf, n)) {
-        unsigned residue = (uintptr_t)buf & (WILL_WCODE_DMA_ALIGN - 1u);
-        unsigned head = (WILL_WCODE_DMA_ALIGN - residue) & (WILL_WCODE_DMA_ALIGN - 1u);
-        if (head > n) head = n;
-        unsigned middle = (n - head) & ~(WILL_WCODE_DMA_ALIGN - 1u);
-        if (middle) {
-            dst += residue;
-            unsigned tail = n - head - middle;
-            memcpy(dst, buf, head);
-            memcpy(dst + head + middle, buf + head + middle, tail);
-            uint64_t started = now_us();
-            will_wcode_dma_result_t rc = will_wcode_dma_copy(s->dma, dst + head,
-                                                               buf + head, middle);
+static will_status_t stage_dma(will_code_space_t *s, const uint8_t *buf, unsigned n) {
+    /* Queue at most one descriptor-sized aligned prefix. CPU stages the
+     * remainder (including the second bank) while the flash gate is held.
+     * Never touch DMA-owned cache lines or issue flash I/O until drained. */
+    unsigned prefix = n < WILL_WCODE_DMA_BANK ? n : WILL_WCODE_DMA_BANK;
+    prefix &= ~(WILL_WCODE_DMA_ALIGN - 1u);
+    if (prefix == WILL_WCODE_DMA_BANK) prefix -= WILL_WCODE_DMA_ALIGN;
+    if (buf == s->buffer && prefix >= WILL_WCODE_DMA_MIN &&
+        will_wcode_dma_source(buf, prefix)) {
+        uint64_t started = now_us();
+        if (will_wcode_dma_submit(s->dma, s->bounce, buf, prefix)) {
+            ++s->stats.dma_submitted;
+            memcpy(s->bounce + prefix, buf + prefix, n - prefix);
+            bool complete = will_wcode_dma_wait(s->dma);
             s->stats.dma_wait_us += now_us() - started;
-            if (rc != WILL_WCODE_DMA_REJECTED) {
-                ++s->stats.dma_submitted;
-                if (rc == WILL_WCODE_DMA_PENDING) {
-                    ++s->stats.dma_timeouts;
-                    s->dma_pending_bytes = middle;
-                    return WILL_ERR_TIMEOUT;
-                }
-                ++s->stats.dma_completed;
-                s->stats.dma_bytes += middle;
-                s->stats.dma_fallback_bytes += head + tail;
-                *out = dst;
-                return WILL_OK;
+            if (!complete) {
+                ++s->stats.dma_timeouts;
+                s->dma_pending_bytes = prefix;
+                return WILL_ERR_TIMEOUT;
             }
-            ++s->stats.dma_submit_failures;
+            ++s->stats.dma_completed;
+            s->stats.dma_bytes += prefix;
+            s->stats.dma_fallback_bytes += n - prefix;
+            return WILL_OK;
         }
+        ++s->stats.dma_submit_failures;
     }
-    memcpy(dst, buf, n);
+    memcpy(s->bounce, buf, n);
     s->stats.dma_fallback_bytes += n;
-    *out = dst;
     return WILL_OK;
 }
 #endif
 static will_status_t write_data(will_code_space_t *s, unsigned position,
                                const uint8_t *buf, unsigned length) {
+#if WILL_WCODE_DMA_ENABLED
+    if (s->dma) {
+        if (length > 2u * WILL_WCODE_DMA_BANK) return WILL_ERR_INVALID;
+        will_status_t rc = stage_dma(s, buf, length);
+        if (rc) return rc;
+        buf = s->bounce;
+        s->stats.bounce_bytes += length;
+    }
+#endif
     while (length) {
         unsigned n = length;
         if (s->options.write_quantum && (!s->options.bounce_bytes || s->bounce)) {
@@ -595,14 +593,15 @@ static will_status_t write_data(will_code_space_t *s, unsigned position,
             if (n > room) n = room;
         }
         const uint8_t *source = buf;
+#if WILL_WCODE_DMA_ENABLED
+        if (!s->dma)
+#endif
         if (s->bounce) {
             if (n > s->options.bounce_bytes) n = s->options.bounce_bytes;
-#if WILL_WCODE_DMA_ENABLED
-            will_status_t rc = stage_dma(s, buf, n, &source);
-            if (rc) return rc;
-#else
             memcpy(s->bounce, buf, n);
             source = s->bounce;
+#if WILL_WCODE_DMA_ENABLED
+            s->stats.dma_fallback_bytes += n;
 #endif
             s->stats.bounce_bytes += n;
         }

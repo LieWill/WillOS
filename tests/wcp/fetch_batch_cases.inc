@@ -13,6 +13,49 @@ static void test_fetch_batch(void) {
     advance(300);
     assert(allocated.calls == 1 && allocated.status == WILL_OK);
     assert(will_mem_write(nodes[1].memory, ref, 0, source, sizeof source) == WILL_OK);
+    /* fetchv concatenates in caller order, even when ranges overlap. */
+    will_range_t ranges[] = {{2, 2}, {0, 2}, {1, 2}};
+    const uint8_t expected[] = {3, 4, 1, 2, 2, 3};
+    uint8_t packed[sizeof expected];
+    address_result_t vector_result = {0};
+    memset(packed, 0x99, sizeof packed);
+    assert(will_mem_fetchv(nodes[1].memory, ref, ranges, 3, packed, sizeof packed,
+                           200, memory_done, &vector_result) == WILL_OK);
+    assert(vector_result.calls == 1 && vector_result.status == WILL_OK);
+    assert(memcmp(packed, expected, sizeof packed) == 0);
+
+    vector_result = (address_result_t){0};
+    memset(packed, 0x99, sizeof packed);
+    assert(will_mem_fetchv(nodes[3].memory, ref, ranges, 3, packed, sizeof packed,
+                           200, memory_done, &vector_result) == WILL_OK);
+    assert(vector_result.calls == 0);
+    memset(ranges, 0, sizeof ranges); /* Caller may reuse descriptors immediately. */
+    advance(100);
+    assert(vector_result.calls == 1 && vector_result.status == WILL_OK);
+    assert(memcmp(packed, expected, sizeof packed) == 0);
+    advance(100);
+    assert(vector_result.calls == 1);
+    uint8_t owner_bytes[sizeof source];
+    assert(will_mem_read(nodes[1].memory, ref, 0, owner_bytes, sizeof owner_bytes) == WILL_OK);
+    assert(memcmp(owner_bytes, source, sizeof source) == 0);
+    assert(will_mem_read(nodes[3].memory, ref, 0, owner_bytes, sizeof owner_bytes) == WILL_ERR_REJECTED);
+
+    will_range_t invalid[] = {{3, 2}};
+    vector_result = (address_result_t){0};
+    memset(packed, 0x99, sizeof packed);
+    assert(will_mem_fetchv(nodes[3].memory, ref, invalid, 1, packed, sizeof packed,
+                           200, memory_done, &vector_result) == WILL_ERR_INVALID);
+    assert(vector_result.calls == 0);
+    for (unsigned i = 0; i < sizeof packed; ++i) assert(packed[i] == 0x99);
+    will_range_t timeout_range[] = {{0, 2}, {2, 2}};
+    assert(will_mem_fetchv(nodes[3].memory, ref, timeout_range, 2, packed, sizeof packed,
+                           3, memory_done, &vector_result) == WILL_OK);
+    advance(4);
+    assert(vector_result.calls == 1 && vector_result.status == WILL_ERR_TIMEOUT);
+    advance(100);
+    assert(vector_result.calls == 1);
+    for (unsigned i = 0; i < sizeof packed; ++i) assert(packed[i] == 0x99);
+
     will_wcp_stats_t before, after;
     will_wcp_stats(nodes[3].wcp, &before);
     uint8_t out[4] = {0};

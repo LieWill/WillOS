@@ -7,6 +7,10 @@ if(EXISTS "${will_private_path}/pair.h")
     endif()
     set(will_private_dir "${will_private_path}")
 endif()
-idf_component_register(SRCS "suite.c" INCLUDE_DIRS "."
-    PRIV_INCLUDE_DIRS ${will_private_dir} PRIV_REQUIRES esp_app_format esp_mm spi_flash will_wcode will_net will_runtime will_member esp_timer esp_wifi)
+set(bench_src "suite.c")
+if(BENCH_PHY)
+    set(bench_src "phy.c")
+endif()
+idf_component_register(SRCS "${bench_src}" INCLUDE_DIRS "."
+    PRIV_INCLUDE_DIRS ${will_private_dir} PRIV_REQUIRES nvs_flash esp_event esp_app_format esp_mm spi_flash will_wcode will_net will_runtime will_member esp_timer esp_wifi)
 target_compile_definitions(${COMPONENT_LIB} PRIVATE BENCH_NODE=${BENCH_NODE})

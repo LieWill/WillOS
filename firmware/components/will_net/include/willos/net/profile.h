@@ -12,6 +12,7 @@ typedef enum {
     WILL_NET_11G_6M,
     WILL_NET_11G_24M,
     WILL_NET_11G_54M,
+    WILL_NET_HT40_150M,
 } will_net_phy_t;
 
 typedef struct {
@@ -81,7 +82,7 @@ static inline bool will_net_credit_compatible(const will_net_profile_t *profile,
            profile->control.phy == profile->data.phy;
 }
 
-/* The tested 24 Mbps production defaults use real credit events. Explicit
+/* The tested fixed-rate production defaults use real credit events. Explicit
  * lower fixed profiles retain legacy waiting unless the app opts in. An
  * explicit split/custom/lease policy never silently changes waiting behavior. */
 static inline bool will_net_credit_deployment(const will_net_profile_t *profile,
@@ -89,7 +90,21 @@ static inline bool will_net_credit_deployment(const will_net_profile_t *profile,
         bool default_enabled, bool explicit_request) {
     return will_net_credit_compatible(profile, policy, custom_rate) &&
         (explicit_request || (default_enabled &&
-            will_net_initial_phy(profile, policy) == WILL_NET_11G_24M));
+            (will_net_initial_phy(profile, policy) == WILL_NET_11G_24M ||
+             will_net_initial_phy(profile, policy) == WILL_NET_HT40_150M)));
+}
+
+/* The tested two-board deployment uses primary 6 and upper secondary.
+ * Never infer peer capability for other topologies or override explicit rates. */
+static inline void will_net_pair_defaults(will_net_profile_t *profile, unsigned peers,
+                                           unsigned channel, bool custom) {
+#if defined(CONFIG_IDF_TARGET_ESP32C61) && CONFIG_IDF_TARGET_ESP32C61 && !defined(CONFIG_WILL_NET_EXPLICIT_PHY_PROFILE)
+    if (peers == 1 && channel == 6 && !custom &&
+        !profile->control.phy && !profile->data.phy)
+        profile->control.phy = profile->data.phy = WILL_NET_HT40_150M;
+#else
+    (void)profile; (void)peers; (void)channel; (void)custom;
+#endif
 }
 
 /* A zero rate inherits the build default (fixed 24 Mbps on both planes
@@ -132,8 +147,10 @@ static inline bool will_net_profile_resolve(const will_net_profile_t *requested,
         profile.rx_depth = defaults.rx_depth;
     if (!profile.timeout_ms)
         profile.timeout_ms = defaults.timeout_ms;
-    if ((unsigned)profile.control.phy > WILL_NET_11G_54M ||
-        (unsigned)profile.data.phy > WILL_NET_11G_54M ||
+    if ((unsigned)profile.control.phy > WILL_NET_HT40_150M ||
+        (unsigned)profile.data.phy > WILL_NET_HT40_150M ||
+        ((profile.control.phy == WILL_NET_HT40_150M) !=
+         (profile.data.phy == WILL_NET_HT40_150M)) ||
         profile.control.window > 8 || profile.data.window > 8 ||
         profile.rx_depth < 2 || profile.rx_depth > 64 ||
         profile.timeout_ms < 10 || profile.timeout_ms > 60000)

@@ -10,7 +10,9 @@ v6 安全短头会话将同目标同类的已排队终态 ACK/NACK 聚合（每�
 
 ## ESP-NOW 传输配置
 
-`will_wcp_espnow_config_t.profile` 包含控制面和数据面的 PHY 与发送窗口，以及接收缓冲数量和 MAC 回调超时。每个零值字段继承 Kconfig。**当前默认 P0/P1/P2 均为 802.11g 固定 24 Mbps**，保留原 P0/数据窗 2/4、接收深度16、回调看门狗1000ms；peer add/mod及重连使用有效速率，默认发送不发生lane切速，仍保留 MAC/应用可靠性、心跳和三倍心跳判离语义。24 Mbps是发送速率，不是24 MHz频率或信道带宽。
+`will_wcp_espnow_config_t.profile` 包含控制面和数据面的 PHY 与发送窗口，以及接收缓冲数量和 MAC 回调超时。每个零值字段继承 Kconfig。**通用默认 P0/P1/P2 均为 802.11g 固定 24 Mbps**，保留原 P0/数据窗 2/4、接收深度16、回调看门狗1000ms；peer add/mod及重连使用有效速率，默认发送不发生lane切速，仍保留 MAC/应用可靠性、心跳和三倍心跳判离语义。24 Mbps是发送速率，不是24 MHz频率或信道带宽。
+
+C61 主应用和迁移专项在信道 6、单对端、两通道均未指定速率、未使用 custom_rate 和显式 PHY 配置时，使用固定 HT40 MCS7 SGI（150 Mbps），副信道在上方，保留信用事件。此配置仅在双 C61 近距离实测，未自动协商对端能力。混合设备或拥堵环境应将两端控制和数据 PHY 都显式设为 WILL_NET_11G_24M。禁止只在一个通道配置 HT40。标准 benchmark 仍固定 24 Mbps。[独立探针](../../../benchmarks/phy/README.md)
 
 显式兼容模式：开启 `CONFIG_WILL_NET_EXPLICIT_PHY_PROFILE=y`，选择 `CONFIG_WILL_NET_CONTROL_PHY=2` 与 `CONFIG_WILL_NET_DATA_PHY=3`（旧6/24）或二者2（固定6/6）。旧保存 sdkconfig 的旧默认不会悄悄沿用；直接提供非零 `profile.control.phy`/`profile.data.phy` 仍优先于构建默认，`custom_rate` 仍可覆盖两个lane（不与实验PHY策略混用）。`phy_policy` 默认为 `WILL_ESPNOW_PHY_PROFILE` 即已解析配置；对于显式不同速率的profile，`WILL_ESPNOW_PHY_FIXED_DATA` 可在owner明确选择，两面用数据率；`WILL_ESPNOW_PHY_FIXED_CONTROL` 可选固定控制率；短反馈租约仅试验，均不自动启用。修改对端驱动速率仍必须等待全局在途完成。
 

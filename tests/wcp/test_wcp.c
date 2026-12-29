@@ -1656,6 +1656,7 @@ static void test_managed(const char *scenario) {
         check_object(ref, 4, 3, data, length);
         return;
     }
+    if (retry) will_wdsm_sparse_send(a, true);
     bool before = !strcmp(scenario, "move_before");
     bool after = !strcmp(scenario, "move_after");
     bool no_ready = !strcmp(scenario, "move_ready_loss");
@@ -1741,6 +1742,45 @@ static void test_managed(const char *scenario) {
     }
     assert(result.status == WILL_OK);
     check_object(ref, 3, 2, data, length);
+    if (retry) {
+        /* The first move above is dense and already includes one dropped DATA
+         * fragment. With sparse enabled, it must still use the raw page. */
+        will_wdsm_stats_t sa, sb;
+        will_wdsm_stats(a, &sa);
+        assert(sa.migration_count == 1 && sa.migration_batches == 1 &&
+               sa.migration_bytes == 4096 && sa.sparse_sent == 0);
+        will_wdsm_sparse_send(a, true);
+        will_wdsm_sparse_send(b, true);
+        memset(data, 0, length);
+        data[0] = 17;
+        data[1024] = 31;
+        data[4095] = 47;
+        assert(will_mem_write(b, ref, 0, data, length) == WILL_OK);
+        result = (address_result_t){0};
+        drops = 1;
+        drop_type = WILL_WCP_MOVE_DATA;
+        assert(will_mem_acquire(a, ref, 3500, managed_done, &result) == WILL_OK);
+        advance(1900);
+        assert(drops == 0 && result.calls == 1 && result.status == WILL_OK);
+        check_object(ref, 1, 3, data, length);
+        will_wdsm_stats(b, &sb);
+        assert(sb.migration_count == 1 && sb.migration_batches == 1 &&
+               sb.migration_bytes == 4096 && sb.sparse_sent == 1 &&
+               sb.sparse_saved == 4096 - (8 + 3 * 64));
+        will_wdsm_stats(a, &sa);
+        assert(sa.sparse_received == 1);
+        result = (address_result_t){0};
+        assert(will_mem_acquire(b, ref, 3500, managed_done, &result) == WILL_OK);
+        advance(1900);
+        assert(result.calls == 1 && result.status == WILL_OK);
+        check_object(ref, 3, 4, data, length);
+        will_wdsm_stats(a, &sa);
+        will_wdsm_stats(b, &sb);
+        assert(sa.migration_count == 2 && sa.migration_batches == 2 &&
+               sa.migration_bytes == 8192 && sa.sparse_sent == 1 &&
+               sa.sparse_saved == 4096 - (8 + 3 * 64));
+        assert(sb.sparse_received == 1);
+    }
     if (recover) {
         drop_forever = 0;
         managed_node(master, 2);
@@ -1755,7 +1795,7 @@ static void test_managed(const char *scenario) {
     assert(will_mem_acquire(c, ref, 3000, managed_done, &result) == WILL_OK);
     advance(1500);
     assert(result.status == WILL_OK);
-    check_object(ref, 4, 3, data, length);
+    check_object(ref, 4, retry ? 5 : 3, data, length);
     assert(will_mem_free(c, ref, 1000, managed_done, &result) == WILL_OK);
     advance(200);
     assert(result.status == WILL_OK);

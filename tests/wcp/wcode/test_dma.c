@@ -19,7 +19,7 @@ static struct will_wcode_dma {
     const void *src;
     size_t n;
 } driver;
-static uint8_t pending_src[1024];
+static uint8_t pending_src[WILL_WCODE_DMA_BANK];
 
 static size_t round64(size_t n) {
     return (n + WILL_WCODE_DMA_ALIGN-1) & ~(size_t)(WILL_WCODE_DMA_ALIGN-1);
@@ -31,7 +31,7 @@ void *will_wcode_dma_space_alloc(size_t n) {
     return space_mem;
 }
 void *will_wcode_dma_bounce_alloc(size_t n) {
-    assert(n <= 1024+WILL_WCODE_DMA_ALIGN-1);
+    assert(n == 2 * WILL_WCODE_DMA_BANK);
     return fail_alloc ? NULL : aligned_alloc(WILL_WCODE_DMA_ALIGN, round64(n));
 }
 bool will_wcode_dma_source(const void *p, size_t n) {
@@ -44,24 +44,26 @@ will_wcode_dma_t *will_wcode_dma_open(void) {
     driver.active = true;
     return &driver;
 }
-will_wcode_dma_result_t will_wcode_dma_copy(will_wcode_dma_t *d, void *dst,
+bool will_wcode_dma_submit(will_wcode_dma_t *d, void *dst,
                                            const void *src, size_t n) {
     assert(d == &driver && driver.active && !gate && !driver.n);
-    assert(will_wcode_dma_source(src,n) && n <= 1024);
+    assert(will_wcode_dma_source(src,n) && n >= WILL_WCODE_DMA_MIN && n < WILL_WCODE_DMA_BANK);
     assert(!(((uintptr_t)dst | (uintptr_t)src | n) & (WILL_WCODE_DMA_ALIGN-1)));
-    if (reject || gate_denied) return WILL_WCODE_DMA_REJECTED;
+    if (reject || gate_denied) return false;
     ++submits;
     gate = true;
-    if (late) {
-        d->dst = dst; d->src = src; d->n = n;
-        memcpy(pending_src, src, n);
-        return WILL_WCODE_DMA_PENDING;
-    }
-    memcpy(dst,src,n);
+    d->dst = dst; d->src = src; d->n = n;
+    memcpy(pending_src, src, n);
+    return true;
+}
+static void complete_late(void);
+bool will_wcode_dma_wait(will_wcode_dma_t *d) {
+    assert(gate && d->n);
+    if (late) return false;
+    void *dst = d->dst;
+    complete_late();
     if (corrupt) ((uint8_t*)dst)[0] ^= 1;
-    gate = false;
-    ++completions;
-    return WILL_WCODE_DMA_COMPLETE;
+    return true;
 }
 static void complete_late(void) {
     assert(gate && driver.active && driver.n);
@@ -162,7 +164,7 @@ static unsigned success(bool expect_dma) {
     assert(st.dma_completed==st.dma_submitted && st.dma_completed==completions);
     assert(st.dma_submitted==submits && !st.dma_timeouts && !gate && !driver.active);
     assert(maps==1 && begins==finishes);
-    if(expect_dma) assert(st.dma_eligible==1 && st.dma_bytes>0 && st.dma_fallback_bytes>0);
+    if(expect_dma) assert(st.dma_eligible==1 && st.dma_submitted==8 && st.dma_bytes==8*4032 && st.dma_fallback_bytes>0);
     else assert(st.dma_bytes==0 && st.dma_fallback_bytes==P);
     if(fail_open || fail_alloc) assert(st.dma_setup_failures==1);
     if(reject || gate_denied) assert(st.dma_submit_failures>0);

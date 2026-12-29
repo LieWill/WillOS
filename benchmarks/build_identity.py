@@ -93,11 +93,14 @@ def main():
     for name in ("source", "suite", "sdk", "sdkconfig", "out"):
         p.add_argument("--" + name, type=Path, required=True)
     p.add_argument("--mode", choices=("network", "full"), required=True)
+    p.add_argument("--snapshot", action="store_true")
+    p.add_argument("--migration", action="store_true")
     args = p.parse_args()
     source = git(args.source, "rev-parse", "HEAD").decode().strip()
     firmware = firmware_identity(args.source)
     sdk = sdk_identity(args.sdk)
-    suite = hash_files(args.suite, SUITE_FILES)
+    extra = ("snapshot/probe.h",) if args.snapshot else ("migration/probe.h",) if args.migration else ()
+    suite = hash_files(args.suite, SUITE_FILES + extra)
     config = hashlib.sha256(args.sdkconfig.read_bytes()).hexdigest()
     values = {
         "BENCH_SOURCE": source, "BENCH_FIRMWARE_HASH": firmware,
@@ -107,6 +110,10 @@ def main():
     for name, value in values.items():
         content += f'#define {name} "{value}"\n'
     content += f"#define BENCH_FULL {int(args.mode == 'full')}\n"
+    if args.migration:
+        content += "#define BENCH_MIGRATION 1\n"
+    if args.snapshot:
+        content += "#define BENCH_SNAPSHOT 1\n"
     if source == "852fe8d1eccb7e1e41c5578526c2d34e20a17b12":
         content += "#define BENCH_BASELINE_852 1\n"
     args.out.parent.mkdir(parents=True, exist_ok=True)

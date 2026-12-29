@@ -86,6 +86,7 @@ static void run_wcp(void) {
     }
 #endif
     will_net_profile_t resolved;
+    will_net_pair_defaults(&radio.profile, config.peer_count, radio.channel, radio.custom_rate);
     if (!will_net_profile_resolve(&radio.profile, &resolved)) {
         ESP_LOGE(TAG, "Invalid ESP-NOW rate or buffer profile");
         return;
@@ -100,7 +101,7 @@ static void run_wcp(void) {
         ESP_LOGI(TAG, "ESP-NOW explicit custom rate; pending windows=%u/%u",
                  (unsigned)resolved.control.window, (unsigned)resolved.data.window);
     } else {
-        static const unsigned mbps[] = {0, 1, 6, 24, 54};
+        static const unsigned mbps[] = {0, 1, 6, 24, 54, 150};
         will_net_phy_t control = will_net_initial_phy(&resolved, radio.phy_policy);
         will_net_phy_t data = will_net_phy_select(&resolved, WILL_WCP_P1,
             radio.phy_policy, WILL_NET_DEFAULT, false).plane.phy;
@@ -109,7 +110,7 @@ static void run_wcp(void) {
                  (unsigned)resolved.data.window,
                  control == data ? "fixed" : "explicit split");
     }
-    /* Only the verified production fixed24 policy auto-enables credit
+    /* Only the verified production fixed-rate policy auto-enables credit
      * events. Explicit split/custom/lease and older low-rate profiles keep
      * their old behavior. Generic transport callers are not overridden. */
 #if defined(CONFIG_WILL_NET_LEGACY_CREDIT_POLL) && CONFIG_WILL_NET_LEGACY_CREDIT_POLL

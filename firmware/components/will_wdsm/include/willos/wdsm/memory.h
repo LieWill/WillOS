@@ -7,6 +7,7 @@ typedef struct will_wdsm_memory will_wdsm_memory_t;
 typedef void (*will_wdsm_done_t)(will_status_t, void *);
 
 typedef struct {
+    uint64_t sparse_sent, sparse_received, sparse_saved;
     uint64_t migration_count, migration_bytes, migration_batches, migration_failed;
     uint64_t fetch_count, fetch_bytes, local_hits, queue_wait_ms, pool_busy;
     uint64_t duplicate_batches, copied_bytes, scrubbed_bytes, nvs_commits;
@@ -15,6 +16,11 @@ typedef struct {
     uint16_t backing_pages, allocated_pages, resident_pages, dirty_pages;
     uint64_t segment_hits, segment_misses, segment_replacements;
 } will_wdsm_stats_t;
+
+/* Owner task only. Default off. Enable transmission only when the entire
+ * group supports sparse 4 KiB moves. Reception is always supported outside
+ * the protected PMA window. The policy is sampled on batch submission. */
+void will_wdsm_sparse_send(will_wdsm_memory_t *, bool enabled);
 
 void will_wdsm_stats(const will_wdsm_memory_t *, will_wdsm_stats_t *);
 
@@ -87,6 +93,14 @@ will_status_t will_vmem_resolve(will_wdsm_memory_t *, will_mem_ref_t,
 will_status_t will_mem_fetch(will_wdsm_memory_t *, will_mem_ref_t, uint32_t offset,
                              void *out, uint32_t length, uint16_t timeout_ms,
                              will_wdsm_done_t, void *);
+/* Read 1..8 ranges of one object as one snapshot. Both the covering span
+ * (including gaps on the wire) and packed length must fit 4096 bytes.
+ * Ranges are copied on submission. Results are concatenated in caller order,
+ * including overlaps. Same callback and output lifetime rules as fetch. */
+will_status_t will_mem_fetchv(will_wdsm_memory_t *, will_mem_ref_t,
+                              const will_range_t *, unsigned count, void *out,
+                              uint32_t capacity, uint16_t timeout_ms,
+                              will_wdsm_done_t, void *);
 /* Synchronous local copies, byte offsets relative to the object. No implicit
  * migration. BUSY while frozen, REJECTED for a non-owner, NOT_FOUND if RAM
  * was lost. Caller buffers are borrowed for this call only. */

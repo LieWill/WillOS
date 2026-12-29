@@ -1,4 +1,6 @@
 #include "memory_internal.h"
+#include "span.h"
+#include "sparse_page.h"
 #include "willos/common/endian.h"
 #include "willos/mm/extent.h"
 #include "willos/mm/page_pool.h"
@@ -55,6 +57,7 @@ typedef struct {
     void *out, *ctx;
     will_wdsm_done_t done;
     will_status_t error;
+    span_plan_t plan;
 } fetch_t;
 
 typedef struct {
@@ -77,7 +80,7 @@ struct ownership {
      * copied until the shared WCP transport has reserved space for it. */
     fetch_reply_t replies[WILL_WCP_MAX_NODES][FETCH_SLOTS];
     unsigned fetch_cursor, reply_cursor;
-    bool prefer_fetch;
+    bool prefer_fetch, sparse_send;
     uint32_t fetch_id, transport_progress;
     worker_id_t service;
 #ifdef ESP_PLATFORM
@@ -601,6 +604,16 @@ static void pin_poll(will_wdsm_memory_t *m);
 static void fetch_poll(will_wdsm_memory_t *m, uint64_t now);
 static bool fetch_reply_poll(will_wdsm_memory_t *m, uint64_t now);
 
+void will_wdsm_sparse_send(will_wdsm_memory_t *m, bool enabled) {
+    if (m && m->managed)
+        m->managed->sparse_send = enabled;
+}
+
+static unsigned fragments(unsigned size, const will_wcp_peer_limits_t *limits) {
+    return size <= limits->single_payload ? 1 :
+           (size + limits->payload_stride - 1) / limits->payload_stride;
+}
+
 static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
     struct ownership *state = m->managed;
     uint8_t leader = memory_leader(m);
@@ -652,6 +665,15 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
         return;
     }
     uint32_t n = amount(x, &limits);
+    unsigned prefix = HEADER + (combined ? WILL_TXN_PREPARE_BYTES : 0);
+    unsigned wire = n;
+    uint8_t mask[SPARSE_MASK];
+    if (state->sparse_send && !state->window.storage && n == SPARSE_PAGE &&
+        x->next.bytes == n && limits.payload_stride) {
+        unsigned size = sparse_plan(state->objects[x->page].ram.data, mask);
+        if (size < n && fragments(prefix + size, &limits) < fragments(prefix + n, &limits))
+            wire = size;
+    }
     const will_wcp_options_t options = {x->next.bytes > BATCH ? WILL_WCP_P2 : WILL_WCP_P1, true,
                                         x->sequence};
     will_wcp_reservation_t handle;
@@ -659,7 +681,7 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
     will_wcp_status_t status =
         will_wcp_tx_reserve(m->net, x->next.owner,
                             combined ? WILL_WCP_MOVE_PREPARED : WILL_WCP_MOVE_DATA,
-                            HEADER + n + (combined ? WILL_TXN_PREPARE_BYTES : 0), &options,
+                            prefix + wire, &options,
                             x->deadline, &handle, &frame);
     if (status == WILL_WCP_BUSY) {
         state->stats.pool_busy++;
@@ -686,11 +708,14 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
             x->failed = 2;
             return;
         }
+    } else if (wire < n) {
+        sparse_pack(frame + HEADER, state->objects[x->page].ram.data, mask);
     } else
         memcpy(frame + HEADER, state->objects[x->page].ram.data + x->offset, n);
     memcpy(frame, x->session, SESSION);
-    will_write_le(frame + SESSION, x->offset, 4);
-    will_write_le(frame + SESSION + 4, checksum(frame + HEADER, n), 4);
+    will_write_le(frame + SESSION, wire < n ? UINT32_MAX : x->offset, 4);
+    will_write_le(frame + SESSION + 4, checksum(wire < n ? state->objects[x->page].ram.data :
+                                                      frame + HEADER, n), 4);
     x->batch = n;
     status = will_wcp_tx_submit(handle, pushed, x, &x->ticket);
     if (status != WILL_WCP_OK) {
@@ -699,9 +724,13 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
         return;
     }
     trace_event(m, x->sequence, x->page, WILL_WDSM_TRACE_DATA);
+    if (wire < n) {
+        state->stats.sparse_sent++;
+        state->stats.sparse_saved += n - wire;
+    }
     state->stats.migration_batches++;
     state->stats.migration_bytes += n;
-    state->stats.copied_bytes += n;
+    state->stats.copied_bytes += wire;
 }
 
 void ownership_poll(will_wdsm_memory_t *m) {
@@ -806,7 +835,10 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         const uint8_t *data = p + prefix;
         uint32_t n = msg->length - prefix - HEADER;
         will_resource_t old;
-        if (n != will_read_le(p + 14, 4) || will_read_le(data + SESSION, 4) ||
+        uint32_t offset = will_read_le(data + SESSION, 4);
+        bool sparse = offset == UINT32_MAX;
+        if ((sparse ? SPARSE_PAGE : n) != will_read_le(p + 14, 4) ||
+            (sparse ? (m->managed->window.storage || !sparse_valid(data + HEADER, n)) : offset != 0) ||
             !will_txn_get(m->txn, p[8], &old) || old.owner != msg->peer ||
             will_read_le(data, 8) != will_txn_view(m->txn)->epoch[msg->peer] ||
             memcmp(data + 8, p, 4))
@@ -862,8 +894,25 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         return false;
     uint32_t n = msg->length - HEADER;
     uint32_t offset = will_read_le(msg->data + SESSION, 4);
-    if (offset > x->offset || n > x->next.bytes - offset ||
-        checksum(msg->data + HEADER, n) != will_read_le(msg->data + SESSION + 4, 4)) {
+    uint32_t crc = will_read_le(msg->data + SESSION + 4, 4);
+    bool sparse = offset == UINT32_MAX;
+    if (sparse) {
+        /* Never patch an old replica. Only a complete frozen page can use
+         * this marker, and the CRC covers all reconstructed bytes. */
+        if (m->managed->window.storage || x->next.bytes != SPARSE_PAGE ||
+            (x->offset && x->offset != SPARSE_PAGE) ||
+            !sparse_unpack(x->staging.data, msg->data + HEADER, n, x->offset != 0) ||
+            checksum(x->staging.data, SPARSE_PAGE) != crc)
+            return reject_batch(m, x, 3);
+        if (x->offset) {
+            ++m->managed->stats.duplicate_batches;
+            return true;
+        }
+        ++m->managed->stats.sparse_received;
+        n = SPARSE_PAGE;
+        offset = 0;
+    } else if (offset > x->offset || n > x->next.bytes - offset ||
+               checksum(msg->data + HEADER, n) != crc) {
         return reject_batch(m, x, 3);
     }
     if (offset < x->offset) {
@@ -881,7 +930,7 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
                            (void *)(msg->data + HEADER), n, true)) {
             return reject_batch(m, x, 2);
         }
-    } else
+    } else if (!sparse)
         memcpy(x->staging.data + x->offset, msg->data + HEADER, n);
     x->offset += n;
     if (x->offset == x->next.bytes) {
@@ -1528,9 +1577,9 @@ static void fetch_poll(will_wdsm_memory_t *m, uint64_t now) {
     }
 }
 
-will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
+static will_status_t fetch_range(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
                              void *out, uint32_t length, uint16_t timeout,
-                             will_wdsm_done_t done, void *ctx) {
+                             will_wdsm_done_t done, void *ctx, const span_plan_t *plan) {
     if (!m || !out || !length || length > BATCH || !timeout || !done)
         return WILL_ERR_INVALID;
     struct ownership *s = m->managed;
@@ -1548,7 +1597,14 @@ will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t
         if (will_fault_pinned(m, page))
             return WILL_ERR_BUSY;
 #endif
-        rc = will_mem_read(m, ref, offset, out, length);
+        if (plan) {
+            uint8_t *data;
+            rc = local_bytes(m, ref, offset, length, &data);
+            if (rc == WILL_OK)
+                span_copy(plan, out, data);
+        } else {
+            rc = will_mem_read(m, ref, offset, out, length);
+        }
         if (rc == WILL_OK) {
             ++s->stats.local_hits;
             done(rc, ctx);
@@ -1569,12 +1625,31 @@ will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t
                     .out = out,
                     .ctx = ctx,
                     .deadline = memory_now(m) + timeout};
+    if (plan)
+        op->plan = *plan;
     fetch_header(m, op->header, page, &e, offset, length);
     op->done = done;
     /* Coalesce submissions from the same owner turn; wake immediately even
      * for a single request, with no timer to accumulate a larger batch. */
     ownership_wake(m);
     return WILL_OK;
+}
+
+will_status_t will_mem_fetch(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
+                             void *out, uint32_t length, uint16_t timeout,
+                             will_wdsm_done_t done, void *ctx) {
+    return fetch_range(m, ref, offset, out, length, timeout, done, ctx, NULL);
+}
+
+will_status_t will_mem_fetchv(will_wdsm_memory_t *m, will_mem_ref_t ref,
+                              const will_range_t *ranges, unsigned count, void *out,
+                              uint32_t capacity, uint16_t timeout,
+                              will_wdsm_done_t done, void *ctx) {
+    span_plan_t plan = {0};
+    will_range_t span;
+    if (!span_plan(ranges, count, capacity, &span, &plan))
+        return WILL_ERR_INVALID;
+    return fetch_range(m, ref, span.offset, out, span.length, timeout, done, ctx, &plan);
 }
 
 static will_wcp_status_t fetch_reply_send(will_wdsm_memory_t *m, uint8_t peer,
@@ -1738,10 +1813,13 @@ static bool fetch_receive(will_wdsm_memory_t *m, const will_wcp_message_t *msg) 
         else if (rc == WILL_OK && e.owner != msg->peer)
             rc = WILL_ERR_STALE;
         if (rc == WILL_OK) {
-            memcpy(op->out, p + FETCH_HEADER + 1, n);
+            if (op->plan.count)
+                span_copy(&op->plan, op->out, p + FETCH_HEADER + 1);
+            else
+                memcpy(op->out, p + FETCH_HEADER + 1, n);
             ++s->stats.fetch_count;
             s->stats.fetch_bytes += n;
-            s->stats.copied_bytes += n;
+            s->stats.copied_bytes += op->plan.count ? op->plan.packed : n;
         }
         will_wcp_confirm(m->net, op->ticket);
         fetch_finish(m, op, rc);

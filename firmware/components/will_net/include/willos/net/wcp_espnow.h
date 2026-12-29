@@ -43,6 +43,8 @@ typedef struct {
     /* Aggregate SDK callback metadata only; not matched to WCP tickets or
      * air-interface retry/actual airtime. Unknown includes absent metadata. */
     uint32_t cb_rate6, cb_rate24, cb_rate_other, cb_rate_unknown;
+    uint32_t rx_ht40_sgi7;
+    uint32_t cb_mcs7_sgi; /* subset of cb_rate_other, width checked separately */
     uint32_t cb_fail6, cb_fail24, cb_fail_other, cb_fail_unknown;
     uint32_t window_busy_lane[3], window_preflight_blocked[3];
     uint32_t window_busy_feedback, window_busy_business, window_busy_maintenance;

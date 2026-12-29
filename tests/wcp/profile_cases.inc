@@ -111,8 +111,28 @@ static void test_profile(void) {
     requested.data.window = 9;
     assert(!will_net_profile_resolve(&requested, &resolved));
     requested.data.window = 1;
-    requested.control.phy = WILL_NET_11G_54M + 1;
+    requested.control.phy = WILL_NET_HT40_150M + 1;
     assert(!will_net_profile_resolve(&requested, &resolved));
+    /* HT40 must be configured on both planes and keeps fixed-rate
+     * credit events while preserving the existing window sizes. */
+    requested.control.phy = WILL_NET_HT40_150M;
+    requested.data.phy = WILL_NET_11G_54M;
+    assert(!will_net_profile_resolve(&requested, &resolved));
+    requested.control.phy = WILL_NET_11G_54M;
+    requested.data.phy = WILL_NET_HT40_150M;
+    assert(!will_net_profile_resolve(&requested, &resolved));
+    requested.control.phy = WILL_NET_HT40_150M;
+    assert(will_net_profile_resolve(&requested, &resolved));
+    assert(resolved.control.phy == WILL_NET_HT40_150M &&
+           resolved.data.phy == WILL_NET_HT40_150M);
+    assert(resolved.control.window == 2 && resolved.data.window == 1);
+    assert(will_net_initial_phy(&resolved, WILL_ESPNOW_PHY_PROFILE) == WILL_NET_HT40_150M);
+    assert(will_net_credit_deployment(&resolved, WILL_ESPNOW_PHY_PROFILE, false, true, false));
+    assert(!will_net_credit_deployment(&resolved, WILL_ESPNOW_PHY_PROFILE, false, false, false));
+    assert(will_net_credit_deployment(&resolved, WILL_ESPNOW_PHY_PROFILE, false, false, true));
+    assert(!will_net_credit_deployment(&resolved, WILL_ESPNOW_PHY_PROFILE, true, true, true));
+    assert(!will_net_credit_deployment(&resolved, WILL_ESPNOW_PHY_BUSY_LEASE, false, true, true));
+    requested.data.phy = WILL_NET_11G_54M;
     requested.control.phy = WILL_NET_11G_6M;
     requested.timeout_ms = 9;
     assert(!will_net_profile_resolve(&requested, &resolved));
