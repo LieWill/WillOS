@@ -9,8 +9,8 @@ void net_release(will_wcp_t *w, assembly_t *a) {
     --w->stats.reassembly_used;
 }
 
-void net_respond(will_wcp_t *w, const will_wcp_header_t *h, uint8_t type,
-                 uint64_t received) {
+static void respond(will_wcp_t *w, const will_wcp_header_t *h, uint8_t type,
+                 uint64_t received, bool fresh_code_ack) {
     uint8_t data[9] = {h->flags & 3};
     will_wcp_write_le(data + 1, received, 8);
     if (w->trace) {
@@ -33,9 +33,19 @@ void net_respond(will_wcp_t *w, const will_wcp_header_t *h, uint8_t type,
                     }
         }
     }
-    if (!net_control(w, h->src, type, h->epoch, h->sequence, data,
-                     type == WILL_WCP_WINDOW ? 9 : 1) && w->trace)
+    uint64_t hold = 0;
+    if (fresh_code_ack && w->config.piggyback && w->config.secure &&
+        w->peers[h->src].status.piggyback) {
+        uint64_t t = net_piggy_now(w);
+        hold = t <= UINT64_MAX - PIGGY_HOLD_MS ? t + PIGGY_HOLD_MS : 0;
+    }
+    if (!net_control_hold(w, h->src, type, h->epoch, h->sequence, data,
+                     type == WILL_WCP_WINDOW ? 9 : 1, hold) && w->trace)
         ++w->trace->feedback_enqueue_failed;
+}
+void net_respond(will_wcp_t *w, const will_wcp_header_t *h, uint8_t type,
+                 uint64_t received) {
+    respond(w, h, type, received, false);
 }
 
 static void deliver(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
@@ -53,7 +63,8 @@ static void deliver(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         net_record(&p->replay[h->flags & 3], h->sequence, accepted);
         if (accepted && w->implicit_ack && h->count == 1)
             return;
-        net_respond(w, h, accepted ? WILL_WCP_ACK : WILL_WCP_NACK, 0);
+        respond(w, h, accepted ? WILL_WCP_ACK : WILL_WCP_NACK, 0,
+                accepted && h->type == WILL_WCP_CODE_DATA);
     }
 }
 

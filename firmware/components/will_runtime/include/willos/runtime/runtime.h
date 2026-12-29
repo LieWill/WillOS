@@ -38,7 +38,8 @@ typedef void (*will_runtime_completion_t)(void *, will_node_id_t worker,
 
 typedef struct {
     will_wcp_config_t network;
-    uint8_t master, roster;
+    uint8_t master;
+    will_node_mask_t roster;
     will_gaddr_t base;
     uint32_t page_size, storage_free;
     unsigned job_priority;
@@ -50,13 +51,14 @@ typedef struct {
     will_runtime_completion_t completed;
     void *completion_ctx;
     will_txn_t *(*open_transactions)(will_wcp_t *, uint8_t master,
-                                     uint8_t roster);
+                                     will_node_mask_t roster);
     bool fixed_window;
     const will_code_manifest_t *pages;
     const will_runtime_code_t *images;
     size_t image_count;
     const will_apply_entry_t *methods;
     size_t method_count;
+    bool peer_pages; /* Opt-in ordinary 4KiB pool, whole-group deployment. */
     bool quorum; /* Opt in to healthy-majority readiness. */
     will_wcode_page_observer_t code_observed;
     void *code_observer_ctx;

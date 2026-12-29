@@ -137,3 +137,80 @@ WCP v8 外层帧、认证和事务身份保持原样。MOVE_DATA 以及 MOVE_PRE
 - 载荷起始 8 B 为位图。块 i 对应字节 i/8 中从最低位起的第 i%8 位。置位块按编号升序各附带 64 B 原始字节，未置位块全部置零。载荷长度必须等于 8 + 64 × 置位数且小于 4096 B。20 B 头内的 CRC-32 覆盖还原后的完整对象。
 - 发送时按实际单帧容量、分片步长和合并头计算，只有减少分片才用扩展。编码直接写入 WCP 预留缓冲。其他批次仍使用普通偏移。
 - 接收端检查会话、源、目标、对象大小、长度及暂存进度，在未发布的暂存区重建和校验。重复整页仅比对，内容不一致时拒绝。禁止与部分进度拼接。READY 和 COMMIT 的先后顺序保持不变。
+
+### Optional compact feedback carrier (v8, opt-in)
+
+The existing secure extended JOIN offer uses the high bit of the low
+16-bit frame-limit field (0x8000) as a feedback-carrier capability. Legacy
+v8 receivers still recognize the original extended offer and reply with
+their ordinary two-byte limit. A capable receiver echoes the capability
+in that reply only for an opted-in authenticated offer; mask it off
+before interpreting the original frame limit. Negotiation is per peer and
+boot epoch and is cleared on disconnection. Both secure compact peers
+must opt in; the base v8 framing and version remain unchanged.
+
+The compact flags byte bit 0x10 indicates an authenticated footer on a
+reliable single-frame application carrier. The canonical HMAC includes
+this flag, the full two boot epochs and the entire footer. The trailer's
+last byte is ACK count 1..5, preceded by that many (lane:uint8,
+acknowledged wire sequence:uint32 LE) tuples (5 bytes apiece), or 0x81,
+preceded by lane:uint8 / sequence:uint32 LE / nonzero received bitmap:uint64
+LE (13 bytes). Reject an invalid flag, malformed footer, repeated ACK tuple,
+zero sequence, invalid lane, zero WINDOW or unsupported peer before
+applying any feedback or invoking the business handler. Strip the footer
+after verification; feed its items through the existing ACK/WINDOW
+matching, sent-mask and replay-independent idempotence checks before
+handling the original carrier. The carrier's own reliable sequence and
+business transaction remain unchanged. Retrying the carrier retains the
+same footer; duplicate feedback cannot acknowledge a new wire sequence
+and duplicate business delivery follows existing replay handling.
+
+Only attach to a reliable single-frame non-P0 application message for the
+same peer/epoch if the *entire* footer fits the negotiated original frame
+limit. Never increase fragment count, change stride, or consume a second
+frame. ACK batch entries are consumed only when the carrier is submitted
+successfully. NACK, CANCEL, zero-credit WINDOW, other queued control
+and P0 retain their ordinary path. Fresh accepted CODE_DATA terminal ACK
+may wait at most two ms from actual enqueue, using the transport monotonic
+deadline clock rather than a stale pre-receive poll time, when alone and
+with no scheduled application; a
+queued fitting carrier can be attempted immediately. On no capacity or
+other work, use ordinary independent feedback, and on carrier loss use
+the cached footer on retry (duplicate original data still triggers
+the existing independent ACK path). A transport credit stall still
+bounds when any physical transmission can occur. This deliberately
+does not nest arbitrary control transactions or change fragmented data
+frames; making a full fragment longer would defeat the optimization.
+
+Enable the optional build profile config/profiles/wcp-piggyback.defaults
+or the runtime will_wcp_config_t.piggyback flag; default is off. WCP stats
+piggyback_tx counts newly consumed *control queue entries*, not arbitrary
+ACK tuples or rounds; piggyback_reused counts retries, piggyback_rx counts
+authenticated attachments accepted, piggyback_fallback counts held ACKs
+submitted independently. ACK/WINDOW item counters distinguish already
+batched control entries. Do not interpret saved queued feedback as equal
+numbers of saved RPC transactions.
+
+WCODE integration boundary: the owner callback can queue the next CODE_REQ
+before returning from the current response only if the application has
+already reserved its distinct destination and bound the full plan, page
+digest, epoch and deadline. The existing blocking loader uses one
+page_request_t with exclusive destination until finish, and the Flash
+stream's second buffer is reused only after the loader finishes the
+current write/DMA and copies the next chunk. The first download also
+deliberately finishes before erase; do not auto-launch the next flash
+pull there. A future opt-in stream API should accept explicit pre-issued
+buffer credits (offset, length, destination, generation), retain at most
+one outstanding RPC, and require consume/release acknowledgment from the
+loader before reissuing a credit. Abort/drain all accepted credits before
+returning on IO, SHA, timeout, epoch or cancellation error. No Flash
+pipeline sequencing is changed by this feedback-only patch.
+
+Host WCODE coverage exercises the existing owner callback API with a
+caller-owned full-page RAM destination, validates the entire digest, then
+repeats with the first feedback carrier dropped. This demonstrates a safe
+owner-chain opportunity without relaxing the production loader's buffers.
+Dual-C61 evidence is narrower: useful carriers occurred in WDSM ownership
+migration; the current WCODE blocking-loader path did not attach its
+terminal ACKs within the conservative hold and returned to standalone
+feedback. Leave the feature disabled by default.

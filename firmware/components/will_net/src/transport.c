@@ -509,7 +509,8 @@ uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
     uint64_t ttl = (uint64_t)w->config.retry_ms * 32 +
                    (uint64_t)w->config.slot_count * w->config.slot_ms * 16;
 #define EARLIER(t) do { uint64_t due = (t); if (due < next) next = due; } while (0)
-    if (!control_gate && w->control_count) EARLIER(w->now + 1);
+    if (!control_gate && w->control_count)
+        EARLIER(net_piggy_idle_hold(w) ? w->control[w->control_cursor].hold_until : w->now + 1);
     for (unsigned i=1; i<=WILL_WCP_MAX_NODES; ++i) {
         const peer_t *p=&w->peers[i];
         if (!p->config.id) continue;

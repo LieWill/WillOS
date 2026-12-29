@@ -1,7 +1,7 @@
 #include "member_internal.h"
 
-enum { TOKEN_BYTES = 4, ADMISSION_BYTES = 6 };
-enum { VIEW_BYTES = 1 + 8 * WILL_WCP_MAX_NODES, SNAPSHOT_MAX = WILL_MEMBER_SNAPSHOT_MAX };
+enum { TOKEN_BYTES = 4, ADMISSION_BYTES = 5 + WILL_NODE_MASK_BYTES };
+enum { VIEW_BYTES = WILL_NODE_MASK_BYTES + 8 * WILL_WCP_MAX_NODES, SNAPSHOT_MAX = WILL_MEMBER_SNAPSHOT_MAX };
 _Static_assert(WILL_MEMBER_LAYOUT_BYTES + TOKEN_BYTES + VIEW_BYTES + SNAPSHOT_MAX <=
                    WILL_WCP_MAX_MESSAGE,
                "VIEW exceeds WCP message capacity");
@@ -79,7 +79,7 @@ static void admission_delivered(will_wcp_status_t status, void *ctx) {
 static void announce(will_member_t *m, size_t prefix) {
     if (m->view.policy != WILL_MEMBER_QUORUM)
         return;
-    uint8_t mask = member_confirmed(m);
+    will_node_mask_t mask = member_confirmed(m);
     if (!m->admission_serial || mask != m->announced) {
         if (m->admission_serial == UINT32_MAX)
             return; // never reuse a serial with different contents
@@ -91,8 +91,8 @@ static void announce(will_member_t *m, size_t prefix) {
     uint8_t data[WILL_MEMBER_LAYOUT_BYTES + TOKEN_BYTES + ADMISSION_BYTES] = {0};
     memcpy(data, m->layout, prefix);
     uint8_t *body = data + prefix + TOKEN_BYTES;
-    body[1] = mask;
-    will_wcp_write_le(body + 2, m->admission_serial, 4);
+    will_wcp_write_le(body + 1, mask, WILL_NODE_MASK_BYTES);
+    will_wcp_write_le(body + 1 + WILL_NODE_MASK_BYTES, m->admission_serial, 4);
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         member_link_t *link = &m->links[id];
         if (!can_announce(m, link))
@@ -228,9 +228,9 @@ void member_recover(will_member_t *members) {
     memcpy(data, members->layout, prefix);
     size_t body_offset = prefix + (quorum ? TOKEN_BYTES : 0);
     uint8_t *body = data + body_offset;
-    body[0] = view->roster;
+    will_wcp_write_le(body, view->roster, WILL_NODE_MASK_BYTES);
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
-        will_wcp_write_le(body + 1 + (id - 1) * 8, view->epoch[id], 8);
+        will_wcp_write_le(body + WILL_NODE_MASK_BYTES + (id - 1) * 8, view->epoch[id], 8);
     size_t length =
         members->hooks.snapshot
             ? members->hooks.snapshot(members->hooks.ctx, body + VIEW_BYTES,
@@ -304,8 +304,8 @@ bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         body += TOKEN_BYTES;
         length -= TOKEN_BYTES;
         if (length == ADMISSION_BYTES && !body[0]) {
-            uint8_t mask = body[1];
-            uint32_t serial = will_wcp_read_le(body + 2, 4);
+            will_node_mask_t mask = will_wcp_read_le(body + 1, WILL_NODE_MASK_BYTES);
+            uint32_t serial = will_wcp_read_le(body + 1 + WILL_NODE_MASK_BYTES, 4);
             if (token != master->snapshot_token ||
                 !(view->synchronized & will_member_bit(view->master)) ||
                 !will_member_matches(members, msg->peer, msg->transaction) ||
@@ -341,11 +341,11 @@ bool member_receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
         body = decoded;
         length = base->size;
     }
-    if (length < VIEW_BYTES || body[0] != view->roster)
+    if (length < VIEW_BYTES || will_wcp_read_le(body,WILL_NODE_MASK_BYTES) != view->roster)
         return false;
     will_member_view_t next = *view;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
-        next.epoch[id] = will_wcp_read_le(body + 1 + (id - 1) * 8, 8);
+        next.epoch[id] = will_wcp_read_le(body + WILL_NODE_MASK_BYTES + (id - 1) * 8, 8);
         if (!!next.epoch[id] != !!(view->roster & will_member_bit(id)) &&
             (next.epoch[id] || view->policy != WILL_MEMBER_QUORUM))
             return false;

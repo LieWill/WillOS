@@ -37,8 +37,8 @@ typedef struct {
     uint64_t due;
 } packet_t;
 
-static node_t nodes[9];
-static will_wcp_selftest_t board_tests[9];
+static node_t nodes[WILL_WCP_MAX_NODES+1];
+static will_wcp_selftest_t board_tests[WILL_WCP_MAX_NODES+1];
 static bool board_mode, wide, mixed;
 static unsigned max_fragments, max_bytes, rpc_frames, busy_reports;
 static unsigned preflight_node, preflight_type;
@@ -52,7 +52,7 @@ static bool fake_credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
 }
 
 static uint8_t master, isolated, block_view_to;
-static cluster_test_t cluster_tests[9];
+static cluster_test_t cluster_tests[WILL_WCP_MAX_NODES+1];
 static packet_t packets[256], saved;
 static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
     drop_src, blocked;
@@ -88,6 +88,9 @@ bool __wrap_will_mmu_access(will_mmu_window_t *window, unsigned page, bool enabl
     }
     return __real_will_mmu_access(window, page, enable);
 }
+#ifdef CONFIG_WILL_CLUSTER_NINE
+#include "peer_nine_link.inc"
+#endif
 static unsigned combined_frames;
 static unsigned transfers, batches, payload, ready_reports, fragments[64];
 static unsigned managed_page = 4096;
@@ -122,6 +125,9 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     will_wcp_header_t h;
     size_t header;
     assert(will_wcp_inspect(data, length, &h, &header));
+#ifdef CONFIG_WILL_CLUSTER_NINE
+    if (nine_drop(&h,data,length)) return WILL_WCP_OK;
+#endif
     if (serial_model) {
         if (now < air_until)
             return WILL_WCP_BUSY;
@@ -212,6 +218,9 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     *p = (packet_t){
         .src = h.src, .dst = h.dst, .length = length, .due = serial_model ? air_until : now + 3};
     memcpy(p->data, data, length);
+#ifdef CONFIG_WILL_CLUSTER_NINE
+    nine_delay(p,&h);
+#endif
     if (h.count > 1 && h.fragment == delay_fragment)
         p->due += 27;
     if (delay_source_prepare && h.type == WILL_WCP_PREPARE && h.dst == 1)
@@ -249,6 +258,9 @@ static void advance(unsigned duration) {
                 will_wdsm_memory_poll(n->memory, clock_ms(n));
             if (n->rpc)
                 will_wcp_rpc_poll(n->rpc, clock_ms(n));
+#ifdef CONFIG_WILL_CLUSTER_NINE
+            nine_observe();
+#endif
         }
         for (unsigned i = 0; i < count;) {
             if (packets[i].due > now) {
@@ -259,7 +271,13 @@ static void advance(unsigned duration) {
             packets[i] = packets[--count];
             uint8_t address[6];
             mac(address, p.src);
+#ifdef CONFIG_WILL_CLUSTER_NINE
+            if (nine_cut_link(p.src,p.dst)) { ++nf.cut_drops; nine_observe(); continue; }
+#endif
             will_wcp_receive(nodes[p.dst].wcp, address, p.data, p.length);
+#ifdef CONFIG_WILL_CLUSTER_NINE
+            nine_observe();
+#endif
         }
         if (board_mode)
             for (unsigned id = 1; id <= size; ++id)
@@ -2235,6 +2253,10 @@ void test_pma_transport(void);
 #include "wdsm_cases.inc"
 
 #include "ownership_gate_cases.inc"
+#include "peer_pages_cases.inc"
+#ifdef CONFIG_WILL_CLUSTER_NINE
+#include "peer_nine_cases.inc"
+#endif
 #include "profile_cases.inc"
 #include "fetch_pressure_cases.inc"
 #include "fanout_cases.inc"
@@ -2255,15 +2277,39 @@ void test_pma_transport(void);
 #include "network_guard_cases.inc"
 void test_radio_drain(void);
 void test_ack_batch(void);
+void test_piggyback(void);
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     setvbuf(stdout, NULL, _IONBF, 0);
-    if (!strcmp(argv[1], "first_alloc"))
+#ifdef CONFIG_WILL_CLUSTER_NINE
+    if (!strncmp(argv[1],"nine_",5)) {
+        test_peer_nine(argv[1]+5,argc==3?(uint32_t)strtoul(argv[2],NULL,10):0);
+        for (unsigned i=1;i<=size;++i) {
+            will_wdsm_memory_destroy(nodes[i].memory); will_gaddr_destroy(nodes[i].addresses);
+            will_txn_destroy(nodes[i].txn); will_wcp_destroy(nodes[i].wcp);
+        }
+        return 0;
+    }
+#endif
+    if (!strcmp(argv[1], "peer_pages_fast") || !strcmp(argv[1],"peer_pages_serial"))
+        test_peer_fast(!strcmp(argv[1],"peer_pages_serial"));
+    else if (!strcmp(argv[1],"peer_pages_ack")) test_peer_lost_ack();
+    else if (!strcmp(argv[1],"peer_pages_offline")) test_peer_offline();
+    else if (!strcmp(argv[1],"peer_pages_runtime")) test_peer_runtime();
+    else if (!strcmp(argv[1],"peer_pages_free")) test_peer_free_away();
+    else if (!strcmp(argv[1],"peer_pages_lock")) test_peer_lock_fetch();
+    else if (!strcmp(argv[1],"peer_pages_chain")) test_peer_chain();
+    else if (!strcmp(argv[1],"peer_pages_reboot")) test_peer_reboot();
+    else if (!strcmp(argv[1],"peer_pages_reorder")) test_peer_crc_timeout();
+    else if (!strcmp(argv[1],"peer_pages_bench") || !strcmp(argv[1],"legacy_pages_bench"))
+        test_peer_bench(!strcmp(argv[1],"peer_pages_bench"));
+    else if (!strcmp(argv[1], "first_alloc"))
         test_pma_transport();
     else if (!strcmp(argv[1], "radio_drain"))
         test_radio_drain();
     else if (!strcmp(argv[1], "ack_batch"))
         test_ack_batch();
+    else if (!strcmp(argv[1], "piggyback")) test_piggyback();
     else if (!strcmp(argv[1], "txn_batch"))
         test_txn_batch();
     else if (!strcmp(argv[1], "txn_batch_fault"))
@@ -2307,7 +2353,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "time_sync_runtime_legacy") || !strcmp(argv[1], "time_sync_runtime_consumer"))
         test_time_sync_runtime(!strcmp(argv[1], "time_sync_runtime_consumer"));
     else if (!strcmp(argv[1], "wcode_plan"))
-        test_wcode_plan();
+        test_wcode_plan(false);
+    else if (!strcmp(argv[1], "wcode_piggyback")) test_wcode_plan(true);
     else if (!strcmp(argv[1], "wcp_trace"))
         test_wcp_trace();
     else if (!strcmp(argv[1], "lane_preflight"))

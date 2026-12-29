@@ -43,6 +43,10 @@ bool will_gaddr_locate(const will_gaddr_space_t *space, will_gaddr_t address,
  * page preserves its last committed owner and generation during prepare. */
 will_status_t will_gaddr_query(const will_gaddr_space_t *space,
                                will_page_id_t page, will_page_entry_t *out);
+/* The backing allocation record is an anchor in peer mode. query() additionally
+ * exposes the local custody/forwarding hint; it never grants write authority. */
+will_status_t will_gaddr_anchor(const will_gaddr_space_t *, will_page_id_t, will_page_entry_t *);
+void will_gaddr_route_hook(will_gaddr_space_t *, void (*)(void *, will_page_id_t, will_page_entry_t *), void *);
 will_status_t will_gaddr_free_bitmap(const will_gaddr_space_t *space,
                                      will_page_bitmap_t *out);
 

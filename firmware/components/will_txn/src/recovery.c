@@ -36,7 +36,31 @@ static void encode_entry(uint8_t *data, will_resource_t entry) {
     will_wcp_write_le(data + 9, entry.bytes, 4);
 }
 
-static bool decode_entry(uint8_t roster, const uint8_t *data,
+/* FNV-1a64 over explicit bytes. Never hash native padding, pointers, active
+ * moves, local forwarding hints or wall clocks. The generation sum cannot
+ * overflow (256 x uint32_t). Recalculated once per mutation, not per ping. */
+static uint64_t digest_bytes(uint64_t sum,const uint8_t *p,size_t n) {
+    while(n--) sum=(sum^*p++)*UINT64_C(1099511628211);
+    return sum;
+}
+bool will_txn_directory_digest(will_txn_t *t,uint64_t *revision,uint64_t *digest) {
+    if (!t || !revision || !digest || !t->layout_bound || !will_txn_peer_pages(t) || t->storage_failed)
+        return false;
+    if (!t->digest_valid) {
+        uint64_t h=UINT64_C(14695981039346656037),rev=0;
+        uint8_t b[2+ENTRY_BYTES], roster[WILL_NODE_MASK_BYTES];
+        will_wcp_write_le(roster,t->config.roster,sizeof(roster));
+        h=digest_bytes(h,t->layout,sizeof(t->layout)); h=digest_bytes(h,roster,sizeof(roster));
+        for (unsigned i=0;i<WILL_TXN_RESOURCES;++i) {
+            will_wcp_write_le(b,i,2);encode_entry(b+2,t->entries[i]);
+            h=digest_bytes(h,b,sizeof(b));rev+=t->entries[i].generation;
+        }
+        t->directory_revision=rev;t->directory_digest=h;t->digest_valid=true;
+    }
+    *revision=t->directory_revision;*digest=t->directory_digest;return true;
+}
+
+static bool decode_entry(will_node_mask_t roster, const uint8_t *data,
                          will_resource_t old, will_resource_t *out) {
     will_resource_t entry = {data[0], will_wcp_read_le(data + 1, 4),
                              will_wcp_read_le(data + 5, 4),
@@ -59,7 +83,7 @@ static void encode(const will_txn_t *txn, uint8_t *data) {
         encode_entry(data + index * ENTRY_BYTES, txn->entries[index]);
 }
 
-static bool decode(uint8_t roster, will_resource_t *entries,
+static bool decode(will_node_mask_t roster, will_resource_t *entries,
                    const uint8_t *data, uint32_t max_bytes) {
     /* First validate all entries; then publish them without an extra table
      * on the service stack. No intervening callbacks or state changes. */
@@ -443,6 +467,7 @@ bool txn_restore(void *ctx, const uint8_t *data, size_t size) {
         (epoch == txn->master_epoch && sequence < txn->sequence) ||
         !restore_directory(txn, data, size))
         return false;
+    txn->digest_valid=false;
     txn_recover_slots(txn, epoch, sequence);
     txn->master_epoch = epoch;
     txn->sequence = sequence;

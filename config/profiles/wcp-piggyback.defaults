@@ -1,0 +1,2 @@
+# Experimental negotiated compact feedback carrier. Both peers must opt in.
+CONFIG_WILL_NET_PIGGYBACK=y

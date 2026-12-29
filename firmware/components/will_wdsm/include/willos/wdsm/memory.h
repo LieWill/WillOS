@@ -17,6 +17,20 @@ typedef struct {
     uint64_t segment_hits, segment_misses, segment_replacements;
 } will_wdsm_stats_t;
 
+typedef struct {
+    uint64_t acquired, data_tx, published, taken, redirects, frozen_retries, grants;
+    uint64_t online_until;
+    uint64_t directory_revision, directory_digest, leader_diagnostic_ms;
+    uint32_t heartbeat_sequence, directory_mismatches, directory_repairs;
+    bool directory_matches, hints_match;
+    uint32_t hint_checkpoint, hint_exchanges, hints_learned;
+    uint64_t local_hint_digest, leader_hint_digest;
+    uint16_t waiting, frozen, quarantined;
+    bool online;
+} will_wdsm_peer_stats_t;
+bool will_mem_peer_online(const will_wdsm_memory_t *);
+bool will_wdsm_peer_stats(const will_wdsm_memory_t *, will_wdsm_peer_stats_t *);
+
 /* Owner task only. Default off. Enable transmission only when the entire
  * group supports sparse 4 KiB moves. Reception is always supported outside
  * the protected PMA window. The policy is sampled on batch submission. */
@@ -61,6 +75,12 @@ will_status_t will_mem_acquire(will_wdsm_memory_t *, will_mem_ref_t,
                                uint16_t timeout_ms, will_gaddr_done_t, void *);
 will_status_t will_mem_free(will_wdsm_memory_t *, will_mem_ref_t,
                             uint16_t timeout_ms, will_gaddr_done_t, void *);
+/* Check this handle against the local live token, not just a directory hint.
+ * May succeed offline for a locally owned, unlocked ordinary pooled page. */
+will_status_t will_mem_peer_local(will_wdsm_memory_t *,will_mem_ref_t,will_page_entry_t *);
+/* Service-task lock for the ordinary peer pool. A locked page is inaccessible.
+ * Unlock requires a fresh online lease; a route hint never confers authority. */
+will_status_t will_mem_peer_lock(will_wdsm_memory_t *,will_mem_ref_t,bool locked);
 /* Enable once, immediately after creation, before any directory operations. */
 bool will_mem_enable_window(will_wdsm_memory_t *);
 bool will_mem_faultable(const will_wdsm_memory_t *);

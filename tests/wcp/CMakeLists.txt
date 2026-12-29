@@ -25,6 +25,8 @@ target_include_directories(test_wcp PRIVATE "${parts}/will_telemetry/include" "$
     "${parts}/will_protocol/include" "${parts}/will_rpc/include"
     "${parts}/will_wdsm/include" "${parts}/will_wcode/include" "${parts}/will_dthread/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
 target_link_options(test_wcp PRIVATE -Wl,--wrap=will_mmu_sync,--wrap=will_mmu_access)
+option(WILL_TEST_NINE "Build the coordinated 9-member WCP cluster profile" OFF)
+
 target_link_libraries(test_wcp PRIVATE OpenSSL::Crypto Threads::Threads)
 target_compile_options(test_wcp PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 if(WCP_SANITIZE)
@@ -32,7 +34,28 @@ if(WCP_SANITIZE)
     target_link_options(test_wcp PRIVATE -fsanitize=address,undefined -no-pie)
 endif()
 enable_testing()
+if(WILL_TEST_NINE)
+    get_target_property(wcp9_sources test_wcp SOURCES)
+    add_executable(test_wcp9 ${wcp9_sources})
+    foreach(p IN ITEMS INCLUDE_DIRECTORIES COMPILE_OPTIONS LINK_LIBRARIES LINK_OPTIONS COMPILE_DEFINITIONS)
+        get_target_property(v test_wcp ${p})
+        if(v)
+            set_property(TARGET test_wcp9 PROPERTY ${p} "${v}")
+        endif()
+    endforeach()
+    target_compile_definitions(test_wcp9 PRIVATE CONFIG_WILL_CLUSTER_NINE=1)
+    foreach(scenario IN ITEMS roster quorum before frozen fragment publish dual contention lease aba reboot chain recovered contradiction term digest hints)
+        add_test(NAME wcp9_${scenario} COMMAND test_wcp9 nine_${scenario})
+    endforeach()
+    foreach(seed IN ITEMS 1 7 61 197 513 20261229 2654435761 314159265)
+        add_test(NAME wcp9_seed_${seed} COMMAND test_wcp9 nine_random ${seed})
+    endforeach()
+endif()
 foreach(scenario
+        peer_pages_fast peer_pages_serial peer_pages_ack peer_pages_offline
+        peer_pages_runtime peer_pages_free peer_pages_lock peer_pages_chain peer_pages_reboot peer_pages_reorder
+        peer_pages_bench legacy_pages_bench
+        piggyback wcode_piggyback
         distributed_alloc staged_move direct_reorder direct_vote direct_fence direct_batch_gate
         profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
         serial_single_fetch serial_single_move serial_pressure serial_runtime_pressure network_guard_on network_guard_off
@@ -157,6 +180,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
         target_link_options(test_dma PRIVATE -fsanitize=address,undefined -no-pie)
     endif()
     add_test(NAME wcode_dma COMMAND test_dma)
+
+    foreach(geometry 64 16)
+        add_executable(test_local_xip_${geometry} wcode/test_local_xip.c "${parts}/will_wcode/src/pages.c")
+        target_include_directories(test_local_xip_${geometry} PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+        target_compile_options(test_local_xip_${geometry} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+        target_link_libraries(test_local_xip_${geometry} PRIVATE OpenSSL::Crypto)
+        if(geometry EQUAL 16)
+            target_compile_definitions(test_local_xip_${geometry} PRIVATE WILL_WCODE_MMU16_TEST=1)
+        endif()
+        if(WCP_SANITIZE)
+            target_compile_options(test_local_xip_${geometry} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+            target_link_options(test_local_xip_${geometry} PRIVATE -fsanitize=address,undefined -no-pie)
+        endif()
+        add_test(NAME wcode_local_xip_${geometry} COMMAND test_local_xip_${geometry})
+    endforeach()
 
     add_executable(test_flash_gate wcode/test_flash_gate.c "${parts}/will_port/src/flash_gate.c")
     target_include_directories(test_flash_gate PRIVATE wcode/flash_gate_fake "${parts}/will_port/include")

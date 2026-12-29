@@ -109,8 +109,59 @@ void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t recei
     } else if (retry==arrive || retry>=dispatch) ++t->feedback_retry_ambiguous;
 }
 
+static void consume_feedback_stamp(will_wcp_t *, control_t *, bool);
+static bool attachable(const control_t *c) {
+    return c->type == WILL_WCP_ACK ||
+           (c->type == WILL_WCP_WINDOW && c->length == 9 &&
+            will_wcp_read_le(c->data + 1, 8));
+}
+static unsigned feedback_size(const control_t *c) {
+    if (c->type == WILL_WCP_WINDOW) return 14;
+    return c->length == 1 ? 6 : c->length + 1u;
+}
+bool net_piggy_turn(const will_wcp_t *w) {
+    if (!w->config.piggyback || !w->config.secure || w->control_count != 1 ||
+        w->stats.queue_depth[WILL_WCP_P0]) return false;
+    const control_t *c = w->control + w->control_cursor;
+    return c->dst && w->peers[c->dst].status.online &&
+        w->peers[c->dst].status.piggyback &&
+        c->target == w->peers[c->dst].status.epoch && attachable(c) &&
+        (!c->hold_until || net_piggy_now(w) < c->hold_until);
+}
+bool net_piggy_candidate(const will_wcp_t *w, const tx_t *tx) {
+    if (!net_piggy_turn(w) || !tx->dst || tx->priority == WILL_WCP_P0 ||
+        tx->reserved || !tx->reliable || tx->count != 1 || tx->piggy_size)
+        return false;
+    const control_t *c = w->control + w->control_cursor;
+    const peer_t *p = w->peers + tx->dst;
+    return c->dst == tx->dst && c->target == p->status.epoch &&
+        (size_t)tx->length + feedback_size(c) + WILL_WCP_SHORT_HEADER + WILL_WCP_TAG
+         <= p->status.frame_limit;
+}
+bool net_piggy_idle_hold(const will_wcp_t *w) {
+    return net_piggy_turn(w) && w->control[w->control_cursor].hold_until > net_piggy_now(w) &&
+           !w->stats.queue_depth[WILL_WCP_P1] && !w->stats.queue_depth[WILL_WCP_P2];
+}
+static unsigned pack_feedback(const control_t *c, uint8_t out[PIGGY_MAX]) {
+    if (c->type == WILL_WCP_WINDOW) {
+        out[0] = c->data[0];
+        will_wcp_write_le(out + 1, c->transaction, 4);
+        memcpy(out + 5, c->data + 1, 8);
+        out[13] = 0x81;
+        return 14;
+    }
+    if (c->length == 1) {
+        out[0] = c->data[0];
+        will_wcp_write_le(out + 1, c->transaction, 4);
+        out[5] = 1;
+        return 6;
+    }
+    memcpy(out, c->data, c->length);
+    out[c->length] = c->length / 5;
+    return c->length + 1u;
+}
 will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
-                           const uint8_t *data, const tx_t *tx) {
+                           const uint8_t *data, tx_t *tx) {
     if ((w->lane_preflight || w->credit_wait) && !w->config.transport.can_send_lane(
             w->config.transport.ctx, h->flags & 3, h->type)) {
         if (w->trace) {
@@ -130,15 +181,35 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
     h->epoch = w->config.epoch;
     if (w->config.secure)
         h->flags |= WILL_WCP_AUTH;
-    size_t length = WILL_WCP_HEADER + h->length;
+    size_t business_length = h->length;
     bool compact = peer->status.compact && peer->status.online &&
                    h->target_epoch == peer->status.epoch &&
                    h->type != WILL_WCP_JOIN && h->type != WILL_WCP_JOIN_REPLY;
-    if (!(compact ? will_wcp_encode_compact_header(frame, sizeof(frame), h)
-                  : will_wcp_encode(frame, sizeof(frame), h)))
+    uint8_t extra[PIGGY_MAX];
+    unsigned extra_size = 0;
+    bool fresh = false;
+    if (compact && tx && peer->status.piggyback && w->config.piggyback) {
+        if (tx->piggy_size && tx->count == 1) {
+            extra_size = tx->piggy_size;
+            memcpy(extra, tx->piggy, extra_size);
+        } else if (net_piggy_candidate(w, tx)) {
+            extra_size = pack_feedback(w->control + w->control_cursor, extra);
+            fresh = true;
+        }
+    }
+    will_wcp_header_t wire = *h;
+    if (extra_size) {
+        wire.flags |= WILL_WCP_PIGGYBACK;
+        wire.length += extra_size;
+    }
+    size_t length = WILL_WCP_HEADER + wire.length;
+    if (!(compact ? will_wcp_encode_compact_header(frame, sizeof(frame), &wire)
+                  : will_wcp_encode(frame, sizeof(frame), &wire)))
         return WILL_WCP_INVALID;
-    if (h->length)
-        memcpy(frame + WILL_WCP_HEADER, data, h->length);
+    if (business_length)
+        memcpy(frame + WILL_WCP_HEADER, data, business_length);
+    if (extra_size)
+        memcpy(frame + WILL_WCP_HEADER + business_length, extra, extra_size);
     if (w->config.secure) {
         if (!w->config.transport.hmac(w->config.transport.ctx, peer->key,
                                       sizeof(peer->key), frame, length, tag))
@@ -147,7 +218,7 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
         length += WILL_WCP_TAG;
     }
     if (compact)
-        length = will_wcp_compact(frame, length, h);
+        length = will_wcp_compact(frame, length, &wire);
     if (length > w->frame_limit)
         return WILL_WCP_INVALID;
     /* Encoding/authentication may have crossed an absolute deadline.
@@ -158,6 +229,18 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
     will_wcp_status_t result = w->config.transport.send(
         w->config.transport.ctx, peer->config.mac, frame, length);
     if (result == WILL_WCP_OK) {
+        if (fresh) {
+            control_t *c = w->control + w->control_cursor;
+            memcpy(tx->piggy, extra, extra_size);
+            tx->piggy_size = extra_size;
+            ++w->stats.piggyback_tx;
+            if (c->type == WILL_WCP_WINDOW) ++w->stats.piggyback_window_items;
+            else w->stats.piggyback_ack_items += extra[extra_size-1];
+            consume_feedback_stamp(w, c, true);
+            w->control_cursor = (w->control_cursor + 1) % CONTROL_SLOTS;
+            --w->control_count;
+            w->feedback_overtakes = 0;
+        } else if (extra_size) ++w->stats.piggyback_reused;
         if (frame[0] == WILL_WCP_SHORT)
             ++w->stats.compact_tx;
         if (h->type == WILL_WCP_ACK || h->type == WILL_WCP_NACK ||
@@ -216,6 +299,11 @@ static void consume_feedback_stamp(will_wcp_t *w, control_t *c, bool sent) {
 
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                  uint32_t transaction, const uint8_t *data, uint8_t length) {
+    return net_control_hold(w, dst, type, target, transaction, data, length, 0);
+}
+bool net_control_hold(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
+                 uint32_t transaction, const uint8_t *data, uint8_t length,
+                 uint64_t hold_until) {
     bool terminal = (type == WILL_WCP_ACK || type == WILL_WCP_NACK) &&
                     length == 1 && transaction && data[0] <= WILL_WCP_P2;
     bool aggregate = terminal && w->config.secure && w->peers[dst].status.compact;
@@ -233,6 +321,7 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                      * by retransmitting the final missing fragment. */
                     old->type = type;
                     old->length = 1;
+                    old->hold_until = 0; /* never postpone queued progress */
                     stamp_feedback(w, old);
                 } else {
                     uint64_t merged = will_wcp_read_le(old->data + 1, 8) |
@@ -244,6 +333,7 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
             }
             if (!aggregate || old->type != type)
                 continue;
+            if (hold_until < old->hold_until) old->hold_until = hold_until;
             if (old->length == 1) {
                 if (old->transaction == transaction && old->data[0] == data[0]) {
                     ++w->stats.acks_merged;
@@ -283,6 +373,7 @@ bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                      .target = target,
                      .sequence = ++w->control_sequence,
                      .transaction = transaction,
+                     .hold_until = hold_until,
                      .length = length};
     if (length)
         memcpy(c->data, data, length);
@@ -338,6 +429,7 @@ net_send_step_t net_send_control(will_wcp_t *w) {
     will_wcp_status_t status = net_emit(w, peer, &h, c->data);
     if (status == WILL_WCP_BUSY)
         return NET_SEND_BUSY;
+    if (status == WILL_WCP_OK && c->hold_until) ++w->stats.piggyback_fallback;
     consume_feedback_stamp(w, c, status == WILL_WCP_OK);
     if (status == WILL_WCP_OK && c->type == WILL_WCP_TIME && !c->data[0])
         peer->time_sent = w->now;
@@ -361,6 +453,43 @@ net_send_step_t net_send_control(will_wcp_t *w) {
     return NET_SEND_PROGRESS;
 }
 
+static bool unpack_feedback(will_wcp_t *w, peer_t *p, will_wcp_header_t *h,
+                            const uint8_t *data) {
+    if (!w->config.secure || !w->config.piggyback || !p->status.piggyback ||
+        !h->length) return false;
+    unsigned tag = data[h->length - 1], n = tag == 0x81 ? 1u : tag;
+    bool window = tag == 0x81;
+    if (!window && (!n || n > 5)) return false;
+    unsigned size = window ? 14u : n * 5u + 1;
+    if (size > h->length) return false;
+    const uint8_t *extra = data + h->length - size;
+    /* Validate the entire footer before any callback, avoiding partial ACK. */
+    for (unsigned i = 0; i < n; ++i) {
+        const uint8_t *item = extra + i * 5;
+        if (item[0] > WILL_WCP_P2 || !will_wcp_read_le(item + 1, 4))
+            return false;
+        for (unsigned j = 0; j < i; ++j)
+            if (!memcmp(extra + j*5, item, 5)) return false;
+    }
+    if (window && !will_wcp_read_le(extra + 5, 8)) return false;
+    /* Feedback is bound to the authenticated peer/boot pair and lane+seq.
+     * Reuse normal matching/sent-mask/duplicate checks, not RPC IDs. */
+    will_wcp_header_t f = *h;
+    f.flags = WILL_WCP_AUTH;
+    f.type = window ? WILL_WCP_WINDOW : WILL_WCP_ACK;
+    f.length = window ? 9 : 1;
+    for (unsigned i = 0; i < n; ++i) {
+        const uint8_t *item = extra + i * 5;
+        f.transaction = will_wcp_read_le(item + 1, 4);
+        uint8_t payload[9] = {item[0]};
+        if (window) memcpy(payload + 1, item + 5, 8);
+        net_handle_reply(w, &f, payload);
+    }
+    ++w->stats.piggyback_rx;
+    h->length -= size;
+    h->flags &= ~WILL_WCP_PIGGYBACK;
+    return true;
+}
 static void receive_frame(will_wcp_t *w,const uint8_t mac[6],const uint8_t *frame,size_t length);
 
 void will_wcp_receive_observed(will_wcp_t *w,const uint8_t mac[6],
@@ -449,7 +578,9 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
             uint8_t reply[2];
             bool extended = (h.transaction >> 16) == 0x5743 &&
                             (uint16_t)h.transaction > 250 && w->frame_limit > 250;
-            will_wcp_write_le(reply, w->frame_limit, 2);
+            bool piggy = extended && w->config.secure && w->config.piggyback &&
+                         (h.transaction & PIGGY_CAP);
+            will_wcp_write_le(reply, w->frame_limit | (piggy ? PIGGY_CAP : 0), 2);
             net_control(w, h.src, WILL_WCP_JOIN_REPLY, h.epoch, h.sequence,
                         reply, extended ? 2 : 0);
         }
@@ -460,6 +591,8 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
             h.epoch < p->status.epoch)
             return;
         size_t remote = h.length ? will_wcp_read_le(data, 2) : 250;
+        bool piggy = (remote & PIGGY_CAP) != 0;
+        remote &= ~((size_t)PIGGY_CAP);
         if (remote > WILL_WCP_MAX_FRAME || remote < 250)
             return;
         p->status.frame_limit = remote < w->frame_limit ? remote : w->frame_limit;
@@ -473,11 +606,18 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         if (h.sequence > p->heartbeat_rx)
             p->heartbeat_rx = h.sequence;
         p->challenge = 0;
+        p->status.piggyback = piggy && w->config.secure && w->config.piggyback &&
+                              p->status.compact;
         p->status.online = true;
         p->status.seen_ms = w->now;
         return;
     }
     if (!p->status.online || p->status.epoch != h.epoch) {
+        ++w->stats.invalid;
+        return;
+    }
+    if ((h.flags & WILL_WCP_PIGGYBACK) &&
+        (!compact || !unpack_feedback(w, p, &h, data))) {
         ++w->stats.invalid;
         return;
     }

@@ -35,7 +35,8 @@ struct txn_slot {
     txn_record_t record;
     uint64_t deadline;
     uint64_t notify_deadline;
-    uint8_t page, voters, votes, prepare_pending, notify_pending, peer_cursor, batch_decisions;
+    uint8_t page, peer_cursor;
+    will_node_mask_t voters, votes, prepare_pending, notify_pending, batch_decisions;
     bool vote_pending;
     uint8_t prepare_body[27];
     bool staged, failed, direct, combined;
@@ -50,6 +51,8 @@ struct will_txn {
     bool direct_capable;
     bool layout_bound, store_ready, store_attempted, use_store, storage_failed;
     uint64_t store_sequence, commit_us;
+    bool digest_valid;
+    uint64_t directory_revision, directory_digest;
     will_resource_t entries[WILL_TXN_RESOURCES];
     txn_record_t records[WILL_TXN_RESOURCES];
     txn_slot_t slots[WILL_TXN_MAX_IN_FLIGHT];
@@ -61,7 +64,7 @@ struct will_txn {
     uint64_t fanout_retry;
     uint32_t fanout_progress;
 };
-uint8_t txn_voters(const will_txn_t *);
+will_node_mask_t txn_voters(const will_txn_t *);
 bool txn_plan(will_txn_t *, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t,
               will_resource_t *);
 txn_slot_t *txn_by_sequence(will_txn_t *, uint32_t);

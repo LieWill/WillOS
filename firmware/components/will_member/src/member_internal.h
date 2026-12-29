@@ -6,7 +6,7 @@
 typedef struct {
     uint32_t version, serial;
     uint16_t size;
-    uint8_t body[1 + 8 * WILL_WCP_MAX_NODES + 224];
+    uint8_t body[WILL_NODE_MASK_BYTES + 8 * WILL_WCP_MAX_NODES + 224];
 } member_base_t;
 typedef struct {
     member_base_t base;
@@ -16,7 +16,7 @@ typedef struct {
     uint64_t retry, admission_retry;
     uint32_t snapshot_token, confirmed_token, confirmed_version;
     uint32_t admission_ticket, admission_sent, admission_acked;
-    uint8_t bit;
+    will_node_mask_t bit;
 } member_link_t;
 struct will_member {
     will_wcp_t *net;
@@ -26,12 +26,12 @@ struct will_member {
     member_link_t links[WILL_WCP_MAX_NODES + 1];
     uint64_t now, next_request;
     uint32_t snapshot_serial, admission_serial, received_serial;
-    uint8_t announced, admitted;
+    will_node_mask_t announced, admitted;
     uint8_t layout[WILL_MEMBER_LAYOUT_BYTES];
     bool layout_bound;
     will_member_stats_t stats;
 };
-uint8_t member_confirmed(const will_member_t *);
+will_node_mask_t member_confirmed(const will_member_t *);
 bool member_receive(will_wcp_t *, const will_wcp_message_t *, void *);
 void member_heartbeat(will_member_t *);
 void member_recover(will_member_t *);

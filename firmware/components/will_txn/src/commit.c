@@ -1,6 +1,7 @@
 #include "txn_internal.h"
 
 void txn_apply(txn_slot_t *slot) {
+    slot->txn->digest_valid=false;
     slot->txn->entries[slot->page] = slot->next;
     slot->record.state = WILL_TXN_COMMITTED;
 }

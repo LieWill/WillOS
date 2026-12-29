@@ -68,7 +68,7 @@ static bool peer_current(const will_runtime_t *r, uint8_t peer,
         return false;
     const will_member_view_t *view = will_txn_view(r->txn);
     uint8_t local = will_wcp_local_id(r->net);
-    uint8_t participants = will_txn_participants(r->txn);
+    will_node_mask_t participants = will_txn_participants(r->txn);
     return (participants & will_member_bit(local)) &&
            (participants & will_member_bit(peer)) &&
            view->epoch[local] == will_wcp_epoch(r->net) &&
@@ -88,6 +88,7 @@ static bool routed_peer_ready(void *ctx, uint8_t peer) {
 static will_status_t apply_read(void *ctx, uint64_t address, uint32_t generation,
                                 const will_rpc_apply_t *request, uint8_t *scratch) {
     will_runtime_t *r = ctx;
+    if (will_txn_peer_pages(r->txn) && !will_mem_peer_online(r->memory)) return WILL_ERR_OFFLINE;
     will_page_id_t page;
     uint32_t delta;
     if (!will_gaddr_locate(r->addresses, address, &page, &delta) || delta)
@@ -108,6 +109,7 @@ static will_status_t apply_write(void *ctx, uint64_t address, uint32_t generatio
                                  const will_rpc_apply_t *request,
                                  const uint8_t *scratch) {
     will_runtime_t *r = ctx;
+    if (will_txn_peer_pages(r->txn) && !will_mem_peer_online(r->memory)) return WILL_ERR_OFFLINE;
     will_mem_ref_t ref = {address, generation};
     return will_mem_write(r->memory, ref, request->offset, scratch, request->length);
 }
@@ -123,7 +125,8 @@ will_wcp_status_t will_runtime_apply(will_runtime_t *r,
     if (r->stopping ||
         !will_wcp_node_status(r->net, q->owner, &node) || !node.online ||
         node.epoch != q->owner_epoch ||
-        (!query && !peer_current(r, q->owner, &node)))
+        (!query && (!peer_current(r, q->owner, &node) ||
+         (will_txn_peer_pages(r->txn) && !will_mem_peer_online(r->memory)))))
         return WILL_WCP_OFFLINE;
     const will_rpc_apply_t request = {
         .owner_epoch = q->owner_epoch, .request = q->request,
@@ -234,6 +237,9 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
                        : will_txn_create(runtime->net, &txn_config);
     if (!runtime->txn ||
         (config->quorum && !will_txn_set_policy(runtime->txn, WILL_MEMBER_QUORUM)))
+        goto rollback;
+    if (config->peer_pages && (config->fixed_window || config->page_size != 4096 ||
+                              !will_txn_enable_peer_pages(runtime->txn)))
         goto rollback;
     runtime->addresses = will_gaddr_create(runtime->net, runtime->txn,
                                            config->base, config->page_size);
@@ -502,7 +508,7 @@ static unsigned poll_txn(will_runtime_t *r, uint64_t now) {
     bool view_ready = will_txn_view_ready(r->txn);
     uint32_t version = will_txn_view(r->txn)->version;
     will_txn_state_t state = will_txn_state(r->txn);
-    uint8_t participants = will_txn_participants(r->txn);
+    will_node_mask_t participants = will_txn_participants(r->txn);
     will_txn_poll(r->txn, now);
     if (ready == will_txn_ready(r->txn) && state == will_txn_state(r->txn) &&
         view_ready == will_txn_view_ready(r->txn) &&

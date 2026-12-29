@@ -6,11 +6,11 @@
 enum {
     WILL_WCP_HEADER = 40,
     WILL_WCP_TAG = 16,
-    WILL_WCP_MAX_NODES = 8,
+    WILL_WCP_MAX_NODES = WILL_NODE_CAPACITY,
     WILL_WCP_MAX_FRAME = 1470,
     WILL_WCP_MAX_MESSAGE = 8192
 };
-enum { WILL_WCP_RELIABLE = 4, WILL_WCP_AUTH = 8 };
+enum { WILL_WCP_RELIABLE = 4, WILL_WCP_AUTH = 8, WILL_WCP_PIGGYBACK = 16 };
 typedef struct {
     uint8_t type, flags;
     will_node_id_t src, dst;

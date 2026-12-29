@@ -8,8 +8,8 @@ will_status_t will_runtime_access_plan(will_runtime_t *r, const will_access_requ
         q->intent > WILL_ACCESS_EXCLUSIVE || q->offset > UINT32_MAX - q->length ||
         (q->intent == WILL_ACCESS_REGISTERED_APPLY && (!q->method || !q->method_version)))
         return WILL_ERR_INVALID;
-    if (will_runtime_state(r) != WILL_RUNTIME_ACTIVE)
-        return WILL_ERR_OFFLINE;
+    will_runtime_state_t runtime_state=will_runtime_state(r);
+    if (runtime_state==WILL_RUNTIME_STOPPING) return WILL_ERR_OFFLINE;
     const will_member_view_t *v = will_runtime_members(r);
     will_gaddr_space_t *directory = will_runtime_addresses(r);
     will_page_id_t page;
@@ -17,9 +17,15 @@ will_status_t will_runtime_access_plan(will_runtime_t *r, const will_access_requ
     if (!v || !directory || !will_gaddr_locate(directory, q->ref.address, &page, &offset) || offset)
         return WILL_ERR_INVALID;
     will_page_entry_t e;
-    will_status_t rc = will_gaddr_query(directory, page, &e);
+    uint8_t local=will_wcp_local_id(will_runtime_transport(r));
+    will_status_t token=will_mem_peer_local(will_runtime_memory(r),q->ref,&e);
+    bool local_token=token==WILL_OK;
+    if (token==WILL_ERR_BUSY) return token;
+    if (!local_token && runtime_state!=WILL_RUNTIME_ACTIVE) return WILL_ERR_OFFLINE;
+    will_status_t rc = local_token?WILL_OK:will_gaddr_query(directory, page, &e);
     if (rc != WILL_OK)
         return rc;
+    if (token!=WILL_ERR_UNSUPPORTED && e.owner==local && !local_token) return token;
     if (e.generation != q->ref.generation)
         return WILL_ERR_STALE;
     if (e.state != WILL_PAGE_OWNED || !e.owner)
@@ -27,11 +33,10 @@ will_status_t will_runtime_access_plan(will_runtime_t *r, const will_access_requ
     if (q->offset > e.bytes || q->length > e.bytes - q->offset)
         return WILL_ERR_INVALID;
     will_wcp_t *net = will_runtime_transport(r);
-    uint8_t local = will_wcp_local_id(net);
     uint8_t leader = v->leader.leader_id;
     if (!local || local > WILL_WCP_MAX_NODES || !leader || leader > WILL_WCP_MAX_NODES ||
         e.owner > WILL_WCP_MAX_NODES || !v->epoch[e.owner] ||
-        !(v->reachable & v->synchronized & v->roster & will_member_bit(e.owner)) ||
+        (!local_token && !(v->reachable & v->synchronized & v->roster & will_member_bit(e.owner))) ||
         v->epoch[local] != will_wcp_epoch(net) ||
         e.view != v->version || e.leader.term != v->leader.term ||
         e.leader.leader_id != leader || e.master_epoch != v->epoch[leader])

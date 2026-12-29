@@ -15,7 +15,10 @@ enum {
     CONTROL_SLOTS = 16,
     RX_SLOTS = 2,
     WINDOW = 4,
-    ATTEMPTS = 4
+    ATTEMPTS = 4,
+    PIGGY_CAP = 0x8000,
+    PIGGY_MAX = 26,
+    PIGGY_HOLD_MS = 2
 };
 typedef struct {
     uint32_t high;
@@ -52,6 +55,7 @@ typedef struct {
     uint64_t fast, busy_until;
     uint64_t deadline[64];
     uint8_t attempts[64];
+    uint8_t piggy_size, piggy[PIGGY_MAX]; /* retained through a carrier retry */
     uint8_t *data;
     uint8_t local[256];
     will_wcp_complete_t done;
@@ -60,7 +64,7 @@ typedef struct {
 typedef struct {
     uint8_t dst, type, length;
     uint32_t sequence, transaction;
-    uint64_t target;
+    uint64_t target, hold_until;
     uint8_t data[25];
 } control_t;
 typedef struct {
@@ -124,6 +128,19 @@ struct will_wcp {
     bool implicit_ack, adaptive, running, stopping, started_before;
 };
 
+/* The ESP-NOW owner dispatches RX before advancing the transport's
+ * logical ms clock. A short hold is measured at actual enqueue/decision,
+ * not the previous owner iteration. Simulator-only adapters fall back
+ * to the same logical clock they already use for deadlines. */
+static inline uint64_t net_piggy_now(const will_wcp_t *w) {
+    uint64_t now = w->now;
+    if (w->config.transport.deadline_now_ms) {
+        uint64_t fresh = w->config.transport.deadline_now_ms(w->config.transport.ctx);
+        if (fresh > now) now = fresh;
+    }
+    return now;
+}
+
 static inline unsigned net_multi_class(unsigned count) {
     return count <= 3 ? 0 : count <= 6 ? 1 : 2;
 }
@@ -147,7 +164,7 @@ uint64_t net_trace_now_us(will_wcp_t *w);
 void net_trace_retry(will_wcp_t *w,const tx_t *tx,unsigned fragment,uint64_t decision_us);
 void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t received);
 will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
-                           const uint8_t *data, const tx_t *tx);
+                           const uint8_t *data, tx_t *tx);
 static inline will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer,
                                           will_wcp_header_t *h, const uint8_t *data) {
     return net_emit_tx(w, peer, h, data, NULL);
@@ -155,6 +172,12 @@ static inline will_wcp_status_t net_emit(will_wcp_t *w, peer_t *peer,
 bool net_tx_expired(const will_wcp_t *, const tx_t *, uint64_t);
 bool net_control(will_wcp_t *w, uint8_t dst, uint8_t type, uint64_t target,
                  uint32_t transaction, const uint8_t *data, uint8_t length);
+bool net_control_hold(will_wcp_t *, uint8_t dst, uint8_t type, uint64_t target,
+                      uint32_t transaction, const uint8_t *data, uint8_t length,
+                      uint64_t hold_until);
+bool net_piggy_candidate(const will_wcp_t *, const tx_t *);
+bool net_piggy_turn(const will_wcp_t *);
+bool net_piggy_idle_hold(const will_wcp_t *);
 /* BUSY means a selected frame cannot yet use the transport. Keep its
  * scheduling choice until capacity is available; do not refill the radio
  * through a fallback lane. */

@@ -33,9 +33,11 @@ will_wcp_status_t will_txn_request(will_txn_t *txn, will_page_id_t page,
     const will_member_view_t *view = will_txn_view(txn);
     if (txn->local != view->leader.leader_id)
         return WILL_WCP_REJECTED;
-    uint8_t voters = txn_voters(txn);
-    uint8_t required = will_member_bit(txn->local) | will_member_bit(requester) |
+    will_node_mask_t voters = txn_voters(txn);
+    will_node_mask_t required = will_member_bit(txn->local) | will_member_bit(requester) |
                        will_member_bit(owner) | will_member_bit(txn->entries[page].owner);
+    if (will_txn_peer_pages(txn) && voters != view->roster)
+        return WILL_WCP_OFFLINE; /* alloc/free consult all possible surviving tokens */
     if ((voters & required) != required)
         return WILL_WCP_OFFLINE;
     txn_slot_t *slot = txn_slot(txn, page);
@@ -221,7 +223,7 @@ bool txn_prepare_deferred(will_txn_t *txn, const will_wcp_message_t *msg) {
 
 bool txn_vote(will_txn_t *txn, const will_wcp_message_t *msg) {
     txn_slot_t *slot = txn_by_sequence(txn, msg->transaction);
-    uint8_t peer = will_member_bit(msg->peer);
+    will_node_mask_t peer = will_member_bit(msg->peer);
     if (msg->length != 4 || !slot || slot->record.state != WILL_TXN_PREPARING ||
         slot->record.version != will_txn_view(txn)->version || !(slot->voters & peer) ||
         (slot->prepare_pending & peer))

@@ -6,6 +6,8 @@
 typedef struct {
     struct { size_t n; uint8_t bytes[WILL_WCP_MAX_FRAME]; } frames[32];
     unsigned count, completed, rejected, received, max_frames;
+    uint64_t clock;
+    bool block_piggy;
 } link_t;
 
 static bool sign_frame(void *ctx, const uint8_t *key, size_t key_length,
@@ -19,6 +21,9 @@ static will_wcp_status_t capture(void *ctx, const uint8_t address[6],
                                  const uint8_t *data, size_t n) {
     (void)address;
     link_t *link = ctx;
+    will_wcp_header_t h;size_t hdr;
+    if(link->block_piggy&&will_wcp_inspect(data,n,&h,&hdr)&&(h.flags&WILL_WCP_PIGGYBACK))
+        return WILL_WCP_BUSY;
     assert(link->count < 32 && n <= WILL_WCP_MAX_FRAME);
     link->frames[link->count].n = n;
     memcpy(link->frames[link->count++].bytes, data, n);
@@ -237,4 +242,194 @@ void test_ack_batch(void) {
            receiver->control[receiver->control_cursor].type == WILL_WCP_ACK);
     free(sender);
     free(receiver);
+}
+
+/* Negotiated feedback carriers preserve the existing frame and callback
+ * contracts. Tests below exercise real auth/serialization, not mocks of it. */
+static void piggy_on(will_wcp_t *a, will_wcp_t *b) {
+    a->config.piggyback = b->config.piggyback = true;
+    a->peers[2].status.piggyback = b->peers[1].status.piggyback = true;
+    a->config.heartbeat_ms = b->config.heartbeat_ms = 1000;
+    a->peers[2].next_probe = b->peers[1].next_probe = 1000;
+}
+static bool piggy_request(will_wcp_t *w, const will_wcp_message_t *m, void *ctx) {
+    (void)w;
+    link_t *link=ctx;
+    /* Terminal confirmation of the previous response precedes handler. */
+    assert(link->completed == 1);
+    assert(m->length == 3 && !memcmp(m->data,"req",3));
+    ++link->received;
+    return true;
+}
+static bool packed_frame(link_t *l,unsigned i,will_wcp_type_t type, size_t len) {
+    will_wcp_header_t h;size_t header;
+    assert(will_wcp_inspect(l->frames[i].bytes,l->frames[i].n,&h,&header));
+    assert(l->frames[i].n <= WILL_WCP_MAX_FRAME);
+    return h.type==type && (h.flags&WILL_WCP_PIGGYBACK) && h.length==len;
+}
+static void piggy_response(will_wcp_t *s,link_t *a,will_wcp_t *r,link_t *b) {
+    static uint8_t bytes[4096];
+    const will_wcp_options_t options={WILL_WCP_P2,true,11};
+    assert(will_wcp_register(r,WILL_WCP_CODE_DATA,accept_echo,b));
+    assert(will_wcp_send(s,1,WILL_WCP_CODE_DATA,bytes,sizeof bytes,&options,complete_ack,a,NULL)==WILL_WCP_OK);
+    will_wcp_flush(s);
+    assert(a->count==3);
+    for(unsigned i=0;i<a->count;i++)deliver_frame(a,i,r);
+    assert(b->received==1 && r->control_count==1 && !a->completed);
+}
+static uint64_t actual_clock(void *ctx){return ((link_t*)ctx)->clock;}
+static void piggy_delayed_clock(bool busy){
+    link_t a={0},b={.clock=20};will_wcp_t*s=endpoint(&a,2),*r=endpoint(&b,1);
+    piggy_on(r,s);
+    r->config.transport.deadline_now_ms=actual_clock;
+    piggy_response(s,&a,r,&b);
+    /* Logical owner clock is still zero while actual receive enqueue is t=20. */
+    assert(r->control[r->control_cursor].hold_until==22);
+    will_wcp_advance(r,20);will_wcp_flush(r);assert(!b.count);
+    const will_wcp_options_t op={WILL_WCP_P1,true,9};
+    assert(will_wcp_send(r,2,WILL_WCP_CODE_REQ,"req",3,&op,NULL,NULL,NULL)==WILL_WCP_OK);
+    b.clock=21;b.block_piggy=busy;
+    will_wcp_advance(r,21);will_wcp_flush(r);
+    if(busy){
+        /* Failed carrier submission cannot consume or indefinitely hold feedback. */
+        will_wcp_header_t h;size_t hdr;
+        assert(b.count==2&&will_wcp_inspect(b.frames[0].bytes,b.frames[0].n,&h,&hdr)&&h.type==WILL_WCP_ACK);
+        assert(!r->stats.piggyback_tx);
+        deliver_frame(&b,0,s);assert(a.completed==1);
+    }else{
+        assert(b.count==1&&packed_frame(&b,0,WILL_WCP_CODE_REQ,9));
+        deliver_frame(&b,0,s);assert(a.completed==1);
+    }
+    free(s);free(r);
+}
+static void piggy_exchange(bool lose) {
+    link_t a={0},b={0};
+    will_wcp_t *s=endpoint(&a,2), *r=endpoint(&b,1);
+    piggy_on(r,s);
+    piggy_response(s,&a,r,&b);
+    assert(net_piggy_idle_hold(r));
+    will_wcp_flush(r);assert(!b.count);
+    assert(will_wcp_register(s,WILL_WCP_CODE_REQ,piggy_request,&a));
+    const will_wcp_options_t op={WILL_WCP_P1,true,12};
+    assert(will_wcp_send(r,2,WILL_WCP_CODE_REQ,"req",3,&op,complete_ack,&b,NULL)==WILL_WCP_OK);
+    will_wcp_flush(r);assert(b.count==1 && packed_frame(&b,0,WILL_WCP_CODE_REQ,9));
+    assert(r->stats.piggyback_tx==1 && r->stats.piggyback_ack_items==1 && !r->control_count);
+    if(lose){
+        will_wcp_advance(r,100);will_wcp_flush(r);
+        assert(b.count==2 && packed_frame(&b,1,WILL_WCP_CODE_REQ,9));
+        assert(!memcmp(b.frames[0].bytes,b.frames[1].bytes,b.frames[0].n));
+        assert(r->stats.piggyback_reused==1);
+    }
+    deliver_frame(&b,lose?1:0,s);
+    assert(a.completed==1&&a.received==1&&s->stats.piggyback_rx==1);
+    deliver_frame(&b,lose?1:0,s); /* retry cannot repeat the business effect or ACK another slot */
+    assert(a.completed==1&&a.received==1&&s->stats.piggyback_rx==2);
+    unsigned old=a.count;will_wcp_flush(s);assert(a.count>old);
+    for(unsigned i=old;i<a.count;i++)deliver_frame(&a,i,r);
+    assert(b.completed==1);
+    free(s);free(r);
+}
+static void piggy_fallback(bool full,bool legacy) {
+    link_t a={0},b={0};will_wcp_t *s=endpoint(&a,2), *r=endpoint(&b,1);
+    piggy_on(r,s);
+    if(legacy){r->peers[2].status.piggyback=false;s->config.piggyback=false;}
+    piggy_response(s,&a,r,&b);
+    if(full) {
+        static uint8_t max[1442];const will_wcp_options_t op={WILL_WCP_P1,true,12};
+        assert(will_wcp_send(r,2,WILL_WCP_ECHO,max,sizeof max,&op,NULL,NULL,NULL)==WILL_WCP_OK);
+    }
+    will_wcp_flush(r);
+    if(!full&&!legacy) {
+        assert(!b.count && will_wcp_next_deadline(r)==PIGGY_HOLD_MS);
+        will_wcp_advance(r,1);will_wcp_flush(r);assert(!b.count);
+        will_wcp_advance(r,PIGGY_HOLD_MS);will_wcp_flush(r);
+    }
+    assert(b.count==(full?2u:1u));
+    will_wcp_header_t h;size_t hd;
+    assert(will_wcp_inspect(b.frames[0].bytes,b.frames[0].n,&h,&hd)&&h.type==WILL_WCP_ACK&&!(h.flags&WILL_WCP_PIGGYBACK));
+    if(full)assert(b.frames[1].n==1470);
+    deliver_frame(&b,0,s);assert(a.completed==1&&!r->stats.piggyback_tx);
+    if(!legacy)assert(r->stats.piggyback_fallback==1);
+    free(s);free(r);
+}
+static void piggy_window_priority(void){
+    link_t a={0}, b={0};will_wcp_t *s=endpoint(&a,2), *r=endpoint(&b,1);
+    piggy_on(r,s);
+    static uint8_t data[4096];const will_wcp_options_t large={WILL_WCP_P2,true,3};
+    assert(will_wcp_send(s,1,WILL_WCP_ECHO,data,sizeof data,&large,NULL,NULL,NULL)==WILL_WCP_OK);
+    a.max_frames=1;will_wcp_flush(s);assert(a.count==1);
+    will_wcp_header_t h;size_t hd;
+    assert(will_wcp_inspect(a.frames[0].bytes,a.frames[0].n,&h,&hd));
+    uint8_t window[9]={WILL_WCP_P2,1};
+    assert(net_control(r,2,WILL_WCP_WINDOW,1,h.sequence,window,9));
+    assert(will_wcp_register(s,WILL_WCP_ECHO,accept_echo,&a));
+    enqueue_echo(r,4,WILL_WCP_P1,&b);
+    will_wcp_flush(r);assert(b.count==1&&packed_frame(&b,0,WILL_WCP_ECHO,15));
+    deliver_frame(&b,0,s);assert(s->tx[0].acknowledged==1&&r->stats.piggyback_window_items==1);
+    /* Zero-window, NACK and P0 remain on the ordinary scheduling path. */
+    b.count=0;memset(window+1,0,8);
+    assert(net_control(r,2,WILL_WCP_WINDOW,1,h.sequence,window,9));
+    enqueue_echo(r,5,WILL_WCP_P0,&b);will_wcp_flush(r);
+    assert(b.count>=2&&will_wcp_inspect(b.frames[0].bytes,b.frames[0].n,&h,&hd)&&h.type==WILL_WCP_WINDOW);
+    free(s);free(r);
+}
+static void piggy_negotiate(bool both){
+    link_t a={0},b={0};will_wcp_t *x=endpoint(&a,1),*y=endpoint(&b,2);
+    x->config.piggyback=true;y->config.piggyback=both;
+    x->peers[2].status.online=y->peers[1].status.online=false;
+    net_probe(x,0,1000);net_probe(y,0,1000);will_wcp_flush(x);will_wcp_flush(y);
+    /* Old receiver understands the original 2-byte frame-limit response;
+     * simulated disabled peer never echoes the new high capability bit. */
+    deliver_frame(&a,0,y);deliver_frame(&b,0,x);
+    will_wcp_flush(x);will_wcp_flush(y);
+    deliver_frame(&a,1,y);deliver_frame(&b,1,x);
+    assert(x->peers[2].status.online&&y->peers[1].status.online);
+    assert(x->peers[2].status.frame_limit==1470&&y->peers[1].status.frame_limit==1470);
+    assert(x->peers[2].status.piggyback==both&&y->peers[1].status.piggyback==both);
+    net_lose_peer(x,&x->peers[2]);assert(!x->peers[2].status.piggyback);
+    free(x);free(y);
+}
+static void piggy_malformed(void){
+    link_t a={0},b={0};will_wcp_t*s=endpoint(&a,2),*r=endpoint(&b,1);piggy_on(r,s);
+    piggy_response(s,&a,r,&b);
+    assert(will_wcp_register(s,WILL_WCP_ECHO,accept_echo,&a));
+    /* Whole HMAC is valid, but second ACK tuple has invalid lane. No partial
+     * feedback or handler may run. Also reject a corrupt authentication tag. */
+    will_wcp_header_t h={.type=WILL_WCP_ECHO,.flags=WILL_WCP_AUTH|WILL_WCP_RELIABLE|WILL_WCP_PIGGYBACK|WILL_WCP_P1,
+        .src=1,.dst=2,.epoch=1,.target_epoch=1,.sequence=1,.transaction=2,.count=1,.length=12};
+    uint8_t frame[WILL_WCP_HEADER+12+32],tag[32],mac[6]={0};mac[5]=1;
+    assert(will_wcp_encode_compact_header(frame,sizeof frame,&h));
+    uint8_t *p=frame+WILL_WCP_HEADER;p[0]=0;
+    p[1]=WILL_WCP_P2;will_wcp_write_le(p+2,s->tx[0].sequence,4);
+    p[6]=3;will_wcp_write_le(p+7,1,4);p[11]=2;
+    assert(sign_frame(NULL,s->peers[1].key,32,frame,WILL_WCP_HEADER+12,tag));
+    memcpy(frame+WILL_WCP_HEADER+12,tag,16);
+    size_t len=will_wcp_compact(frame,WILL_WCP_HEADER+12+16,&h);
+    will_wcp_receive(s,mac,frame,len);
+    assert(s->stats.invalid==1&&!a.completed&&!a.received);
+    frame[len-1]^=1;will_wcp_receive(s,mac,frame,len);
+    assert(s->stats.auth_failed==1&&!a.completed&&!a.received);
+    free(s);free(r);
+}
+static void piggy_multi_peer(void){
+    link_t a={0},b={0};will_wcp_t*r=endpoint(&b,1),*s=endpoint(&a,2);piggy_on(r,s);
+    r->peers[3].config.id=3;r->peers[3].config.mac[5]=3;
+    r->peers[3].status=(will_wcp_node_status_t){.online=true,.compact=true,.piggyback=true,.frame_limit=1470,.epoch=1};
+    const uint8_t lane=WILL_WCP_P2;
+    assert(net_control_hold(r,2,WILL_WCP_ACK,1,9,&lane,1,2));
+    assert(net_control(r,3,WILL_WCP_CANCEL,1,6,&lane,1));
+    enqueue_echo(r,4,WILL_WCP_P1,&b);
+    will_wcp_flush(r);assert(b.count==3&&!r->stats.piggyback_tx);
+    will_wcp_header_t h;size_t hd;
+    assert(will_wcp_inspect(b.frames[0].bytes,b.frames[0].n,&h,&hd)&&h.type==WILL_WCP_ACK);
+    assert(will_wcp_inspect(b.frames[1].bytes,b.frames[1].n,&h,&hd)&&h.type==WILL_WCP_CANCEL&&h.dst==3);
+    free(r);free(s);
+}
+void test_piggyback(void) {
+    piggy_negotiate(true);piggy_negotiate(false);
+    piggy_delayed_clock(false);piggy_delayed_clock(true);
+    piggy_exchange(false);piggy_exchange(true);
+    piggy_fallback(false,false);piggy_fallback(true,false);piggy_fallback(false,true);
+    piggy_window_priority();piggy_malformed();piggy_multi_peer();
+    puts("piggyback: negotiated/legacy, footer-before-carrier, carrier loss+replay, deadline/full frame, zero window, invalid auth/format, multi-peer P0/CANCEL verified");
 }

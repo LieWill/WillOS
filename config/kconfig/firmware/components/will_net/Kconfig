@@ -48,6 +48,16 @@ config WILL_NET_MULTI_RTO
         workload-specific tail-latency regressions. Opt in only when the
         application has verified its latency and reliability requirements.
 
+config WILL_NET_PIGGYBACK
+    bool "Enable negotiated compact ACK/window piggyback (experimental)"
+    default n
+    help
+        Only authenticated compact peers advertising the capability attach
+        queued positive ACK/nonzero WINDOW feedback to a fitting reliable
+        single-frame carrier. Bound CODE_DATA terminal ACK delay to 2 ms;
+        revert to standalone feedback for legacy peers or absent capacity.
+        Urgent P0, NACK, CANCEL and zero-credit reports retain the existing path.
+
 config WILL_NET_CONTROL_WINDOW
     int "Control-plane pending transmit window"
     range 1 8

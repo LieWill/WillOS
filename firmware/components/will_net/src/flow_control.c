@@ -68,7 +68,7 @@ static int eligible(will_wcp_t *w, tx_t *tx) {
     return -1;
 }
 
-static net_send_step_t send_application(will_wcp_t *w) {
+static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
     static const uint8_t weights[] = {0, 1, 0, 2, 0, 1, 0};
     bool open = slot_open(w);
     bool urgent = false;
@@ -101,6 +101,7 @@ static net_send_step_t send_application(will_wcp_t *w) {
         for (unsigned i = 0; i < TX_SLOTS; ++i) {
             tx_t *tx = &w->tx[i];
             if (!tx->dst || tx->reserved || tx->priority != lane ||
+                (piggy_only && !net_piggy_candidate(w, tx)) ||
                 (boost && (tx->sequence || w->now < tx->enqueued ||
                  w->now - tx->enqueued < w->config.control_guard_ms)) ||
                 (best && tx->ticket > best->ticket))
@@ -347,13 +348,27 @@ void will_wcp_flush(will_wcp_t *w) {
             net_credit_arm(w, UINT8_MAX, 0);
             break;
         }
-        bool application_first = w->control_burst >= 4;
-        net_send_step_t step = application_first ? send_application(w)
+        if (net_piggy_turn(w)) {
+            unsigned old_turn = w->turn;
+            net_send_step_t piggy = send_application(w, true);
+            if (piggy == NET_SEND_PROGRESS) {
+                w->control_burst = 0;
+                continue;
+            }
+            /* A refused carrier may arm the data credit gate; it never
+             * prevents the ordinary control turn from attempting feedback. */
+            w->turn = old_turn;
+            if (piggy == NET_SEND_NONE && net_piggy_idle_hold(w)) break;
+        }
+        bool overdue = w->control_count && w->control[w->control_cursor].hold_until &&
+            net_piggy_now(w) >= w->control[w->control_cursor].hold_until;
+        bool application_first = !overdue && w->control_burst >= 4;
+        net_send_step_t step = application_first ? send_application(w, false)
             : net_credit_defer(w, 0) ? NET_SEND_NONE : net_send_control(w);
         if (step == NET_SEND_NONE ||
             (application_first && step == NET_SEND_BUSY && net_credit_gate(w, 1))) {
             application_first = !application_first;
-            step = application_first ? send_application(w)
+            step = application_first ? send_application(w, false)
                 : net_credit_defer(w, 0) ? NET_SEND_NONE : net_send_control(w);
         }
         if (step != NET_SEND_PROGRESS)

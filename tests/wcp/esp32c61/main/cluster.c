@@ -3,7 +3,7 @@
 #include <stdio.h>
 
 bool cluster_init(cluster_test_t *test, will_wcp_t *net, uint8_t master,
-                  uint8_t roster) {
+                  will_node_mask_t roster) {
     will_txn_config_t config = {.master = master, .roster = roster};
     *test = (cluster_test_t){.local = will_wcp_local_id(net),
                              .txn = will_txn_create(net, &config)};

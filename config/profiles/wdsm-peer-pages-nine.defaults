@@ -1,0 +1,8 @@
+# Coordinated nine-node cluster; do NOT mix with the eight-member wire layout.
+# Pair-specific keys, IDs and MAC addresses must be provisioned separately.
+CONFIG_WILL_WCP_ENABLE=y
+CONFIG_WILL_CLUSTER_ENABLE=y
+CONFIG_WILL_CLUSTER_NINE=y
+CONFIG_WILL_ROSTER=0x1ff
+CONFIG_WILL_WDSM_PEER_PAGES=y
+CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM=8

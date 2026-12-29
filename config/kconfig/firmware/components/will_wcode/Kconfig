@@ -1,3 +1,13 @@
+config WILL_C61_MMU_16K
+    bool "Experimental ESP32-C61 16 KiB hardware MMU / WCODE format"
+    depends on IDF_TARGET_ESP32C61 && ESPTOOLPY_FLASHSIZE_8MB
+    default n
+    help
+        Requires the matching ESP-IDF MMU Kconfig patch and a separate
+        will_code16 partition. WCODE uses a distinct VA window and persistent
+        index; never reinterpret or erase the 64 KiB will_code cache.
+        Explicit acquire/map only; PMA and automatic code traps unsupported.
+
 config WILL_CODE_FAULT
     bool "Experimental RV32 XIP demand paging (patched SDK)"
     depends on IDF_TARGET_ESP32C61 && (ESP_SYSTEM_PMP_IDRAM_SPLIT || (ESP_SYSTEM_MEMPROT && ESP_SYSTEM_MEMPROT_PMP))

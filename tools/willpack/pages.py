@@ -14,7 +14,9 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def build(source, dest, prefix):
+def build(source, dest, prefix, page_size=65536, provider_c=None):
+    require(page_size in (16384, 65536), "unsupported MMU page size")
+    BASE, PAGE = (0x42780000, 16384) if page_size == 16384 else (0x43E00000, 65536)
     dest.mkdir(parents=True, exist_ok=True)
     lock = dest / "layout.json"
     # Never accept stale output after a failed incremental repack.
@@ -22,6 +24,9 @@ def build(source, dest, prefix):
     marker.unlink(missing_ok=True)
     spec = json.loads(source.read_text())
     old = json.loads(lock.read_text()) if lock.exists() else {"groups": {}, "entries": {}}
+    if old.get("groups") and (old.get("page_size",65536)!=PAGE or
+                              old.get("base",0x43E00000)!=BASE):
+        raise ValueError("existing pack layout uses a different hardware page geometry; use a new output directory")
     groups = {}
     exports = {}
     slots = {}
@@ -119,7 +124,8 @@ def build(source, dest, prefix):
         lines = ['#include "willos/wcode/pages.h"', 'static const will_code_page_t pages[] = {']
         def array(b):
             return "{" + ",".join(map(str, b)) + "}"
-        for n, members in sorted(slots.items()):
+        provider_pages = []
+        for manifest_i, (n, members) in enumerate(sorted(slots.items())):
             tool("objcopy", "-O", "binary", "-j", f".p{n}", "pages.elf", "page.bin")
             data = Path(tmp, "page.bin").read_bytes()
             # Leave the last halfword zero. No linked instruction can start
@@ -134,12 +140,49 @@ def build(source, dest, prefix):
                          ".byte_size=%d,.sha256=%s},%s}," %
                          (n+1,provider,version,BASE+n*PAGE,len(data),array(digest),array(layout)))
             (stage / f"page-{n+1}.bin").write_bytes(data)
+            if provider_c == provider:
+                provider_pages.append((n+1,manifest_i,len(data),data))
         lines += ["};", "static const will_code_entry_t entries[] = {"+",".join(functions)+"};",
                   "const will_code_manifest_t will_pages = {pages,entries,%d,%d};" %
                   (len(slots),len(entries))]
         (stage / "pages.c").write_text("\n".join(lines)+"\n")
         artifacts = ["pages.c"] + [f"page-{n+1}.bin" for n in sorted(slots)]
-        (stage / lock.name).write_text(json.dumps({"groups": pages, "entries": entries}, indent=2) + "\n")
+        (stage / lock.name).write_text(json.dumps({"groups": pages, "entries": entries, "page_size": PAGE, "base": BASE}, indent=2) + "\n")
+        if provider_c is not None:
+            require(1 <= provider_c <= 8 and provider_pages, "no packed pages for selected provider")
+            header_name = f"provider-{provider_c}.h"
+            header = (
+                '#pragma once\n#include "willos/wcode/pages.h"\n'
+                '#include "willos/runtime/runtime.h"\n'
+                'extern const will_code_manifest_t will_pages;\n'
+                'extern const will_runtime_code_t will_provider_images[];\n'
+                'extern const unsigned will_provider_image_count;\n'
+                'will_status_t will_provider_register_local(will_code_space_t *, will_node_id_t);\n'
+            )
+            (stage / header_name).write_text(header)
+            artifacts.append(header_name)
+            provider_lines = [
+                f'#include "{header_name}"',
+                f'_Static_assert(WILL_CODE_SIZE == {PAGE} && WILL_CODE_BASE == {BASE:#x}, "packed page geometry");'
+            ]
+            for pid, _, _, data in provider_pages:
+                provider_lines.append(f'static const uint8_t image_{pid}[WILL_CODE_SIZE] __attribute__((aligned(WILL_CODE_SIZE))) = {array(data)};')
+            provider_lines.append('const will_runtime_code_t will_provider_images[] = {')
+            for pid, _, length, _ in provider_pages:
+                provider_lines.append(f'{{.id={pid},.size={length},.bytes=image_{pid}}},')
+            provider_lines += [
+                '};',
+                f'const unsigned will_provider_image_count = {len(provider_pages)};',
+                'will_status_t will_provider_register_local(will_code_space_t *s, will_node_id_t self) {',
+                f'    if (self != {provider_c}) return WILL_ERR_INVALID;',
+                '    will_status_t rc;'
+            ]
+            for pid, manifest_i, _, _ in provider_pages:
+                provider_lines.append(f'    rc=will_wcode_register_local_image(s,self,&will_pages.pages[{manifest_i}],image_{pid},sizeof image_{pid}); if(rc) return rc;')
+            provider_lines += ['    return WILL_OK;', '}']
+            name = f"provider-{provider_c}.c"
+            (stage / name).write_text("\n".join(provider_lines)+"\n")
+            artifacts.append(name)
         artifacts.append(lock.name)
         (stage / marker.name).write_text("".join(
             hashlib.sha256((stage / name).read_bytes()).hexdigest() + "  " + name + "\n"
@@ -154,5 +197,7 @@ if __name__ == "__main__":
     parser.add_argument("manifest", type=Path)
     parser.add_argument("dest", type=Path)
     parser.add_argument("--prefix", default="riscv32-esp-elf-")
+    parser.add_argument("--page-size", type=int, choices=(16384,65536), default=65536)
+    parser.add_argument("--provider-c", type=int, choices=range(1,9), help="Generate aligned immutable XIP sources for this provider")
     args = parser.parse_args()
-    build(args.manifest,args.dest,args.prefix)
+    build(args.manifest,args.dest,args.prefix,args.page_size,args.provider_c)

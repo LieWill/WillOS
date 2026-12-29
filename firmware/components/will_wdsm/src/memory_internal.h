@@ -10,6 +10,7 @@ struct will_wdsm_memory {
     will_node_id_t local;
     uint64_t now;
     struct ownership *managed;
+    struct peer_pages *peer;
 };
 
 /* ESP-NOW dispatches frames after WCP poll but before the service poll. */

@@ -1,0 +1,13 @@
+diff --git a/components/soc/esp32c61/Kconfig.mmu b/components/soc/esp32c61/Kconfig.mmu
+index 607c8ca7a..0f608ca23 100644
+--- a/components/soc/esp32c61/Kconfig.mmu
++++ b/components/soc/esp32c61/Kconfig.mmu
+@@ -8,7 +8,7 @@ config MMU_PAGE_SIZE_8KB
+ 
+ config MMU_PAGE_SIZE_16KB
+     bool
+-    default y if ESPTOOLPY_FLASHSIZE_1MB
++    default y if ESPTOOLPY_FLASHSIZE_1MB || WILL_C61_MMU_16K
+     default n
+ 
+ config MMU_PAGE_SIZE_32KB

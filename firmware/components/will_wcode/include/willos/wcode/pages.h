@@ -11,9 +11,17 @@
 #endif
 
 enum {
+#if (defined(CONFIG_WILL_C61_MMU_16K) && CONFIG_WILL_C61_MMU_16K) || defined(WILL_WCODE_MMU16_TEST)
+    WILL_CODE_BASE = 0x42780000,
+    WILL_CODE_SIZE = 16384,
+    WILL_CODE_SLOTS = 60,
+#else
     WILL_CODE_BASE = 0x43e00000,
     WILL_CODE_SIZE = 65536,
-    WILL_CODE_SLOTS = 15
+    WILL_CODE_SLOTS = 15,
+#endif
+    WILL_CODE_INDEX_BYTES = 65536,
+    WILL_CODE_STORAGE_BYTES = WILL_CODE_INDEX_BYTES + WILL_CODE_SLOTS * WILL_CODE_SIZE
 };
 typedef struct {
     will_code_unit_t unit; /* byte_size is wire length; digest covers full
@@ -40,6 +48,10 @@ typedef struct {
     bool (*map_rx)(void *, unsigned, uintptr_t);
     bool (*unmap)(void *, uintptr_t);
     unsigned mappings;
+    /* Optional immutable source validation and alias mapping. Both must
+     * be supplied to permit registration. Never called for ordinary blobs. */
+    bool (*validate_local)(void *, const void *, size_t);
+    bool (*map_local_rx)(void *, const void *, size_t, uintptr_t);
 } will_code_backend_t;
 typedef struct {
     uint64_t faults, mapping_hits, flash_hits, downloads, bytes, corrupt,
@@ -76,6 +88,7 @@ typedef struct {
     uint64_t read_errors, hash_errors, erase_sector_count, erase_page_count;
     uint64_t install_success_count, install_failure_count;
     uint32_t min_internal_free, min_largest_internal;
+    uint64_t local_xip_maps, local_xip_hits;
 } will_code_stats_t;
 typedef struct {
     unsigned write_quantum; /* Zero: existing write grouping; 4-byte aligned. */
@@ -117,6 +130,12 @@ will_status_t will_wcode_acquire_lazy(will_code_space_t *, uintptr_t,
                                       const will_wcode_loader_config_t *);
 will_code_space_t *will_wcode_open(const will_code_manifest_t *,
                                    will_code_backend_t);
+/* Register a dedicated, immutable, full-page local executable image.
+ * Single loader owns all calls; image must remain in trusted immutable App
+ * Flash until eviction/close, and no concurrent OTA/Flash modification.
+ * A rejected registration leaves the ordinary cache/pull path unchanged. */
+will_status_t will_wcode_register_local_image(will_code_space_t *, will_node_id_t,
+    const will_code_page_t *, const void *, size_t);
 /* BUSY means pins or a quarantined DMA transaction remain. The caller
  * must retain the space and retry; nothing is freed on BUSY. */
 will_status_t will_wcode_close(will_code_space_t *);

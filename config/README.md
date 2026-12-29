@@ -18,6 +18,8 @@ Kconfig/menuconfig 和 generated sdkconfig；本目录不是另一套运行时�
 | [profiles/benchmarks/c61/](profiles/benchmarks/c61/) | 双板 v2 严格固定 24 Mbps 性能测试预设 |
 | [profiles/performance.defaults](profiles/performance.defaults) | 可独立追加的 SDK 编译器性能优化级预设（不改网络/Flash 配置） |
 | [profiles/wcode-dma.defaults](profiles/wcode-dma.defaults) | 可追加的 C61 WCODE DMA 实验预设 |
+| [profiles/wcp-piggyback.defaults](profiles/wcp-piggyback.defaults) | 可追加的双端协商 WCP ACK/WINDOW 捎带实验（默认关闭） |
+| [profiles/wdsm-peer-pages.defaults](profiles/wdsm-peer-pages.defaults) / [9 成员](profiles/wdsm-peer-pages-nine.defaults) | 独立集群的弱 Leader 租约、P2P 页迁移；[布局与兼容性](../docs/peer-page-custody.md) |
 | [partitions/](partitions/) | 各项目的公开 Flash 分区布局；默认文件名按各项目路径指向此处 |
 | [templates/](templates/) | 节点部署、独立 WCP 测试和 benchmark 的公开配对模板 |
 | [project.cmake](project.cmake) | SDKCONFIG_DEFAULTS 兼容路径和构建级 BENCH/WCP 测试选项 |

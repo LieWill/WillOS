@@ -151,7 +151,7 @@ will_txn_t *txn_create(will_wcp_t *net, const will_txn_config_t *config,
     if (store)
         txn->store = *store;
     txn->use_store = store != NULL;
-    txn->layout[1] = TXN_LAYOUT_VERSION;
+    txn->layout[1] = TXN_LAYOUT_VERSION | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0);
 #if WILL_TXN_RESOURCES == 256
     will_wcp_write_le(txn->layout + 2, WILL_TXN_RESOURCES, 2);
 #else
@@ -186,6 +186,22 @@ will_txn_t *txn_create(will_wcp_t *net, const will_txn_config_t *config,
 }
 will_txn_t *will_txn_create(will_wcp_t *net, const will_txn_config_t *config) {
     return txn_create(net, config, NULL);
+}
+bool will_txn_enable_peer_pages(will_txn_t *t) {
+    if (!t || WILL_TXN_RESOURCES != 256 || t->layout_bound ||
+        will_txn_view(t)->version || !will_wcp_secure(t->net)) return false;
+    t->layout[1] = 5 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0); /* allocator anchors, not live owners */
+    return true;
+}
+bool will_txn_peer_pages(const will_txn_t *t) { return t && t->layout[1] == (5 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0)); }
+bool will_txn_request_directory_sync(will_txn_t *t) {
+    if (!t || !will_txn_peer_pages(t) || t->storage_failed || will_txn_has_pending(t)) return false;
+    const will_member_view_t *v=will_txn_view(t);
+    if (!v->version || !v->leader.leader_id || v->leader.leader_id==t->local) return false;
+    /* Queue existing authenticated VIEW recovery (incremental when safe).
+     * Its epoch, generation and snapshot CAS guards remain in force. */
+    will_member_resync(t->members,v->leader.leader_id);
+    return true;
 }
 bool will_txn_bind_layout(will_txn_t *txn, will_wcp_t *net, uint64_t base,
                           uint32_t page_size) {
@@ -275,11 +291,11 @@ bool will_txn_set_leader(will_txn_t *txn, will_leader_t leader) {
     return true;
 }
 
-uint8_t will_txn_participants(const will_txn_t *txn) {
+will_node_mask_t will_txn_participants(const will_txn_t *txn) {
     return will_txn_view_ready(txn) ? will_member_participants(txn->members) : 0;
 }
 
-uint8_t txn_voters(const will_txn_t *txn) {
+will_node_mask_t txn_voters(const will_txn_t *txn) {
     return will_txn_participants(txn);
 }
 
@@ -328,7 +344,7 @@ void txn_recover_slots(will_txn_t *txn, uint64_t epoch, uint32_t sequence) {
 static void batch_sent(will_wcp_status_t status, void *ctx) {
     txn_batch_link_t *batch = ctx;
     will_txn_t *txn = batch->txn;
-    uint8_t bit = will_member_bit(batch->peer);
+    will_node_mask_t bit = will_member_bit(batch->peer);
     for (unsigned i = 0; i < batch->count; ++i) {
         txn_slot_t *slot = txn_by_sequence(txn, batch->sequences[i]);
         if (!slot || slot->record.version != batch->version)
@@ -396,7 +412,7 @@ static will_wcp_status_t enqueue_batch(will_txn_t *txn, txn_slot_t **slots,
     if (rc != WILL_WCP_OK && batch)
         *batch = (txn_batch_link_t){0};
     if (rc == WILL_WCP_OK) {
-        uint8_t bit = will_member_bit(peer);
+        will_node_mask_t bit = will_member_bit(peer);
         for (unsigned i = 0; i < count; ++i) {
             txn_slot_t *slot = slots[i];
             if (votes)
@@ -416,8 +432,8 @@ static will_wcp_status_t enqueue_batch(will_txn_t *txn, txn_slot_t **slots,
  * actual participant vote (or the leader's local reservation), not an ACK.
  * Gate both the single and batched paths, and leave all other votes free
  * to overlap on the same radio. */
-static uint8_t prepare_eligible(const txn_slot_t *slot) {
-    uint8_t mask = slot->prepare_pending;
+static will_node_mask_t prepare_eligible(const txn_slot_t *slot) {
+    will_node_mask_t mask = slot->prepare_pending;
     if (mask && slot->direct && !(slot->votes & will_member_bit(slot->next.owner)))
         mask &= ~will_member_bit(slot->txn->entries[slot->page].owner);
     return mask;
@@ -429,7 +445,7 @@ static unsigned gather(will_txn_t *txn, txn_slot_t *first, uint8_t peer,
                         will_wcp_type_t type, txn_slot_t **out) {
     bool votes = type == WILL_WCP_VOTE_BATCH;
     bool prepares = type == WILL_WCP_PREPARE_BATCH;
-    uint8_t bit = will_member_bit(peer);
+    will_node_mask_t bit = will_member_bit(peer);
     unsigned count = 1;
     out[0] = first;
     uint64_t expiry = votes || prepares ? first->deadline : first->notify_deadline;
@@ -473,7 +489,7 @@ static void fanout(will_txn_t *txn, uint64_t now) {
              !will_member_ready(txn->members)))
             slot->vote_pending = false;
         for (uint8_t peer = 1; peer <= WILL_WCP_MAX_NODES && slot->notify_pending; ++peer) {
-            uint8_t bit = will_member_bit(peer);
+            will_node_mask_t bit = will_member_bit(peer);
             if ((slot->notify_pending & bit) &&
                 (now >= slot->notify_deadline ||
                  !will_member_matches(txn->members, peer, slot->record.version))) {
@@ -510,10 +526,10 @@ static void fanout(will_txn_t *txn, uint64_t now) {
                 break;
             continue;
         }
-        uint8_t mask = slot->notify_pending ? slot->notify_pending : prepare_eligible(slot);
+        will_node_mask_t mask = slot->notify_pending ? slot->notify_pending : prepare_eligible(slot);
         for (unsigned p = 0; p < WILL_WCP_MAX_NODES && mask; ++p) {
             uint8_t peer = slot->peer_cursor++ % WILL_WCP_MAX_NODES + 1;
-            uint8_t bit = will_member_bit(peer);
+            will_node_mask_t bit = will_member_bit(peer);
             if (!(mask & bit))
                 continue;
             bool notify = slot->notify_pending != 0;

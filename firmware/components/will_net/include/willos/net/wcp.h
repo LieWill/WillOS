@@ -70,6 +70,9 @@ typedef struct {
      * selects the fixed24 production default; generic/legacy callers zero
      * initialize this field and retain their prior polling behavior. */
     bool credit_wait;
+    /* Opt-in; authenticated compact peers negotiate support at JOIN.
+     * At most 2ms hold for a newly accepted CODE_DATA terminal ACK. */
+    bool piggyback;
     size_t peer_count;
     will_wcp_peer_t peers[WILL_WCP_MAX_NODES - 1];
     will_wcp_transport_t transport;
@@ -78,7 +81,7 @@ typedef struct {
     bool clock_consumer;
 } will_wcp_config_t;
 typedef struct {
-    bool online, clock_valid, compact;
+    bool online, clock_valid, compact, piggyback;
     uint16_t frame_limit, rto_ms;
     will_wcp_role_t role;
     uint64_t epoch, seen_ms;
@@ -89,6 +92,11 @@ typedef struct {
     uint64_t tx_frames, rx_frames, tx_bytes, rx_bytes, invalid, auth_failed,
         duplicates;
     uint64_t fast_retries, compact_tx, compact_rx, windows_merged, acks_merged, fragment_acks;
+    /* Newly attached queue entries, retransmitted attachments, validated RX,
+     * and held entries ultimately sent independently. Each new attachment
+     * replaces one queued control frame (possibly already an ACK batch). */
+    uint64_t piggyback_tx, piggyback_reused, piggyback_rx, piggyback_fallback;
+    uint64_t piggyback_ack_items, piggyback_window_items;
     /* fragment_retries and fast_retries are overlapping subsets of retries.
      * busy_windows counts received backpressure notices, not retry attempts. */
     uint64_t fragment_retries, busy_windows, control_boosts; /* extra P0 send attempts */

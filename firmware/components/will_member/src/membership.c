@@ -1,9 +1,9 @@
 #include "member_internal.h"
 
 will_member_t *will_member_create(will_wcp_t *net, uint8_t master,
-                                  uint8_t roster, will_member_hooks_t hooks) {
+                                  will_node_mask_t roster, will_member_hooks_t hooks) {
     uint8_t local = will_wcp_local_id(net);
-    if (!will_wcp_secure(net) || !(roster & will_member_bit(local)) ||
+    if ((roster & ~((1u << WILL_WCP_MAX_NODES)-1u)) || !will_wcp_secure(net) || !(roster & will_member_bit(local)) ||
         !(roster & will_member_bit(master)) ||
         roster == will_member_bit(master))
         return NULL;
@@ -18,7 +18,7 @@ will_member_t *will_member_create(will_wcp_t *net, uint8_t master,
     members->view.roster = roster;
     members->view.epoch[local] = will_wcp_epoch(net);
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
-        uint8_t bit = will_member_bit(id);
+        will_node_mask_t bit = will_member_bit(id);
         members->links[id] = (member_link_t){.bit = bit, .owner = members};
         will_wcp_node_status_t status;
         if ((roster & bit) && id != local &&

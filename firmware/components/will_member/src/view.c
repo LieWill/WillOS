@@ -3,7 +3,7 @@
 const will_member_view_t *will_member_view(const will_member_t *members) {
     return members ? &members->view : NULL;
 }
-static uint8_t matching(const will_member_t *m, uint8_t mask) {
+static will_node_mask_t matching(const will_member_t *m, will_node_mask_t mask) {
     const will_member_view_t *v = &m->view;
     mask &= v->roster;
     for (uint8_t id = 1; id <= WILL_WCP_MAX_NODES; ++id)
@@ -13,17 +13,17 @@ static uint8_t matching(const will_member_t *m, uint8_t mask) {
     return mask;
 }
 
-uint8_t member_confirmed(const will_member_t *m) {
+will_node_mask_t member_confirmed(const will_member_t *m) {
     return matching(m, m->view.synchronized);
 }
 
-uint8_t will_member_participants(const will_member_t *m) {
+will_node_mask_t will_member_participants(const will_member_t *m) {
     if (!m || !m->view.version || !will_wcp_frame_limit(m->net))
         return 0;
     const will_member_view_t *v = &m->view;
     if (!(v->synchronized & will_member_bit(v->master)))
         return 0;
-    uint8_t mask = m->local == v->master ? v->synchronized
+    will_node_mask_t mask = m->local == v->master ? v->synchronized
         : v->policy == WILL_MEMBER_QUORUM ? m->admitted : v->reachable;
     if (m->local == v->master && v->policy == WILL_MEMBER_QUORUM) {
         // A replica may reject PREPARE while awaiting its announcement.
@@ -39,7 +39,7 @@ uint8_t will_member_participants(const will_member_t *m) {
 }
 
 bool will_member_ready(const will_member_t *m) {
-    uint8_t mask = will_member_participants(m);
+    will_node_mask_t mask = will_member_participants(m);
     if (!mask || !(mask & will_member_bit(m->view.master)))
         return false;
     if (m->view.policy == WILL_MEMBER_QUORUM)

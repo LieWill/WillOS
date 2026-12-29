@@ -6,15 +6,25 @@ menu "WillOS WCP"
         bool "Enable secure single-master transaction service"
         depends on WILL_WCP_ENABLE
         default n
+    config WILL_CLUSTER_NINE
+        bool "Experimental nine-member protocol profile (coordinated upgrade)"
+        depends on WILL_CLUSTER_ENABLE
+        default n
+        help
+            Enables node 9 and two-byte membership masks. All nodes must use
+            this profile and separately provisioned storage. With eight encrypted
+            peers per radio, size the ESP-NOW encrypted peer limit accordingly.
     config WILL_MASTER_ID
         int "Master node ID"
         depends on WILL_CLUSTER_ENABLE
-        range 1 8
+        range 1 9 if WILL_CLUSTER_NINE
+        range 1 8 if !WILL_CLUSTER_NINE
         default 1
     config WILL_ROSTER
         hex "Member mask (bit zero = node 1)"
         depends on WILL_CLUSTER_ENABLE
-        range 0x3 0xff
+        range 0x3 0x1ff if WILL_CLUSTER_NINE
+        range 0x3 0xff if !WILL_CLUSTER_NINE
         default 0x3
     config WILL_PAGE_SIZE
         int "Logical page size in bytes"
@@ -42,6 +52,13 @@ menu "WillOS WCP"
             Use the aligned address reported by will_mmu on all devices.
             Startup rejects any mismatch. The logical page size must equal
             the configured MMU page size, or 1, 2 or 4 MMU pages with PMA.
+    config WILL_WDSM_PEER_PAGES
+        bool "Experimental: leased P2P page custody (all nodes)"
+        depends on WILL_CLUSTER_ENABLE && !WILL_PSRAM_WINDOW
+        default n
+        help
+            Use a separately provisioned cluster and allocator store. Alloc/free
+            still use all-member transactions. No timeout reclaims an offline page.
     config WILL_MEMBER_QUORUM
         bool "Allow service with a synchronized majority including the leader"
         depends on WILL_CLUSTER_ENABLE

@@ -1,7 +1,7 @@
 #include "gaddr_internal.h"
 _Static_assert(WILL_TXN_RESOURCES <= WILL_PAGE_BITMAP_PAGES, "Free bitmap too small");
 
-will_status_t will_gaddr_query(const will_gaddr_space_t *space,
+will_status_t will_gaddr_anchor(const will_gaddr_space_t *space,
                                will_page_id_t page, will_page_entry_t *out) {
     if (!space || !out || page >= WILL_TXN_RESOURCES)
         return WILL_ERR_INVALID;
@@ -30,6 +30,19 @@ will_status_t will_gaddr_query(const will_gaddr_space_t *space,
         .state = state,
     };
     return WILL_OK;
+}
+
+void will_gaddr_route_hook(will_gaddr_space_t *s,
+    void (*fn)(void *, will_page_id_t, will_page_entry_t *), void *ctx) {
+    s->route = fn;
+    s->route_ctx = ctx;
+}
+
+will_status_t will_gaddr_query(const will_gaddr_space_t *s, will_page_id_t p,
+                               will_page_entry_t *e) {
+    will_status_t rc = will_gaddr_anchor(s, p, e);
+    if (rc == WILL_OK && s->route) s->route(s->route_ctx, p, e);
+    return rc;
 }
 
 will_status_t will_gaddr_free_bitmap(const will_gaddr_space_t *space,

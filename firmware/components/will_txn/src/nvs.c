@@ -91,7 +91,7 @@ static uint64_t store_time_us(void *ctx) {
     return esp_timer_get_time();
 }
 
-will_txn_t *will_txn_open_nvs(will_wcp_t *net, uint8_t master, uint8_t roster) {
+will_txn_t *will_txn_open_nvs(will_wcp_t *net, uint8_t master, will_node_mask_t roster) {
     txn_nvs_t *backend = calloc(1, sizeof(*backend));
     if (!backend)
         return NULL;

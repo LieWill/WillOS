@@ -37,6 +37,8 @@ struct will_gaddr_space {
     uint64_t now, queue_wait;
     uint8_t cursor;
     bool was_leader;
+    void (*route)(void *, will_page_id_t, will_page_entry_t *);
+    void *route_ctx;
     bool (*published)(void *, uint8_t, will_resource_t);
     void *publisher;
     bool (*reserve)(void *, uint8_t);

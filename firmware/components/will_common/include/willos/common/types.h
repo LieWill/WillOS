@@ -7,6 +7,20 @@
 /* Node zero is unassigned. Epoch zero denotes an unknown session.
  * Request IDs are scoped to their issuing node, epoch and service. */
 typedef uint8_t will_node_id_t;
+/* The 9-member build has a separate on-wire VIEW and storage layout. The
+ * default 8-member build retains byte masks, ABI and existing stores. */
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#endif
+#if defined(CONFIG_WILL_CLUSTER_NINE) && CONFIG_WILL_CLUSTER_NINE
+#define WILL_NODE_CAPACITY 9
+#define WILL_NODE_MASK_BYTES 2
+typedef uint16_t will_node_mask_t;
+#else
+#define WILL_NODE_CAPACITY 8
+#define WILL_NODE_MASK_BYTES 1
+typedef uint8_t will_node_mask_t;
+#endif
 typedef uint32_t will_request_id_t;
 typedef uint64_t will_epoch_t;
 typedef uint32_t will_version_t;

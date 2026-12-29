@@ -1,0 +1,11 @@
+# Explicit 16 KiB hardware MMU on ESP32-C61 8 MiB Flash.
+# Requires firmware/patches/esp-idf-v6.1.1-c61-mmu16.patch.
+# Keep existing will_code (64K) and add separate will_code16 storage.
+CONFIG_WILL_C61_MMU_16K=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../config/partitions/firmware/partitions-mmu16.csv"
+# CONFIG_WILL_CODE_FAULT is not set
+# CONFIG_WILL_PMA_WINDOW is not set
+# CONFIG_WILL_PMA_BUDDY is not set
+CONFIG_WILL_WCP_ENABLE=y
+CONFIG_WILL_CLUSTER_ENABLE=y

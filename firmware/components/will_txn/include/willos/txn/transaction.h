@@ -49,7 +49,8 @@ typedef enum {
     WILL_TXN_ABORTED
 } will_txn_state_t;
 typedef struct {
-    uint8_t master, roster;
+    uint8_t master;
+    will_node_mask_t roster;
     bool (*load)(void *, uint8_t *, size_t);
     bool (*save)(void *, const uint8_t *, size_t);
     void (*changed)(void *, const will_member_view_t *);
@@ -87,6 +88,14 @@ bool will_txn_set_policy(will_txn_t *, will_member_policy_t);
 
 /* Attach the address layout before the first view is installed. A bound
  * transaction service can only be attached again with the same layout. */
+/* One-way startup selection. Different custody modes have incompatible VIEW
+ * and persistent allocation layouts. Never toggle on a live directory. */
+bool will_txn_enable_peer_pages(will_txn_t *);
+/* Canonical committed allocation anchors, NOT physical token/owner hints.
+ * revision=sum(page generations), digest is diagnostic, not authentication. */
+bool will_txn_directory_digest(will_txn_t *,uint64_t *revision,uint64_t *digest);
+bool will_txn_request_directory_sync(will_txn_t *);
+bool will_txn_peer_pages(const will_txn_t *);
 bool will_txn_bind_layout(will_txn_t *, will_wcp_t *, uint64_t base,
                           uint32_t page_size);
 void will_txn_destroy(will_txn_t *);
@@ -109,7 +118,7 @@ bool will_txn_committed(const will_txn_t *, uint8_t requester, uint32_t id,
 uint64_t will_txn_deadline(const will_txn_t *);
 uint64_t will_txn_page_deadline(const will_txn_t *, will_page_id_t page);
 bool will_txn_has_pending(const will_txn_t *);
-uint8_t will_txn_participants(const will_txn_t *);
+will_node_mask_t will_txn_participants(const will_txn_t *);
 void will_txn_sync_stats(const will_txn_t *, will_member_stats_t *);
 uint64_t will_txn_service_deadline_ms(const will_txn_t *);
 uint64_t will_txn_saves(const will_txn_t *);

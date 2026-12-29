@@ -95,7 +95,7 @@ static void dispatch(will_gaddr_space_t *space, uint8_t peer,
     record->queued = false;
     space->queue_wait += elapsed;
     will_page_entry_t entry;
-    will_status_t status = will_gaddr_query(space, request.page, &entry);
+    will_status_t status = will_gaddr_anchor(space, request.page, &entry);
     if (status != WILL_OK) {
         decide(record, status);
         return;
@@ -375,7 +375,7 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
     if (!call)
         return WILL_ERR_BUSY;
     will_page_entry_t entry;
-    will_status_t status = will_gaddr_query(space, page, &entry);
+    will_status_t status = will_gaddr_anchor(space, page, &entry);
     if (status != WILL_OK)
         return status;
     if (entry.leader.term != expected->leader.term ||

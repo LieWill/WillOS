@@ -17,7 +17,8 @@ typedef struct {
     unsigned interval_ms, seconds;
     const char *ssid, *password;
     bool all_send, same_priority, link_only;
-    uint8_t master, roster;
+    uint8_t master;
+    will_node_mask_t roster;
 } bench_profile_t;
 bool bench_profile(bench_profile_t *);
 void bench_ip(const bench_profile_t *);

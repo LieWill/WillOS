@@ -3,7 +3,7 @@
 void net_lose_peer(will_wcp_t *w, peer_t *p) {
     ++w->progress;
     unsigned id = p->config.id;
-    p->status.online = p->status.clock_valid = false;
+    p->status.online = p->status.clock_valid = p->status.piggyback = false;
     p->challenge = 0;
     p->cancelled_sequence = 0;
     p->time_sent = 0;
@@ -76,6 +76,7 @@ void net_probe(will_wcp_t *w, uint64_t now, uint64_t interval) {
         /* Suppress only after outbound traffic. Inbound traffic alone
          * cannot show the remote peer that we are alive. */
         uint32_t offer = w->frame_limit > 250 ? 0x57430000u | w->frame_limit : 0;
+        if (offer && w->config.secure && w->config.piggyback) offer |= PIGGY_CAP;
         if (p->status.online && p->last_activity_tx &&
             now - p->status.seen_ms < interval &&
             now - p->last_activity_tx < interval) {

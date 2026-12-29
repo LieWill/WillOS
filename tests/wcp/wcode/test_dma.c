@@ -141,7 +141,7 @@ static will_status_t finish(void *c) {
     return WILL_OK;
 }
 static const will_code_pull_async_t async_pull={begin,finish};
-static const will_code_backend_t io={NULL,rd,wr,erase,map,unmap,1};
+static const will_code_backend_t io={NULL,rd,wr,erase,map,unmap,1,NULL,NULL};
 static will_code_page_t page;
 static const will_code_manifest_t manifest={.pages=&page,.count=1};
 static const will_code_write_options_t options={.write_quantum=1024,.bounce_bytes=1024,.preerase=true};

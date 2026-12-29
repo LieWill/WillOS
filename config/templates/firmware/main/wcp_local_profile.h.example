@@ -3,7 +3,8 @@ static const will_wcp_config_t local_wcp = {
     .local_id = 1, .frame_limit = 0, .peer_count = 1,
     .peers = {{ .id = 2, .mac = {0x02, 0, 0, 0, 0, 2} }},
 };
-/* Zero profile inherits the fixed 24/24 Mbps production default.
+/* A zero profile on C61 channel 6 with one peer selects HT40/150.
+ * For mixed peers, explicitly set both planes to WILL_NET_11G_24M.
  * To opt into a lower explicit rate, set BOTH profile.control.phy and
  * profile.data.phy to WILL_NET_11G_6M (or use the explicit Kconfig profile).
  * Fixed24 production uses callback-backed credit events; enable

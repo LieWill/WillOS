@@ -81,7 +81,7 @@ int main(void) {
     };
     SHA256(image, sizeof image, page.unit.sha256);
     const will_code_manifest_t manifest = {.pages = &page, .count = 1};
-    const will_code_backend_t io = {NULL, rd, wr, erase, map_rx, unmap, 1};
+    const will_code_backend_t io = {NULL, rd, wr, erase, map_rx, unmap, 1, NULL, NULL};
     const will_wcode_loader_config_t config = {.pull = pull, .planner = planner};
     const will_wcode_loader_config_t offline = {0};
     const will_code_pull_plan_t plan = {.batch = 4096};

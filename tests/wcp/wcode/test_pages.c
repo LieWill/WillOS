@@ -156,7 +156,7 @@ int main(void) {
         SHA256(image, P, pages[i].unit.sha256);
     }
     will_code_manifest_t m = {.pages = pages, .count = 20};
-    will_code_backend_t io = {NULL, rd, wr, erase, rx, off, 2};
+    will_code_backend_t io = {NULL, rd, wr, erase, rx, off, 2, NULL, NULL};
     assert(mmap((void *)B, P * 20, PROT_NONE,
                 MAP_ANONYMOUS | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1,
                 0) == (void *)B);

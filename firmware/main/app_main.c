@@ -123,6 +123,9 @@ static void run_wcp(void) {
 #if defined(CONFIG_WILL_NET_MULTI_RTO) && CONFIG_WILL_NET_MULTI_RTO
     config.multi_rto = true;
 #endif
+#if defined(CONFIG_WILL_NET_PIGGYBACK) && CONFIG_WILL_NET_PIGGYBACK
+    config.piggyback = true;
+#endif
     /* Keep the existing bounded control-first/FIFO and 4:2:1 P0/P1/P2
      * service policy. Extra ACK queue overtaking and P0-age guard remain
      * independent experiments, unless a deployment explicitly opts in. */
@@ -140,6 +143,9 @@ static void run_wcp(void) {
         .network = config,
 #if CONFIG_WILL_MEMBER_QUORUM
         .quorum = true,
+#endif
+#if CONFIG_WILL_WDSM_PEER_PAGES
+        .peer_pages = true,
 #endif
         .master = CONFIG_WILL_MASTER_ID,
         .roster = CONFIG_WILL_ROSTER,

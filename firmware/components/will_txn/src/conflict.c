@@ -82,6 +82,7 @@ bool txn_plan(will_txn_t *txn, uint8_t page, uint8_t owner, uint32_t generation,
         (bytes && !txn->participant.prepare))
         return false;
     if (old.owner && owner) {
+        if (will_txn_peer_pages(txn)) return false; /* no legacy move in token mode */
         if (!bytes || ownership == UINT32_MAX)
             return false;
         *next = (will_resource_t){owner, generation, ownership + 1, bytes};
