@@ -359,17 +359,16 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
         if (old.owner && next.owner) return false;
         if (p_locked(m,page) || (!old.owner && obj->ram.data)) return false;
         peer_retire_t *ret=p_retiring(m,page);
-        bool authorized=ret && ret->key.gen==old.generation &&
-            ret->key.target==old.owner && ret->key.bytes==old.bytes &&
-            ret->key.source_epoch==will_txn_view(m->txn)->epoch[ret->key.source] &&
-            ret->key.target_epoch==will_txn_view(m->txn)->epoch[old.owner] &&
-            ((old.owner==m->local && !obj->ram.data) ||
-             (ret->key.source==m->local && obj->state==FROZEN &&
-              matches(obj,ret->key.gen,ret->key.serial,ret->key.bytes)));
-        if (old.owner && !next.owner && !authorized && (obj->state==FROZEN ||
-            (old.owner==m->local && (obj->state!=VALID || !obj->ram.data ||
-              obj->generation!=old.generation || obj->ram.size!=old.bytes)) ||
-            (old.owner!=m->local && obj->ram.data))) return false;
+        if (old.owner && !next.owner) {
+            /* Requester must have frozen the current token. Any other copy vetoes. */
+            uint8_t requester=will_txn_preparing_requester(m->txn,sequence,page);
+            if (!requester || requester>WILL_WCP_MAX_NODES) return false;
+            if (requester==m->local) {
+                if (!ret || ret->key.gen!=old.generation || ret->key.source!=m->local ||
+                    ret->key.source_epoch!=will_wcp_epoch(m->net) || obj->state!=FROZEN ||
+                    !matches(obj,old.generation,ret->key.serial,old.bytes)) return false;
+            } else if (ret || obj->ram.data) return false;
+        }
         for (unsigned i=0;i<PEER_SLOTS;++i)
             if (m->peer->waits[i].key.id && m->peer->waits[i].key.page==page &&
                 m->peer->waits[i].sent) return false;
@@ -524,9 +523,8 @@ static void finish(void *ctx, uint32_t sequence, uint8_t page, will_resource_t e
                  x->page, (unsigned long)x->sequence, (unsigned long)entry.generation,
                  (unsigned long)entry.ownership, x->ready, obj->state);
 #endif
-    if (m->peer && entry.generation > m->peer->route[page].gen)
-        m->peer->route[page]=(peer_hint_t){entry.generation,entry.ownership,
-            (uint16_t)entry.bytes,entry.owner,entry.owner};
+    if (m->peer && entry.generation > m->peer->generation[page])
+        p_record(m->peer,page,entry.generation,entry.owner,entry.ownership);
     *x = (move_t){0};
     ownership_wake(m);
 }
@@ -1158,6 +1156,7 @@ will_status_t will_mem_alloc(will_wdsm_memory_t *m, uint32_t size, will_mem_ref_
     if (!m || !m->managed || !size || !out || !timeout || !done ||
         size > will_gaddr_page_size(m->directory))
         return WILL_ERR_INVALID;
+    if (m->peer) size = WILL_POOL_PAGE_BYTES;
     bool pending_local = false;
 #ifdef CONFIG_WILL_PMA_BUDDY
     unsigned available = 0;
@@ -1210,9 +1209,9 @@ static will_status_t lookup(will_wdsm_memory_t *m, will_mem_ref_t ref, will_page
         return WILL_ERR_INVALID;
     will_status_t status = will_gaddr_query(m->directory, *page, entry);
     if (status==WILL_ERR_OFFLINE && m->peer) {
-        peer_hint_t *r=&m->peer->route[*page];
+        peer_hint_t snapshot=p_route(m->peer,*page), *r=&snapshot;
         const will_member_view_t *v=will_txn_view(m->txn);
-        if (r->gen && r->gen==ref.generation && r->bytes) {
+        if (r->gen && r->gen==ref.generation && r->bytes && r->node<=WILL_WCP_MAX_NODES) {
             *entry=(will_page_entry_t){.owner=r->node,.generation=r->gen,.ownership=r->serial,
                 .bytes=r->bytes,.state=m->managed->objects[*page].state==FROZEN ?
                   WILL_PAGE_MIGRATING:WILL_PAGE_OWNED,.view=v->version,.leader=v->leader,
@@ -1291,8 +1290,7 @@ will_status_t will_mem_free(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16_t 
         status=will_gaddr_anchor(m->directory,page,&anchor);
         if (status!=WILL_OK) return status;
         if (p_locked(m,page)) return WILL_ERR_BUSY;
-        if (anchor.owner!=m->local) return p_free_away(m,page,&entry,&anchor,timeout,done,ctx);
-        entry=anchor;
+        return p_free_away(m,page,&entry,&anchor,timeout,done,ctx);
     }
     return will_gaddr_change(m->directory, page, WILL_ADDR_FREE, entry.bytes, &entry, timeout,
                              done, ctx);

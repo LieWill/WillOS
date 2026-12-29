@@ -1,8 +1,9 @@
 /* Faults are applied to actual serialized WCP frames. No ownership rules are
  * implemented by this harness: the production WCP/member/txn/WDSM run on all nine. */
 static struct {
-    bool active, random, separate, block_hintplane, skip_last, skip_once, captured;
+    bool active, random, separate, block_hintplane, block_taken_observers, skip_last, skip_once, captured;
     uint64_t ping_frames, grant_frames, grant_payload, grant_air, hint_frames, hint_air;
+    uint64_t frames, bytes, type_frames[256], type_bytes[256];
     unsigned cuts, cut_drops, forced, lost, delayed, dup, snapshots, transitions;
     unsigned cut, type, src, dst, capture_type;
     uint32_t rng, seed;
@@ -23,6 +24,7 @@ static bool nine_cut_link(unsigned src,unsigned dst) {
 }
 static bool nine_drop(const will_wcp_header_t *h,const uint8_t *data,size_t length) {
     if (!nf.active) return false;
+    ++nf.frames; nf.bytes += length; ++nf.type_frames[h->type]; nf.type_bytes[h->type] += length;
     if (h->type==WILL_WCP_HINT_SYNC || h->type==WILL_WCP_HINT_REPLY) {
         ++nf.hint_frames;nf.hint_air+=length;
         if(nf.block_hintplane){++nf.forced;return true;}
@@ -33,7 +35,7 @@ static bool nine_drop(const will_wcp_header_t *h,const uint8_t *data,size_t leng
         else {assert(h->length==60);++nf.grant_frames;nf.grant_payload+=h->length;nf.grant_air+=length;}
     }
     if (h->type==nf.capture_type && (!nf.cap_src || nf.cap_src==h->src) &&
-        (!nf.cap_dst || nf.cap_dst==h->dst)) {
+        (!nf.cap_dst || !h->dst || nf.cap_dst==h->dst)) {
         if (!nf.captured) {
             nf.cap_sequence=h->sequence; nf.cap_src=h->src; nf.cap_dst=h->dst;
             nf.cap_count=0; nf.cap_mask=0; nf.cap_total=h->count; nf.captured=true;
@@ -45,7 +47,7 @@ static bool nine_drop(const will_wcp_header_t *h,const uint8_t *data,size_t leng
             memcpy(p->data,data,length);nf.cap_mask|=UINT64_C(1)<<h->fragment;++nf.cap_count;
         }
     }
-    if (nine_cut_link(h->src,h->dst)) { ++nf.cut_drops; return true; }
+    if (h->dst && nine_cut_link(h->src,h->dst)) { ++nf.cut_drops; return true; }
     if (nf.type && h->type==nf.type && (!nf.src||nf.src==h->src) && (!nf.dst||nf.dst==h->dst)
         && (!nf.skip_last||h->fragment+1==h->count)) {
         ++nf.forced; if(nf.skip_once) nf.type=0; return true;

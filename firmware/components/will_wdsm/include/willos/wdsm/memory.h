@@ -26,6 +26,8 @@ typedef struct {
     uint32_t hint_checkpoint, hint_exchanges, hints_learned;
     uint64_t local_hint_digest, leader_hint_digest;
     uint16_t waiting, frozen, quarantined;
+    uint32_t beacons, keepalives, probes, queries, announcements, offline_events;
+    uint8_t alive; /* workers in ascending node order, excluding leader */
     bool online;
 } will_wdsm_peer_stats_t;
 bool will_mem_peer_online(const will_wdsm_memory_t *);

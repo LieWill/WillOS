@@ -70,15 +70,16 @@ static void decide(page_request_t *request, will_status_t status) {
     request->reply = true;
 }
 
-static bool allowed(will_addr_op_t op, uint32_t bytes,
+static bool allowed(const will_gaddr_space_t *space, will_addr_op_t op, uint32_t bytes,
                     const will_page_entry_t *entry, uint8_t peer) {
+    if (will_txn_peer_pages(space->txn) && (bytes != 4096 || op == WILL_ADDR_MOVE)) return false;
     if (op == WILL_ADDR_ALLOC)
         return entry->state == WILL_PAGE_FREE;
     if (entry->state != WILL_PAGE_ALLOCATED || entry->bytes != bytes)
         return false;
     if (op == WILL_ADDR_MOVE)
         return bytes && entry->owner != peer;
-    return op == WILL_ADDR_FREE && entry->owner == peer;
+    return op == WILL_ADDR_FREE && (entry->owner == peer || will_txn_peer_pages(space->txn));
 }
 
 static void enqueue(will_gaddr_space_t *space, will_node_id_t peer,
@@ -109,7 +110,7 @@ static void dispatch(will_gaddr_space_t *space, uint8_t peer,
         decide(record, WILL_ERR_BUSY);
         return;
     }
-    if (!allowed(request.op, request.bytes, &entry, peer) ||
+    if (!allowed(space, request.op, request.bytes, &entry, peer) ||
         request.bytes > space->page_size) {
         decide(record, WILL_ERR_REJECTED);
         return;
@@ -385,7 +386,7 @@ will_status_t will_gaddr_change(will_gaddr_space_t *space, will_page_id_t page,
         entry.generation != expected->generation ||
         entry.ownership != expected->ownership)
         return WILL_ERR_STALE;
-    if (!allowed(op, bytes, &entry, space->local))
+    if (!allowed(space, op, bytes, &entry, space->local))
         return WILL_ERR_REJECTED;
     page_request_t request = {
         .source_epoch = will_wcp_epoch(space->net),

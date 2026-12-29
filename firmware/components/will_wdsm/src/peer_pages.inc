@@ -1,5 +1,5 @@
 /* Included by ownership.c: the only access to object_t and the page pool is on
- * the network owner task. All protocol messages are authenticated WCP unicast.
+ * the network owner task. WCP authenticates both unicast and broadcast.
  * The allocation directory names an immutable home, never a grant to recreate
  * bytes. Only a committed allocation or a matching received token publishes. */
 static uint64_t p_after(uint64_t now, uint64_t delta) {
@@ -38,7 +38,7 @@ static bool p_key(const will_wcp_message_t *msg,peer_key_t *k) {
         .id=msg->transaction};
     return will_txn_page_valid(k->page) && k->gen && k->serial && k->source!=k->target &&
         k->source && k->source<=WILL_WCP_MAX_NODES && k->target && k->target<=WILL_WCP_MAX_NODES &&
-        k->bytes && k->bytes<=WILL_POOL_PAGE_BYTES && k->source_epoch && k->target_epoch;
+        k->bytes==WILL_POOL_PAGE_BYTES && k->source_epoch && k->target_epoch;
 }
 static bool p_same(const peer_key_t *a,const peer_key_t *b) {
     return a->page==b->page && a->source==b->source && a->target==b->target &&
@@ -48,31 +48,32 @@ static bool p_same(const peer_key_t *a,const peer_key_t *b) {
 static uint32_t p_id(peer_pages_t *p) { return p->nonce==UINT32_MAX ? 0 : ++p->nonce; }
 static void p_overlay(void *ctx,will_page_id_t page,will_page_entry_t *e) {
     will_wdsm_memory_t *m=ctx;
-    peer_hint_t *r=&m->peer->route[page];
-    if (e->generation>r->gen || (!r->node && !r->gen && e->bytes)) {
-        *r=(peer_hint_t){e->generation,e->ownership,(uint16_t)e->bytes,e->owner,e->owner};
+    peer_pages_t *p=m->peer;
+    if (e->generation>p->generation[page])
+        p_record(p,page,e->generation,e->owner,e->ownership);
+    peer_hint_t r=p_route(p,page);
+    if (e->state!=WILL_PAGE_OWNED || !e->bytes || r.gen!=e->generation || r.bytes!=e->bytes) return;
+    if (r.node>WILL_WCP_MAX_NODES) {
+        e->state=WILL_PAGE_MIGRATING;
+        return;
     }
-    if (e->state!=WILL_PAGE_OWNED || !e->bytes || r->gen!=e->generation ||
-        r->home!=e->owner || r->bytes!=e->bytes) return;
-    e->owner=r->node; e->ownership=r->serial;
+    e->owner=r.node; e->ownership=r.serial;
     if (m->managed->objects[page].state==FROZEN) e->state=WILL_PAGE_MIGRATING;
 }
-/* Fresh directory entries bootstrap the route. A stale VIEW can never lower a
- * custody serial. Cached allocation identity remains available offline. */
-static peer_hint_t *p_hint(will_wdsm_memory_t *m,unsigned page) {
+static peer_hint_t p_hint(will_wdsm_memory_t *m,unsigned page) {
     will_page_entry_t e;
-    if (will_gaddr_anchor(m->directory,page,&e)==WILL_OK)
-        p_overlay(m,page,&e);
-    peer_hint_t *r=&m->peer->route[page];
+    if (will_gaddr_anchor(m->directory,page,&e)==WILL_OK) p_overlay(m,page,&e);
+    peer_hint_t r=p_route(m->peer,page);
     const peer_key_t *o=m->peer->observations+page;
-    if(o->id && r->gen==o->gen && r->bytes==o->bytes && o->target!=m->local &&
-       o->serial<UINT32_MAX && r->serial<o->serial+1 && !m->managed->objects[page].ram.data) {
+    if(o->id && r.gen==o->gen && r.bytes==o->bytes && o->target!=m->local &&
+       o->serial<UINT32_MAX && will_peer_serial_order(r.serial,o->serial+1)==1 &&
+       r.node!=P_CONFLICT && !m->managed->objects[page].ram.data) {
         bool sent=false;
         for(unsigned i=0;i<PEER_SLOTS;++i)
             if(m->peer->waits[i].sent && m->peer->waits[i].key.page==page) sent=true;
-        if(!sent){r->node=o->target;r->serial=o->serial+1;}
+        if(!sent) p_record(m->peer,page,r.gen,o->target,o->serial+1);
     }
-    return r;
+    return p_route(m->peer,page);
 }
 static bool p_live_object(will_wdsm_memory_t *m,unsigned page,uint32_t gen) {
     object_t *o=&m->managed->objects[page];
@@ -85,6 +86,17 @@ static will_wcp_status_t p_send(will_wdsm_memory_t *m,uint8_t dst,will_wcp_type_
     return will_wcp_send_prefixed(m->net,dst,type,b,n,payload,bytes,&opt,NULL,NULL,NULL);
 }
 #include "peer_hints.inc"
+static uint8_t p_worker(unsigned leader,unsigned node) {
+    return node==leader ? 0 : (uint8_t)(1u<<(node-1-(node>leader)));
+}
+static uint64_t p_idle(const will_wdsm_memory_t *m,uint64_t now) {
+    return p_after(now,PEER_IDLE_MS+((will_wcp_epoch(m->net)^now^(m->local*7919u))%(PEER_JITTER_MS+1)));
+}
+static void p_keep_done(will_wcp_status_t status,void *ctx) {
+    will_wdsm_memory_t *m=ctx;
+    m->peer->keep_ticket=0;
+    if(status!=WILL_WCP_OK) m->peer->keep_due=p_after(memory_now(m),PEER_RETRY_MS);
+}
 static bool p_lease_rx(will_wdsm_memory_t *m,const will_wcp_message_t *msg) {
     if ((msg->length!=16 && msg->length!=60) || !msg->transaction ||
         will_txn_storage_failed(m->txn)) return false;
@@ -92,29 +104,32 @@ static bool p_lease_rx(will_wdsm_memory_t *m,const will_wcp_message_t *msg) {
     const will_member_view_t *v=will_txn_view(m->txn);
     uint8_t leader=v->leader.leader_id;
     uint64_t epoch=will_read_le(b+8,8),now=memory_now(m);
-    if (!v->version || b[1]!=3 || b[2]!=leader || b[3] ||
+    if (!v->version || b[1]!=4 || b[2]!=leader ||
         will_read_le(b+4,4)!=v->leader.term || !p_session(m,leader,epoch) ||
         !p_session(m,msg->peer,v->epoch[msg->peer])) return false;
     peer_pages_t *p=m->peer;
-    if (!b[0] && msg->length==16 && p->leader==leader && p->term==v->leader.term &&
-        p->leader_epoch==epoch && m->local==leader && (v->synchronized & will_member_bit(msg->peer))) {
-        uint64_t rev,sum;
-        if (p->lease_sequence==UINT32_MAX || !will_txn_directory_digest(m->txn,&rev,&sum)) return false;
-        p_hprune(m,rev);
-        uint8_t ack[60]; memcpy(ack,b,16); ack[0]=1;
-        will_write_le(ack+16,++p->lease_sequence,4); will_write_le(ack+20,v->version,4);
-        will_write_le(ack+24,rev,8); will_write_le(ack+32,sum,8); will_write_le(ack+40,now,8);
-        will_write_le(ack+48,p->hint_revision,4);will_write_le(ack+52,p->hint_digest,8);
-        return p_send(m,msg->peer,WILL_WCP_PAGE_LEASE,msg->transaction,ack,sizeof(ack),NULL,0)==WILL_WCP_OK;
+    if (p->leader!=leader || p->term!=v->leader.term || p->leader_epoch!=epoch) return false;
+    if (msg->length==16) {
+        if (b[3]) return false;
+        if (!b[0]) return m->local==leader;
+        if (b[0]!=2 || msg->peer!=leader) return false;
+        p->keep_due=now;
+        ownership_wake(m);
+        return true;
     }
-    if (b[0]!=1 || msg->length!=60 || msg->peer!=leader || m->local==leader ||
-        p->challenge!=msg->transaction || p->leader!=leader || p->term!=v->leader.term ||
-        p->leader_epoch!=epoch || now>=p_after(p->probe_issued,PEER_TTL_MS)) return false;
-    /* Count from challenge send, not arrival: delayed or replayed grants do
-     * not extend an old lease. No leader RPC is issued by acquire(). */
+    if (b[0]!=1 || msg->peer!=leader || m->local==leader) return false;
     uint32_t seq=will_read_le(b+16,4), view=will_read_le(b+20,4);
-    if (!seq || seq<=p->observed_sequence || !view || view<v->version) return false;
+    if (!seq || seq!=msg->transaction || seq<=p->observed_sequence || !view || view<v->version) return false;
     p->observed_sequence=seq; p->stats.heartbeat_sequence=seq;
+    p->stats.alive=b[3];
+    if (!(b[3]&p_worker(leader,m->local))) {
+        if (p->until && now>=p->repair_after && will_txn_request_directory_sync(m->txn))
+            p->repair_after=p_after(now,PEER_TTL_MS);
+        p->until=0;
+        p->keep_due=now;
+        ownership_wake(m);
+        return true;
+    }
     p->stats.leader_diagnostic_ms=will_read_le(b+40,8); /* not used to compare node clocks */
     uint64_t rev=will_read_le(b+24,8),sum=will_read_le(b+32,8),local_rev=UINT64_MAX,local_sum=0;
     p->stats.directory_revision=rev;p->stats.directory_digest=sum;
@@ -125,8 +140,9 @@ static bool p_lease_rx(will_wdsm_memory_t *m,const will_wcp_message_t *msg) {
     if(hr<p->stats.hint_checkpoint) return false; /* checkpoint scoped to this leader boot+term */
     p->stats.hint_checkpoint=hr;p->hint_leader_digest=hd;
     bool want=hd!=p->hint_digest && p->stats.directory_matches;
-    if (want && !p->hints_needed) {p->hint_deadline=p_after(now,100+(m->local*19));p->hint_flood_round=0;}
-    p->hints_needed=want;
+    bool consecutive=want && p->hint_mismatch; p->hint_mismatch=want;
+    if (consecutive && !p->hints_needed) {p->hint_deadline=p_after(now,100+((epoch^now^(m->local*7919u))%201));p->hint_flood_round=0;}
+    p->hints_needed=consecutive;
     if (!want && p->stats.directory_matches && hd==p->hint_digest) {
         memset(p->outgoing,0,sizeof(p->outgoing));p->hint_ticket=0;
     }
@@ -140,7 +156,7 @@ static bool p_lease_rx(will_wdsm_memory_t *m,const will_wcp_message_t *msg) {
         }
         p->mismatch_seen=true;p->mismatch_rev=rev;p->mismatch_digest=sum;
     } else p->mismatch_seen=false;
-    p->until=p_after(p->probe_issued,PEER_TTL_MS); p->challenge=0; ++p->stats.grants;
+    p->until=p_after(now,PEER_TTL_MS); ++p->stats.grants;
     ownership_wake(m);
     return true;
 }
@@ -149,30 +165,75 @@ static void p_lease_poll(will_wdsm_memory_t *m,uint64_t now) {
     const will_member_view_t *v=will_txn_view(m->txn);
     uint8_t id=v->leader.leader_id;
     if (p->leader!=id || p->term!=v->leader.term || p->leader_epoch!=v->epoch[id]) {
-        p->until=p->challenge=0; p->probe_due=0;p->lease_sequence=p->observed_sequence=0;
+        p->until=p->keep_due=0; p->probe_due=0; p->probed=0;p->lease_sequence=p->observed_sequence=0;
         p->stats.heartbeat_sequence=0;p->stats.hint_checkpoint=p->hint_ticket=0;
         p->hints_needed=false;p->hint_revision=m->local==id?1:0;p->hint_leader_digest=0;
         memcpy(p->outgoing,p->direct,sizeof(p->outgoing));
         p->stats.directory_matches=p->mismatch_seen=false;p->repair_after=0;
         p->leader=id; p->term=v->leader.term; p->leader_epoch=v->epoch[id];
     }
-    if (id==m->local || now<p->probe_due) return;
+    if (!id || !v->version || !p_session(m,id,p->leader_epoch)) {
+        p->keep_due=p->probe_due=0;
+        return;
+    }
+    uint8_t b[60]={0,4,id};
+    will_write_le(b+4,p->term,4); will_write_le(b+8,p->leader_epoch,8);
+    if (id!=m->local) {
+        if (!p->keep_due) p->keep_due=p_idle(m,now);
+        if (now<p->keep_due || p->keep_ticket || !p_id(p)) return;
+        const will_wcp_options_t opt={WILL_WCP_P0,true,p->nonce};
+        p->keep_due=p_after(now,PEER_RETRY_MS);
+        if (will_wcp_send(m->net,id,WILL_WCP_PAGE_LEASE,b,16,&opt,p_keep_done,m,
+                          &p->keep_ticket)==WILL_WCP_OK) {
+            ++p->stats.keepalives;
+            p->keep_due=p_idle(m,now);
+        }
+        return;
+    }
+    if (now<p->probe_due) return;
     p->probe_due=p_after(now,PEER_PROBE_MS);
-    if (p->challenge && now<p_after(p->probe_issued,PEER_TTL_MS)) {
-        uint64_t expires=p_after(p->probe_issued,PEER_TTL_MS);
-        if (expires<p->probe_due) p->probe_due=expires;
-        return; /* do not invalidate a valid, slower-than-250ms response */
+    uint64_t rev,sum;
+    if (p->lease_sequence==UINT32_MAX || !will_txn_directory_digest(m->txn,&rev,&sum)) return;
+    p_hprune(m,rev);
+    uint8_t alive=0;
+    for (unsigned n=1;n<=WILL_WCP_MAX_NODES;++n) {
+        will_node_mask_t bit=will_member_bit(n);
+        if (n==id || !(v->roster&bit)) continue;
+        uint64_t last=0;
+        bool seen=will_wcp_last_rx(m->net,n,&last);
+        uint64_t age=now>=last ? now-last : 0;
+        if (seen && age<PEER_SUSPECT_MS) p->probed&=~bit;
+        else if (now>=p->next_probe[n] && p_id(p)) {
+            b[0]=2;
+            if (p_send(m,n,WILL_WCP_PAGE_LEASE,p->nonce,b,16,NULL,0)==WILL_WCP_OK) {
+                p->probed|=bit; ++p->stats.probes;
+                p->next_probe[n]=p_after(now,PEER_SUSPECT_MS);
+            }
+        }
+        if (seen && (age<PEER_OFFLINE_MS || !(p->probed&bit)) &&
+            (v->synchronized&bit)) alive|=p_worker(id,n);
     }
-    if (!v->version || !p_session(m,id,p->leader_epoch) || !p_id(p)) return;
-    uint8_t b[16]={0,3,id}; will_write_le(b+4,p->term,4); will_write_le(b+8,p->leader_epoch,8);
-    if (p_send(m,id,WILL_WCP_PAGE_LEASE,p->nonce,b,16,NULL,0)==WILL_WCP_OK) {
-        p->probe_issued=now; p->challenge=p->nonce;
-    }
+    p->stats.offline_events+=__builtin_popcount(p->stats.alive & ~alive);
+    p->stats.alive=alive;
+    b[0]=1; b[3]=alive;
+    will_write_le(b+16,++p->lease_sequence,4);will_write_le(b+20,v->version,4);
+    will_write_le(b+24,rev,8);will_write_le(b+32,sum,8);will_write_le(b+40,now,8);
+    will_write_le(b+48,p->hint_revision,4);will_write_le(b+52,p->hint_digest,8);
+    if (will_wcp_broadcast(m->net,WILL_WCP_PAGE_LEASE,p->lease_sequence,b,sizeof(b))==WILL_WCP_OK)
+        ++p->stats.beacons;
+    else p->probe_due=p_after(now,PEER_RETRY_MS);
 }
 static void p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
     const peer_key_t *k=&s->key;
     s->retry=p_after(now,(uint64_t)PEER_RETRY_MS<<s->attempts);
     if (!p_online(m) || !p_session(m,k->target,k->target_epoch)) return;
+    if (s->attempts) {
+        uint8_t query[PEER_H]; p_body(query,k);
+        if (p_send(m,k->target,WILL_WCP_P2P_TAKEN_QUERY,k->id,query,sizeof(query),NULL,0)==WILL_WCP_OK)
+            ++m->peer->stats.queries;
+        if (s->attempts<4) ++s->attempts;
+        return;
+    }
     object_t *o=&m->managed->objects[k->page];
     if (o->state!=FROZEN || !matches(o,k->gen,k->serial,k->bytes)) return;
     uint8_t b[PEER_H+4]; p_body(b,k); will_write_le(b+PEER_H,s->crc,4);
@@ -192,6 +253,15 @@ static void p_ack(will_wdsm_memory_t *m,peer_ack_t *a,uint64_t now) {
     const peer_key_t *k=&a->key;
     if (!p_session(m,k->source,k->source_epoch)) return;
     uint8_t b[PEER_H]; p_body(b,k);
+    if (!a->announced) {
+        if (will_wcp_broadcast(m->net,WILL_WCP_P2P_TAKEN,k->id,b,sizeof(b))==WILL_WCP_OK) {
+            a->announced=true;
+            a->retry=UINT64_MAX;
+            ++m->peer->stats.announcements;
+            m->peer->keep_due=p_idle(m,now);
+        }
+        return;
+    }
     const will_wcp_options_t opt={WILL_WCP_P0,true,k->id};
     will_wcp_send(m->net,k->source,WILL_WCP_P2P_TAKEN,b,sizeof(b),&opt,p_ack_done,a,&a->ticket);
 }
@@ -225,7 +295,7 @@ static peer_evidence_t *p_evidence(peer_pages_t *p,const peer_key_t *k,bool crea
     }
     return NULL;
 }
-static bool p_retire_rx(will_wdsm_memory_t *,const peer_key_t *);
+
 static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
     will_wdsm_memory_t *m=ctx; peer_pages_t *p=m->peer;
     if (!p || m->managed->stopping || !will_wcp_secure(net)) return false;
@@ -234,13 +304,27 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
     peer_key_t k;
     if (!p_key(msg,&k) || !p_session(m,k.source,k.source_epoch) ||
         !p_session(m,k.target,k.target_epoch)) return false;
+    if (msg->type==WILL_WCP_P2P_TAKEN && m->local!=k.source) {
+        if (msg->peer!=k.target || msg->length!=PEER_H || m->local==k.target) return false;
+        return p_hmerge(m,&k,false);
+    }
     bool to_source=msg->type==WILL_WCP_P2P_ACQUIRE || msg->type==WILL_WCP_P2P_TAKEN ||
                    msg->type==WILL_WCP_P2P_LOCATE;
     if (m->local!=(to_source?k.source:k.target) || msg->peer!=(to_source?k.target:k.source))
         return false;
     const uint64_t now=memory_now(m);
-    peer_hint_t *r=p_hint(m,k.page); object_t *o=&m->managed->objects[k.page];
+    peer_hint_t route=p_hint(m,k.page), *r=&route; object_t *o=&m->managed->objects[k.page];
     if (p->quarantine[k.page/32] & (UINT32_C(1)<<(k.page%32))) return false;
+    if (msg->type==WILL_WCP_P2P_TAKEN_QUERY) {
+        if (msg->length!=PEER_H) return false;
+        for (unsigned i=0;i<PEER_RECEIPTS;++i) {
+            peer_ack_t *a=p->acks+i;
+            if (p_same(&a->key,&k)) { p_ack(m,a,now); return true; }
+        }
+        for (unsigned i=0;i<PEER_SLOTS;++i)
+            if (p_same(&p->waits[i].key,&k)) p->waits[i].retry=now;
+        return true;
+    }
     if (msg->type==WILL_WCP_P2P_LOCATE) {
         /* A location query is not ACQUIRE. It never freezes, copies or
          * creates a page. Only the current live holder can prove a *newer*
@@ -262,7 +346,7 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             /* Impossible with honest crash-stop participants. Do not choose a
              * winner if this invariant is ever violated. Never auto-unfreeze. */
             p->quarantine[k.page/32]|=UINT32_C(1)<<(k.page%32);
-            if (o->state==VALID) {o->state=FROZEN;will_page_pool_freeze(&m->managed->pool,k.page);}
+            p_hquarantine(m,k.page);
             ownership_wake(m); return false;
         }
         if (serial>ev->proved) {
@@ -274,23 +358,24 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
                 w->key.target_epoch!=k.target_epoch || k.serial!=w->key.serial ||
                 serial<=k.serial || serial<r->serial || o->ram.data) continue;
             if (++w->redirects>2*WILL_WCP_MAX_NODES) { p_drop(m,w,WILL_ERR_BUSY); return true; }
-            r->node=k.source; r->serial=serial; w->sent=false; w->key.source=k.source;
+            p_record(p,k.page,k.gen,k.source,serial); w->sent=false; w->key.source=k.source;
             w->key.serial=serial; w->key.source_epoch=0;
             w->seek_due=p_after(now,3*PEER_RETRY_MS); w->retry=now; ++p->stats.redirects;
             ownership_wake(m); return true;
         }
         return true;
     }
-    if (msg->type==WILL_WCP_P2P_RETIRE)
-        return msg->length==PEER_H && p_online(m) && p_retire_rx(m,&k);
     if (msg->type==WILL_WCP_P2P_TAKEN) {
-        if (msg->length!=PEER_H) return false;
+        /* A queued pre-partition receipt cannot establish boot freshness.
+         * Reject while disconnected; query again after a new leader lease. */
+        if (msg->length!=PEER_H || !p_online(m)) return false;
         for (unsigned i=0;i<PEER_SLOTS;++i) {
             peer_send_t *s=p->sends+i;
             if (!s->key.id || !p_same(&s->key,&k)) continue;
             if (o->state!=FROZEN || !matches(o,k.gen,k.serial,k.bytes)) return false;
             release_extent(m->managed,k.page,&o->ram); *o=(object_t){0};
-            r->serial=k.serial+1; r->node=k.target; p_hmerge(m,&k,true); *s=(peer_send_t){0};
+            if (r->serial<=k.serial) { p_record(p,k.page,k.gen,k.target,k.serial+1); }
+            p_hmerge(m,&k,true); *s=(peer_send_t){0};
             ++p->stats.taken; ++m->managed->stats.migration_count;
             ownership_wake(m); break;
         }
@@ -304,7 +389,15 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             if (q->key.id && p_same(&q->key,&k)) { p_ack(m,q,now); return true; }
             if (!q->key.id) a=q;
         }
-        if (!p_online(m) || !a || r->gen!=k.gen || r->bytes!=k.bytes ||
+        if (!a) {
+            /* Never overwrite an unconfirmed receipt. Drain one reliably. */
+            for (unsigned i=0;i<PEER_RECEIPTS;++i)
+                if (p->acks[i].announced && !p->acks[i].ticket) {
+                    p_ack(m,p->acks+i,now); break;
+                }
+            return false;
+        }
+        if (!p_online(m) || r->gen!=k.gen || r->bytes!=k.bytes ||
             r->serial>k.serial || o->ram.data || move_by_page(m->managed,k.page)) return false;
         for (unsigned i=0;i<PEER_SLOTS;++i) {
             peer_wait_t *w=p->waits+i;
@@ -314,7 +407,7 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             memcpy(w->stage,bytes,k.bytes);
             *o=(object_t){.ram={w->stage,k.bytes},.state=VALID,.generation=k.gen,.ownership=k.serial+1};
             will_page_pool_publish(&m->managed->pool,k.page);
-            r->node=m->local; r->serial=k.serial+1; p_hmerge(m,&k,true);
+            p_record(p,k.page,k.gen,m->local,k.serial+1); p_hmerge(m,&k,true);
             *a=(peer_ack_t){.key=k}; peer_wait_t done=*w; *w=(peer_wait_t){0};
             ++p->stats.published; ++m->managed->stats.migration_batches;
             m->managed->stats.migration_bytes+=k.bytes;
@@ -336,7 +429,8 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             peer_wait_t *w=p->waits+i;
             if (!w->sent || !p_same(&w->key,&k)) continue;
             if (++w->redirects>2*WILL_WCP_MAX_NODES) { p_drop(m,w,WILL_ERR_BUSY); return true; }
-            r->node=node; r->serial=ver; w->seek_due=p_after(now,3*PEER_RETRY_MS);
+            if (ver<r->serial || will_peer_serial_order(k.serial,ver)!=1) return false;
+            p_record(p,k.page,k.gen,node,ver); w->seek_due=p_after(now,3*PEER_RETRY_MS);
             w->sent=false; w->key.source=node; w->key.serial=ver;
             w->key.source_epoch=0; w->retry=now; ++p->stats.redirects; ownership_wake(m);
             return true;
@@ -349,7 +443,7 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
         peer_send_t *q=p->sends+i;
         if (q->key.id && q->key.page==k.page) {
             if (!p_same(&q->key,&k)) return false;
-            if (now>=q->retry) p_data(m,q,now);
+            if (now>=q->retry || q->attempts>=2) { q->attempts=0; p_data(m,q,now); }
             return true;
         }
         if (!q->key.id) s=q;
@@ -357,6 +451,14 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
     if (r->serial>k.serial) {
         uint8_t b[PEER_H+5]; p_body(b,&k); b[PEER_H]=r->node; will_write_le(b+PEER_H+1,r->serial,4);
         return p_send(m,k.target,WILL_WCP_P2P_REDIRECT,k.id,b,sizeof(b),NULL,0)==WILL_WCP_OK;
+    }
+    /* A new ACQUIRE by the old source for this same page requires
+     * reserving its local extent, proving the old copy was released. */
+    for (unsigned i=0;i<PEER_RECEIPTS;++i) {
+        peer_ack_t *a=p->acks+i;
+        if (!a->ticket && a->announced && a->key.page==k.page && a->key.source==k.target &&
+            a->key.gen==k.gen && a->key.serial<k.serial && a->key.source_epoch==k.target_epoch)
+            *a=(peer_ack_t){0};
     }
     if (p_locked(m,k.page) || p_retiring(m,k.page) || !s || r->node!=m->local || r->serial!=k.serial || o->state!=VALID ||
         !matches(o,k.gen,k.serial,k.bytes) || move_by_page(m->managed,k.page) ||
@@ -372,6 +474,11 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
 
 static void p_seek(will_wdsm_memory_t *m,peer_wait_t *w,peer_hint_t *r,uint64_t now) {
     if (now<w->seek_due || !r->node || !r->bytes) return;
+    if (w->probe_cursor>=WILL_WCP_MAX_NODES) {
+        w->probe_cursor=0;
+        w->seek_due=p_after(now,PEER_TTL_MS);
+        return;
+    }
     w->seek_due=p_after(now,PEER_RETRY_MS);
     const will_member_view_t *v=will_txn_view(m->txn);
     for (unsigned i=0;i<WILL_WCP_MAX_NODES;++i) {
@@ -402,11 +509,12 @@ static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
     if (now<w->retry) return;
     w->retry=p_after(now,PEER_RETRY_MS);
     if (!p_online(m)) return;
-    peer_key_t *k=&w->key; peer_hint_t *r=p_hint(m,k->page);
+    peer_key_t *k=&w->key; peer_hint_t route=p_hint(m,k->page), *r=&route;
     if (r->gen && r->gen!=k->gen) { p_drop(m,w,WILL_ERR_STALE); return; }
     if (!r->node || !r->bytes) return;
     if (!w->sent && r->serial==UINT32_MAX) {p_drop(m,w,WILL_ERR_NO_SPACE);return;}
     p_seek(m,w,r,now);
+    if (r->node>WILL_WCP_MAX_NODES) { k->serial=r->serial; return; }
     if (!w->sent) {
         k->source=r->node; k->serial=r->serial; k->bytes=r->bytes;
         k->source_epoch=will_txn_view(m->txn)->epoch[k->source];
@@ -428,6 +536,18 @@ static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
         return;
     }
     if (!w->stage) {
+        /* Reserve receipt capacity before asking another owner to freeze.
+         * Every staged wait consumes one of the remaining receipt slots. */
+        unsigned used=0;
+        for (unsigned i=0;i<PEER_RECEIPTS;++i) used+=!!m->peer->acks[i].key.id;
+        for (unsigned i=0;i<PEER_SLOTS;++i) used+=!!m->peer->waits[i].stage;
+        if (used>=PEER_RECEIPTS) {
+            for (unsigned i=0;i<PEER_RECEIPTS;++i) {
+                peer_ack_t *a=m->peer->acks+i;
+                if (a->announced && !a->ticket) {p_ack(m,a,now);break;}
+            }
+            return;
+        }
         if (move_by_page(m->managed,k->page)) return;
         w->stage=will_page_pool_reserve(&m->managed->pool,k->page);
         if (!w->stage) return;
@@ -444,7 +564,7 @@ static will_status_t p_acquire(will_wdsm_memory_t *m,will_mem_ref_t ref,uint16_t
     if (!done || !ms || !ref.generation || !will_gaddr_locate(m->directory,ref.address,&page,&off) ||
         off || UINT64_MAX-now<ms) return WILL_ERR_INVALID;
     if (m->peer->quarantine[page/32]&(UINT32_C(1)<<(page%32))) return WILL_ERR_REJECTED;
-    peer_hint_t *r=p_hint(m,page); peer_wait_t *free_slot=NULL;
+    peer_hint_t route=p_hint(m,page), *r=&route; peer_wait_t *free_slot=NULL;
     if (r->gen && r->gen!=ref.generation) return WILL_ERR_STALE;
     if (r->node==m->local && p_live_object(m,page,ref.generation)) {
         if (p_locked(m,page) || m->managed->objects[page].state!=VALID || (m->managed->pinned &&
@@ -470,11 +590,11 @@ static void p_poll(will_wdsm_memory_t *m,uint64_t now) {
     p_retire_poll(m,now);
     for (unsigned i=0;i<PEER_RECEIPTS;++i) {
         peer_ack_t *a=p->acks+i;
-        if (a->key.id && !a->ticket && now>=a->retry) {
+        if (a->key.id && !a->ticket) {
             /* A new source incarnation cannot retain or accept this receipt. */
             uint64_t seen=will_txn_view(m->txn)->epoch[a->key.source];
             if (seen && seen!=a->key.source_epoch) *a=(peer_ack_t){0};
-            else p_ack(m,a,now);
+            else if (now>=a->retry) p_ack(m,a,now);
         }
     }
     for (unsigned i=0;i<PEER_SLOTS;++i) {
@@ -486,7 +606,9 @@ static void p_poll(will_wdsm_memory_t *m,uint64_t now) {
 }
 static uint64_t p_due(const will_wdsm_memory_t *m) {
     const peer_pages_t *p=m->peer;
-    uint64_t due=m->local==memory_leader(m)?UINT64_MAX:p->probe_due;
+    uint64_t due=m->local==memory_leader(m)?p->probe_due:
+        (p->keep_ticket?UINT64_MAX:p->keep_due);
+    if (!due) due=UINT64_MAX;
     if(p->hints_needed && p->hint_deadline<due)due=p->hint_deadline;
     for (unsigned i=0;i<PEER_SLOTS;++i) {
         const peer_retire_t *f=p->retires+i;
@@ -520,8 +642,8 @@ bool will_wdsm_peer_stats(const will_wdsm_memory_t *m,will_wdsm_peer_stats_t *ou
         out->quarantined+=__builtin_popcount(m->peer->quarantine[i]);
     return true;
 }
-static const will_wcp_type_t p_types[]={WILL_WCP_PAGE_LEASE,WILL_WCP_P2P_ACQUIRE,
-    WILL_WCP_P2P_TRANSFER,WILL_WCP_P2P_TAKEN,WILL_WCP_P2P_REDIRECT,WILL_WCP_P2P_RETIRE,WILL_WCP_P2P_LOCATE,WILL_WCP_P2P_LOCATION,WILL_WCP_HINT_SYNC,WILL_WCP_HINT_REPLY};
+static const will_wcp_type_t p_types[]={WILL_WCP_P2P_TAKEN_QUERY,WILL_WCP_PAGE_LEASE,WILL_WCP_P2P_ACQUIRE,
+    WILL_WCP_P2P_TRANSFER,WILL_WCP_P2P_TAKEN,WILL_WCP_P2P_REDIRECT,WILL_WCP_P2P_LOCATE,WILL_WCP_P2P_LOCATION,WILL_WCP_HINT_SYNC,WILL_WCP_HINT_REPLY};
 static bool p_start(will_wdsm_memory_t *m) {
     if (!will_txn_peer_pages(m->txn)) return true;
     if (!m->managed->pooled || !will_wcp_secure(m->net)) return false;
@@ -538,11 +660,14 @@ static bool p_start(will_wdsm_memory_t *m) {
             while (i) will_wcp_register(m->net,p_types[--i],NULL,NULL);
             free(m->peer); m->peer=NULL; return false;
         }
+    will_wcp_page_mode(m->net,true);
     will_gaddr_route_hook(m->directory,p_overlay,m);
     return true;
 }
 static void p_stop(will_wdsm_memory_t *m) {
     if (!m->peer) return;
+    will_wcp_page_mode(m->net,false);
+    will_wcp_cancel(m->net,m->peer->keep_ticket);
     will_gaddr_route_hook(m->directory,NULL,NULL);
     for (unsigned i=0;i<sizeof(p_types)/sizeof(p_types[0]);++i)
         will_wcp_register(m->net,p_types[i],NULL,NULL);
@@ -558,7 +683,7 @@ static void p_stop(will_wdsm_memory_t *m) {
 }
 
 /* FREE is deliberately not on the migration fast path. Only the live token
- * carrier can irrevocably retire it; the original allocator requests the
+ * carrier can irrevocably retire it; the current owner requests the
  * normal all-member durable FREE. Repeating an intent never creates a token. */
 static peer_retire_t *p_free_retire(will_wdsm_memory_t *m) {
     for (unsigned i=0;i<PEER_SLOTS;++i)
@@ -570,8 +695,7 @@ static will_status_t p_free_away(will_wdsm_memory_t *m,uint8_t pg,
         will_gaddr_done_t done,void *ctx) {
     uint64_t now=memory_now(m); peer_retire_t *slot;
     if (!done || !ms || UINT64_MAX-now<ms) return WILL_ERR_INVALID;
-    if (!p_online(m) || !p_session(m,anchor->owner,will_txn_view(m->txn)->epoch[anchor->owner]))
-        return WILL_ERR_OFFLINE;
+    if (!p_online(m)) return WILL_ERR_OFFLINE;
     if (p_retiring(m,pg) || !(slot=p_free_retire(m)) || move_by_page(m->managed,pg) ||
         (m->managed->pinned && m->managed->pin_page==pg)) return WILL_ERR_BUSY;
     object_t *o=&m->managed->objects[pg];
@@ -579,23 +703,12 @@ static will_status_t p_free_away(will_wdsm_memory_t *m,uint8_t pg,
         anchor->generation!=e->generation || anchor->bytes!=e->bytes || !anchor->owner)
         return WILL_ERR_STALE;
     uint32_t id=p_id(m->peer); if (!id) return WILL_ERR_NO_SPACE;
-    *slot=(peer_retire_t){.key={.page=pg,.id=id,.source=m->local,.target=anchor->owner,
-        .source_epoch=will_wcp_epoch(m->net),.target_epoch=will_txn_view(m->txn)->epoch[anchor->owner],
+    *slot=(peer_retire_t){.key={.page=pg,.id=id,.source=m->local,.target=memory_leader(m),
+        .source_epoch=will_wcp_epoch(m->net),.target_epoch=will_txn_view(m->txn)->epoch[memory_leader(m)],
         .gen=e->generation,.serial=e->ownership,.bytes=(uint16_t)e->bytes},
         .deadline=now+ms,.done=done,.ctx=ctx};
     o->state=FROZEN; will_page_pool_freeze(&m->managed->pool,pg);
     ownership_wake(m); return WILL_OK;
-}
-static bool p_retire_rx(will_wdsm_memory_t *m,const peer_key_t *k) {
-    peer_retire_t *f=p_retiring(m,k->page);
-    if (f) return p_same(&f->key,k);
-    will_page_entry_t e;
-    if (will_gaddr_anchor(m->directory,k->page,&e)!=WILL_OK ||
-        e.state!=WILL_PAGE_OWNED || e.owner!=m->local || e.generation!=k->gen ||
-        e.bytes!=k->bytes || k->serial<=e.ownership || p_locked(m,k->page) ||
-        p_hint(m,k->page)->serial>k->serial || p_live_object(m,k->page,k->gen) ||
-        move_by_page(m->managed,k->page) || !(f=p_free_retire(m))) return false;
-    *f=(peer_retire_t){.key=*k}; ownership_wake(m); return true;
 }
 static void p_retire_decided(will_status_t status,will_page_id_t pg,void *ctx) {
     (void)status; (void)pg; (void)ctx; /* poll observes the committed generation */
@@ -617,13 +730,9 @@ static void p_retire_poll(will_wdsm_memory_t *m,uint64_t now) {
         }
         if (now<f->retry) continue;
         f->retry=p_after(now,PEER_RETRY_MS);
-        if (!known || !p_online(m) || !p_session(m,k->source,k->source_epoch) ||
-            !p_session(m,k->target,k->target_epoch)) continue;
-        if (k->source==m->local) {
-            uint8_t b[PEER_H]; p_body(b,k);
-            p_send(m,k->target,WILL_WCP_P2P_RETIRE,k->id,b,sizeof(b),NULL,0);
-        } else if (e.state==WILL_PAGE_OWNED && e.owner==m->local && e.generation==k->gen &&
-                   e.bytes==k->bytes && !will_gaddr_local_pending(m->directory,k->page)) {
+        if (!known || !p_online(m) || !p_session(m,k->source,k->source_epoch)) continue;
+        if (e.state==WILL_PAGE_OWNED && e.generation==k->gen &&
+            e.bytes==k->bytes && !will_gaddr_local_pending(m->directory,k->page)) {
             will_gaddr_change(m->directory,k->page,WILL_ADDR_FREE,e.bytes,&e,1200,p_retire_decided,NULL);
         }
     }
@@ -634,7 +743,7 @@ will_status_t will_mem_peer_lock(will_wdsm_memory_t *m,will_mem_ref_t ref,bool l
         return WILL_ERR_INVALID;
     if (!p_online(m)) return WILL_ERR_OFFLINE;
     if (m->peer->quarantine[pg/32]&(UINT32_C(1)<<(pg%32))) return WILL_ERR_REJECTED;
-    peer_hint_t *r=p_hint(m,pg); object_t *o=&m->managed->objects[pg];
+    peer_hint_t route=p_hint(m,pg), *r=&route; object_t *o=&m->managed->objects[pg];
     if (r->gen!=ref.generation || r->node!=m->local || o->state!=VALID ||
         !matches(o,r->gen,r->serial,r->bytes)) return WILL_ERR_REJECTED;
     if (p_retiring(m,pg) || move_by_page(m->managed,pg) || will_gaddr_local_pending(m->directory,pg))

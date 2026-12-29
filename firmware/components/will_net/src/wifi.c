@@ -112,7 +112,11 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
         return;
     bool dropped = false, pool_empty = false, fifo_full = false;
     uint8_t index;
-    if (!memcmp(info->des_addr, backend.local, 6)) {
+    static const uint8_t broadcast[6]={255,255,255,255,255,255};
+    /* Only WB is admissible on group RX. Verify MAC, epochs and tag on the owner. */
+    bool group=length>=24 && data[0]=='W' && data[1]=='B' && data[2]==1 &&
+               !memcmp(info->des_addr,broadcast,6);
+    if (group || !memcmp(info->des_addr, backend.local, 6)) {
         if (xQueueReceive(backend.free_slots, &index, 0) != pdTRUE) {
             dropped = pool_empty = true;
         } else {
@@ -490,8 +494,27 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
     will_wcp_header_t header;
     size_t header_size;
     if (!will_wcp_inspect(data, len, &header, &header_size) ||
-        !header.dst || header.dst > WILL_WCP_MAX_NODES)
+        header.dst > WILL_WCP_MAX_NODES)
         return WILL_WCP_INVALID;
+    if (!header.dst) {
+        static const uint8_t group[6]={255,255,255,255,255,255};
+        if (!backend.config.secure || memcmp(mac,group,6) || data[0]!='W' || data[1]!='B')
+            return WILL_WCP_INVALID;
+        /* Provision only on first broadcast, after checking unicast peer counts. */
+        if (memcmp(backend.peer_mac[0],group,6)) {
+            if (has_pending()) return WILL_WCP_BUSY;
+            esp_now_peer_info_t info={.channel=backend.config.channel,.ifidx=WIFI_IF_STA};
+            memcpy(info.peer_addr,group,6);
+            if (!esp_now_is_peer_exist(group)) {
+                esp_err_t added=esp_now_add_peer(&info);
+                if (added!=ESP_OK) return map(added);
+            }
+            esp_err_t configured=set_rate(group,backend.profile.control.phy);
+            if (configured!=ESP_OK) return map(configured);
+            backend.applied[0]=backend.profile.control.phy;
+            memcpy(backend.peer_mac[0],group,6);
+        }
+    }
     const phy_class_t cls = phy_class(&header);
     const bool same_peer = !memcmp(mac, backend.peer_mac[header.dst], 6);
     const bool feedback = cls == PHY_FEEDBACK && positive_feedback(&header,data,header_size,len);

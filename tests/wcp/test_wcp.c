@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include "../../firmware/components/will_wdsm/src/peer_serial.h"
 
 typedef struct {
     will_wcp_t *wcp;
@@ -40,6 +41,7 @@ typedef struct {
 static node_t nodes[WILL_WCP_MAX_NODES+1];
 static will_wcp_selftest_t board_tests[WILL_WCP_MAX_NODES+1];
 static bool board_mode, wide, mixed;
+static bool nine_no_timeslots;
 static unsigned max_fragments, max_bytes, rpc_frames, busy_reports;
 static unsigned preflight_node, preflight_type;
 static bool initial_credit_wait;
@@ -53,7 +55,7 @@ static bool fake_credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
 
 static uint8_t master, isolated, block_view_to;
 static cluster_test_t cluster_tests[WILL_WCP_MAX_NODES+1];
-static packet_t packets[256], saved;
+static packet_t packets[256], saved, saved_broadcast;
 static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
     drop_src, blocked;
 static uint64_t now;
@@ -170,7 +172,8 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
         max_fragments = h.count;
     if (length > max_bytes)
         max_bytes = length;
-    assert(h.src == node->id && h.dst == address[5]);
+    assert(h.src == node->id && (h.dst ? h.dst == address[5] :
+           !memcmp(address, (uint8_t[6]){255,255,255,255,255,255}, 6)));
     if (trace_move && h.type == WILL_WCP_PREPARE && h.dst == 1)
         ++source_prepares;
     if (trace_move && h.type == WILL_WCP_MOVE_TRANSFER) {
@@ -197,7 +200,7 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     if (hold_third_vote && h.src == 3 &&
         (h.type == WILL_WCP_VOTE || h.type == WILL_WCP_VOTE_BATCH))
         return WILL_WCP_OK;
-    if (isolated == h.src || isolated == h.dst ||
+    if ((isolated && (isolated == h.src || isolated == h.dst)) ||
         (h.type == WILL_WCP_VIEW && h.dst == block_view_to))
         return WILL_WCP_OK;
     if (board_mode)
@@ -218,6 +221,7 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     *p = (packet_t){
         .src = h.src, .dst = h.dst, .length = length, .due = serial_model ? air_until : now + 3};
     memcpy(p->data, data, length);
+    if (!h.dst) saved_broadcast = *p;
 #ifdef CONFIG_WILL_CLUSTER_NINE
     nine_delay(p,&h);
 #endif
@@ -272,9 +276,30 @@ static void advance(unsigned duration) {
             uint8_t address[6];
             mac(address, p.src);
 #ifdef CONFIG_WILL_CLUSTER_NINE
-            if (nine_cut_link(p.src,p.dst)) { ++nf.cut_drops; nine_observe(); continue; }
+            if (p.dst && nine_cut_link(p.src,p.dst)) { ++nf.cut_drops; nine_observe(); continue; }
 #endif
-            will_wcp_receive(nodes[p.dst].wcp, address, p.data, p.length);
+            if (p.dst) {
+                will_wcp_receive(nodes[p.dst].wcp, address, p.data, p.length);
+            } else {
+                for (unsigned dst = 1; dst <= size; ++dst) {
+                    if (dst == p.src || dst == isolated || p.src == isolated) continue;
+#ifdef CONFIG_WILL_CLUSTER_NINE
+                    if (nine_cut_link(p.src, dst)) { ++nf.cut_drops; continue; }
+                    will_wcp_header_t bh; size_t bh_size;
+                    assert(will_wcp_inspect(p.data, p.length, &bh, &bh_size));
+                    if (nf.active && nf.block_taken_observers && bh.type == WILL_WCP_P2P_TAKEN &&
+                        bh.src == 9 && dst != 2) continue;
+                    if (nf.active && nf.type && nf.dst == dst && bh.type == nf.type &&
+                        (!nf.src || nf.src == bh.src)) {
+                        ++nf.forced; if (nf.skip_once) nf.type = 0; continue;
+                    }
+#endif
+                    will_wcp_receive(nodes[dst].wcp, address, p.data, p.length);
+#ifdef CONFIG_WILL_CLUSTER_NINE
+                    nine_observe();
+#endif
+                }
+            }
 #ifdef CONFIG_WILL_CLUSTER_NINE
             nine_observe();
 #endif
@@ -313,7 +338,7 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
                            .heartbeat_ms = serial_model ? 1000 : 120,
                            .retry_ms = wide ? 0 : 45,
                            .time_reference = 1,
-                           .timeslots = !serial_model && size >= 4,
+                           .timeslots = !nine_no_timeslots && !serial_model && size >= 4,
                            .slot_count = size,
                            .transport = {.open = open_link,
                                          .close = close_link,
@@ -807,6 +832,80 @@ static void test_security(void) {
     will_wcp_stats(nodes[2].wcp, &stats);
     assert(nodes[2].received == 1 && stats.auth_failed >= 2);
 }
+
+static bool broadcast_test_handler(will_wcp_t *w, const will_wcp_message_t *m, void *ctx) {
+    (void)w;
+    assert(m->peer == 1 && m->type == WILL_WCP_P2P_TAKEN && m->length == 4);
+    ++((node_t *)ctx)->received;
+    return true;
+}
+static void test_broadcast_security(void) {
+    size = 3;
+    for (unsigned i = 1; i <= size; ++i) start_node(i, 1, false);
+    assert(will_wcp_register(nodes[2].wcp, WILL_WCP_P2P_TAKEN, broadcast_test_handler, &nodes[2]));
+    assert(will_wcp_register(nodes[3].wcp, WILL_WCP_P2P_TAKEN, broadcast_test_handler, &nodes[3]));
+    advance(550);
+    uint8_t payload[4] = {1, 2, 3, 4}, sender[6], wrong[6];
+    mac(sender, 1); mac(wrong, 3);
+    assert(will_wcp_broadcast(nodes[1].wcp, WILL_WCP_P2P_TAKEN, 11, payload, sizeof(payload)) == WILL_WCP_OK);
+    packet_t original = saved_broadcast, altered = original;
+    assert(original.length > 24);
+    altered.data[24] ^= 1;
+    will_wcp_receive(nodes[2].wcp, sender, altered.data, altered.length);
+    will_wcp_receive(nodes[2].wcp, wrong, original.data, original.length);
+    assert(!nodes[2].received);
+    will_wcp_receive(nodes[2].wcp, sender, original.data, original.length);
+    will_wcp_receive(nodes[2].wcp, sender, original.data, original.length);
+    assert(nodes[2].received == 1);
+    advance(20);
+    assert(nodes[2].received == 1 && nodes[3].received == 1);
+    assert(will_wcp_broadcast(nodes[1].wcp, WILL_WCP_P2P_TAKEN, 12, payload, sizeof(payload)) == WILL_WCP_OK);
+    advance(20);
+    will_wcp_receive(nodes[2].wcp, sender, original.data, original.length);
+    assert(nodes[2].received == 2 && nodes[3].received == 2);
+    will_wcp_stats_t stats; will_wcp_stats(nodes[2].wcp, &stats);
+    assert(stats.auth_failed >= 2 && stats.duplicates >= 2);
+    will_wcp_destroy(nodes[2].wcp);
+    nodes[2].received = 0;
+    start_node(2, 2, false);
+    assert(will_wcp_register(nodes[2].wcp, WILL_WCP_P2P_TAKEN, broadcast_test_handler, &nodes[2]));
+    advance(550);
+    will_wcp_receive(nodes[2].wcp, sender, original.data, original.length);
+    assert(!nodes[2].received);
+    assert(will_wcp_broadcast(nodes[1].wcp, WILL_WCP_P2P_TAKEN, 13, payload, sizeof(payload)) == WILL_WCP_OK);
+    advance(20);
+    assert(nodes[2].received == 1 && nodes[3].received == 3);
+}
+static void test_peer_serial_order(void) {
+    assert(will_peer_serial_order(65535, 65536) == 1);
+    assert(will_peer_serial_order(65536, 65536) == 0);
+    assert(will_peer_serial_order(65536, 65535) == -1);
+    assert(will_peer_serial_order(4, 4 + 32767) == 1);
+    assert(will_peer_serial_order(4, 4 + 32768) == -2);
+    assert(will_peer_serial_order(4, 4 + 65536) == -2);
+    assert(will_peer_serial_order(UINT32_MAX, 0) == -1);
+}
+#ifdef CONFIG_WILL_CLUSTER_NINE
+static bool broadcast_capacity_handler(will_wcp_t *w, const will_wcp_message_t *m, void *ctx) {
+    (void)w;
+    assert(m->peer == 1 && m->type == WILL_WCP_PAGE_LEASE && m->length == 60);
+    ++((node_t *)ctx)->received;
+    return true;
+}
+static void test_broadcast_capacity(void) {
+    size = 9;
+    for (unsigned i = 1; i <= size; ++i) start_node(i, 1, false);
+    for (unsigned i = 2; i <= size; ++i)
+        assert(will_wcp_register(nodes[i].wcp, WILL_WCP_PAGE_LEASE, broadcast_capacity_handler, &nodes[i]));
+    advance(550);
+    uint8_t payload[60] = {0};
+    assert(will_wcp_broadcast(nodes[1].wcp, WILL_WCP_PAGE_LEASE, 42, payload, sizeof(payload)) == WILL_WCP_OK);
+    assert(saved_broadcast.length <= 250);
+    advance(20);
+    for (unsigned i = 2; i <= size; ++i) assert(nodes[i].received == 1);
+    printf("broadcast nine bytes=%zu recipients=8 payload=60\n", saved_broadcast.length);
+}
+#endif
 
 static void test_board(unsigned total, bool bad_key) {
     board_mode = true;
@@ -2282,6 +2381,11 @@ int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
     setvbuf(stdout, NULL, _IONBF, 0);
 #ifdef CONFIG_WILL_CLUSTER_NINE
+    if (!strcmp(argv[1], "broadcast_capacity")) {
+        test_broadcast_capacity();
+        for (unsigned i=1;i<=size;++i) will_wcp_destroy(nodes[i].wcp);
+        return 0;
+    }
     if (!strncmp(argv[1],"nine_",5)) {
         test_peer_nine(argv[1]+5,argc==3?(uint32_t)strtoul(argv[2],NULL,10):0);
         for (unsigned i=1;i<=size;++i) {
@@ -2291,7 +2395,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
-    if (!strcmp(argv[1], "peer_pages_fast") || !strcmp(argv[1],"peer_pages_serial"))
+    if (!strcmp(argv[1], "peer_small_page")) test_peer_small_page();
+    else if (!strcmp(argv[1], "peer_pages_fast") || !strcmp(argv[1],"peer_pages_serial"))
         test_peer_fast(!strcmp(argv[1],"peer_pages_serial"));
     else if (!strcmp(argv[1],"peer_pages_ack")) test_peer_lost_ack();
     else if (!strcmp(argv[1],"peer_pages_offline")) test_peer_offline();
@@ -2501,6 +2606,10 @@ int main(int argc, char **argv) {
         test_mesh(8);
     else if (!strcmp(argv[1], "rpc"))
         test_rpc();
+    else if (!strcmp(argv[1], "peer_serial_order"))
+        test_peer_serial_order();
+    else if (!strcmp(argv[1], "broadcast_security"))
+        test_broadcast_security();
     else if (!strcmp(argv[1], "security"))
         test_security();
     else if (!strcmp(argv[1], "board2"))

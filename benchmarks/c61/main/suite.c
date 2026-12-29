@@ -179,8 +179,24 @@ static void finish(int reason) {
         will_wdsm_stats(will_runtime_memory(rt), &ms);
         printf("MIG_TOTAL sparse=%llu saved=%llu received=%llu\n",
                ms.sparse_sent, ms.sparse_saved, ms.sparse_received);
+#ifdef BENCH_PEER
+        will_wdsm_peer_stats_t ps;
+        if (!will_wdsm_peer_stats(will_runtime_memory(rt), &ps)) {
+            printf("BENCH_END node=%u nonce=%s status=FAIL reason=-56\n", id, nonce);
+            return;
+        }
+        printf("PEER_TOTAL acquired=%llu data_tx=%llu published=%llu taken=%llu redirects=%llu "
+               "frozen_retries=%llu waiting=%u frozen=%u quarantined=%u online=%u "
+               "beacons=%u keepalives=%u probes=%u queries=%u announcements=%u offline_events=%u alive=%u\n",
+               ps.acquired, ps.data_tx, ps.published, ps.taken, ps.redirects, ps.frozen_retries,
+               ps.waiting, ps.frozen, ps.quarantined, ps.online, (unsigned)ps.beacons, (unsigned)ps.keepalives,
+               (unsigned)ps.probes, (unsigned)ps.queries, (unsigned)ps.announcements,
+               (unsigned)ps.offline_events, ps.alive);
+        if (ms.sparse_sent || ms.sparse_received || used != MOVES || ps.quarantined) {
+#else
         if (ms.sparse_sent != MOVE_RUNS/2 || ms.sparse_received != MOVE_RUNS/2 ||
             ms.sparse_saved != (MOVE_RUNS/2)*(4096-1032) || used != MOVES) {
+#endif
             printf("BENCH_END node=%u nonce=%s status=FAIL reason=-54\n", id, nonce);
             return;
         }
@@ -727,6 +743,9 @@ static void bench_owner(void *arg) {
         .network = net, .master = 1, .roster = 3,
         .base = BASE, .page_size = SIZE, .job_priority = 3, .pages = &manifest,
         .images = id == 2 ? &blob : NULL, .image_count = id == 2,
+#ifdef BENCH_PEER
+        .peer_pages = true,
+#endif
 
     };
     rt = will_runtime_open(&config);

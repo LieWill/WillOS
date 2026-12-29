@@ -214,3 +214,9 @@ Dual-C61 evidence is narrower: useful carriers occurred in WDSM ownership
 migration; the current WCODE blocking-loader path did not attach its
 terminal ACKs within the conservative hold and returned to standalone
 feedback. Leave the feature disabled by default.
+
+## 页交接广播 WB v1
+
+仅支持 PAGE_LEASE 和 P2P_TAKEN，独立于 v8 单播。按小端序编码，24 B 公共头依次为 WB、格式版本、消息类型、发送方 ID、接收方数量、2 B 业务长度、4 B 广播序号、4 B 事务号和 8 B 发送方启动代次。公共载荷后按接收方追加 1 B ID 和 16 B 标签。网络层按发送方 MAC 及已建立会话核验身份，使用双方配对密钥对公共头、载荷、接收方 ID 和本机补入的 8 B 接收方启动代次计算 HMAC。广播序号在发送方启动代次内严格递增，重复或乱序帧不分派。
+
+八个接收方时，60 B 心跳为 220 B，32 B TAKEN 为 192 B。ESP-NOW 广播不加密，广播只含元数据，页内容走加密单播。广播无逐节点 ACK，丢失后用单播 P2P_TAKEN_QUERY 查询原事务，可靠单播 TAKEN 回答。[交接状态和故障处理](../peer-page-custody.md)。

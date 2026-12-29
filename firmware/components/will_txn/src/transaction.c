@@ -190,10 +190,10 @@ will_txn_t *will_txn_create(will_wcp_t *net, const will_txn_config_t *config) {
 bool will_txn_enable_peer_pages(will_txn_t *t) {
     if (!t || WILL_TXN_RESOURCES != 256 || t->layout_bound ||
         will_txn_view(t)->version || !will_wcp_secure(t->net)) return false;
-    t->layout[1] = 5 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0); /* allocator anchors, not live owners */
+    t->layout[1] = 6 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0); /* allocator anchors, not live owners */
     return true;
 }
-bool will_txn_peer_pages(const will_txn_t *t) { return t && t->layout[1] == (5 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0)); }
+bool will_txn_peer_pages(const will_txn_t *t) { return t && t->layout[1] == (6 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0)); }
 bool will_txn_request_directory_sync(will_txn_t *t) {
     if (!t || !will_txn_peer_pages(t) || t->storage_failed || will_txn_has_pending(t)) return false;
     const will_member_view_t *v=will_txn_view(t);
@@ -205,7 +205,7 @@ bool will_txn_request_directory_sync(will_txn_t *t) {
 }
 bool will_txn_bind_layout(will_txn_t *txn, will_wcp_t *net, uint64_t base,
                           uint32_t page_size) {
-    if (!txn || txn->net != net || !page_size || txn->storage_failed)
+    if (!txn || txn->net != net || !page_size || (will_txn_peer_pages(txn) && page_size != 4096) || txn->storage_failed)
         return false;
     uint8_t layout[WILL_MEMBER_LAYOUT_BYTES];
     memcpy(layout, txn->layout, sizeof(layout));
@@ -219,7 +219,8 @@ bool will_txn_bind_layout(will_txn_t *txn, will_wcp_t *net, uint64_t base,
     if (!txn->store_ready && !txn_load(txn, layout))
         return false;
     for (unsigned p = 0; p < WILL_TXN_RESOURCES; ++p)
-        if (txn->entries[p].bytes > page_size)
+        if (txn->entries[p].bytes > page_size ||
+            (will_txn_peer_pages(txn) && txn->entries[p].owner && txn->entries[p].bytes!=page_size))
             return false;
     if (!will_member_bind_layout(txn->members, layout))
         return false;

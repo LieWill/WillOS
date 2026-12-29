@@ -132,3 +132,5 @@ bool will_txn_get(const will_txn_t *, will_page_id_t resource, will_resource_t *
 bool will_txn_view_ready(const will_txn_t *);
 bool will_txn_pending(const will_txn_t *, will_page_id_t resource,
                       will_resource_t *current, uint8_t *next_owner);
+
+uint8_t will_txn_preparing_requester(const will_txn_t *, uint32_t sequence, will_page_id_t page);

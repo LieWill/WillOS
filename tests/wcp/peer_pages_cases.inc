@@ -23,6 +23,23 @@ static will_mem_ref_t peer_object(void) {
     assert(will_mem_write(nodes[2].memory,ref,0,b,sizeof(b))==WILL_OK);
     return ref;
 }
+static void test_peer_small_page(void) {
+    peer_nodes();
+    will_mem_ref_t ref; wdsm_result_t a={0};
+    assert(will_mem_alloc(nodes[2].memory,4,&ref,1200,wdsm_done,&a)==WILL_OK);
+    advance(450); assert(a.calls==1 && a.status==WILL_OK);
+    uint8_t bytes[4096]; memset(bytes,0xff,sizeof(bytes));
+    assert(will_mem_read(nodes[2].memory,ref,0,bytes,sizeof(bytes))==WILL_OK);
+    for(unsigned i=0;i<sizeof(bytes);++i) assert(bytes[i]==0);
+    bytes[0]=17; bytes[3]=91; bytes[4095]=123;
+    assert(will_mem_write(nodes[2].memory,ref,0,bytes,sizeof(bytes))==WILL_OK);
+    a=(wdsm_result_t){0};
+    assert(will_mem_acquire(nodes[3].memory,ref,1200,wdsm_done,&a)==WILL_OK);
+    advance(700); assert(a.calls==1 && a.status==WILL_OK);
+    uint8_t received[4096];
+    assert(will_mem_read(nodes[3].memory,ref,0,received,sizeof(received))==WILL_OK);
+    assert(!memcmp(bytes,received,sizeof(bytes)));
+}
 static void check_owner_bytes(unsigned id,will_mem_ref_t ref) {
     uint8_t b[4096]; assert(will_mem_read(nodes[id].memory,ref,0,b,sizeof(b))==WILL_OK);
     for (unsigned i=0;i<sizeof(b);++i) assert(b[i]==(uint8_t)(i*73+19));

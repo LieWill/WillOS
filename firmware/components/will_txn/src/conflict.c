@@ -76,6 +76,7 @@ bool txn_plan(will_txn_t *txn, uint8_t page, uint8_t owner, uint32_t generation,
         (txn->layout_bound && bytes > will_wcp_read_le(txn->layout + TXN_LAYOUT_PAGE_SIZE, 4)) ||
         (owner && !(txn->config.roster & will_member_bit(owner))))
         return false;
+    if (will_txn_peer_pages(txn) && bytes != 4096) return false;
     will_resource_t old = txn->entries[page];
     if (old.generation != generation || old.ownership != ownership ||
         old.owner == owner || (old.owner && old.bytes != bytes) ||
@@ -173,4 +174,11 @@ bool will_txn_pending(const will_txn_t *txn, will_page_id_t page,
 uint64_t will_txn_page_deadline(const will_txn_t *txn, will_page_id_t page) {
     const txn_slot_t *slot = txn && will_txn_page_valid(page) ? txn_by_page(txn, page) : NULL;
     return slot && slot->record.state == WILL_TXN_PREPARING ? slot->deadline : UINT64_MAX;
+}
+
+uint8_t will_txn_preparing_requester(const will_txn_t *txn, uint32_t sequence, will_page_id_t page) {
+    const txn_slot_t *slot = txn ? txn_by_page(txn, page) : NULL;
+    return slot && slot->record.sequence == sequence &&
+           slot->record.state == WILL_TXN_PREPARING && slot->record.request_id
+           ? slot->record.requester : 0;
 }

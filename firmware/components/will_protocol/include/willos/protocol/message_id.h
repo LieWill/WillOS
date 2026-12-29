@@ -52,5 +52,6 @@ typedef enum {
     WILL_WCP_P2P_LOCATION,
     WILL_WCP_HINT_SYNC,
     WILL_WCP_HINT_REPLY,
+    WILL_WCP_P2P_TAKEN_QUERY,
     WILL_WCP_TYPE_COUNT
 } will_wcp_type_t;

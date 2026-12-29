@@ -44,7 +44,8 @@ if(WILL_TEST_NINE)
         endif()
     endforeach()
     target_compile_definitions(test_wcp9 PRIVATE CONFIG_WILL_CLUSTER_NINE=1)
-    foreach(scenario IN ITEMS roster quorum before frozen fragment publish dual contention lease aba reboot chain recovered contradiction term digest hints)
+    add_test(NAME wcp9_broadcast_capacity COMMAND test_wcp9 broadcast_capacity)
+    foreach(scenario IN ITEMS idle_traffic traffic_idle traffic_half traffic_move traffic_loss offline_bitmap roster quorum before frozen fragment publish dual contention lease aba reboot chain recovered contradiction term digest hints)
         add_test(NAME wcp9_${scenario} COMMAND test_wcp9 nine_${scenario})
     endforeach()
     foreach(seed IN ITEMS 1 7 61 197 513 20261229 2654435761 314159265)
@@ -52,7 +53,7 @@ if(WILL_TEST_NINE)
     endforeach()
 endif()
 foreach(scenario
-        peer_pages_fast peer_pages_serial peer_pages_ack peer_pages_offline
+        peer_pages_fast peer_pages_serial peer_serial_order peer_small_page peer_pages_ack peer_pages_offline
         peer_pages_runtime peer_pages_free peer_pages_lock peer_pages_chain peer_pages_reboot peer_pages_reorder
         peer_pages_bench legacy_pages_bench
         piggyback wcode_piggyback
@@ -67,7 +68,7 @@ foreach(scenario
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full
-        codec wide wide_loss wide_contention wide_runtime wide8 mixed wide_rpc pair four mesh rpc rpc_clock late_rpc security
+        codec wide wide_loss wide_contention wide_runtime wide8 mixed wide_rpc pair four mesh rpc rpc_clock late_rpc security broadcast_security
         board2 board4 board8 board_bad_key cluster cluster8
         addresses address_clock txn_clock queued_release late_release
 

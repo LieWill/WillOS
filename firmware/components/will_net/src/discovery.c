@@ -67,17 +67,23 @@ void net_probe(will_wcp_t *w, uint64_t now, uint64_t interval) {
         peer_t *p = &w->peers[id];
         if (!p->config.id)
             continue;
-        if (p->status.online && now - p->status.seen_ms >= interval * 3)
+        if (!w->page_mode && p->status.online && now - p->status.seen_ms >= interval * 3)
             net_lose_peer(w, p);
         if (p->status.clock_valid && now - p->clock_sample >= interval * 3)
             p->status.clock_valid = false;
+        bool page_online = w->page_mode && p->status.online;
+        bool sample_clock = w->config.timeslots || w->config.clock_consumer ||
+            (!w->page_mode && w->config.time_sync_policy == WILL_TIME_SYNC_LEGACY);
+        if (page_online && (!sample_clock || id != w->config.time_reference)) continue;
         if (now < p->next_probe)
             continue;
         /* Suppress only after outbound traffic. Inbound traffic alone
          * cannot show the remote peer that we are alive. */
         uint32_t offer = w->frame_limit > 250 ? 0x57430000u | w->frame_limit : 0;
         if (offer && w->config.secure && w->config.piggyback) offer |= PIGGY_CAP;
-        if (p->status.online && p->last_activity_tx &&
+        if (page_online) {
+            p->next_probe = now + interval;
+        } else if (p->status.online && p->last_activity_tx &&
             now - p->status.seen_ms < interval &&
             now - p->last_activity_tx < interval) {
             p->next_probe = p->last_activity_tx + interval;
@@ -91,8 +97,6 @@ void net_probe(will_wcp_t *w, uint64_t now, uint64_t interval) {
         /* TIME is optional maintenance, not evidence of membership.
          * A reference still answers authenticated legacy peers; timeslots
          * always require a sample regardless of the local policy. */
-        bool sample_clock = w->config.timeslots || w->config.clock_consumer ||
-            w->config.time_sync_policy == WILL_TIME_SYNC_LEGACY;
         if (sample_clock && p->status.online && id == w->config.time_reference) {
             uint8_t data[9] = {0};
             net_control(w, id, WILL_WCP_TIME, p->status.epoch, 0, data,

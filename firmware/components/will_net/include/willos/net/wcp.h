@@ -155,6 +155,16 @@ will_wcp_status_t will_wcp_tx_submit(will_wcp_reservation_t, will_wcp_complete_t
     void *, uint32_t *);
 void will_wcp_tx_release(will_wcp_reservation_t);
 
+/* Owner only. Secure single-frame broadcast to currently online peers.
+ * PAGE_LEASE and P2P_TAKEN only; best effort, no WCP retransmission.
+ * The common header and payload plus recipient id and receiver boot epoch
+ * are authenticated with each existing pair key. Each peer costs 17 bytes. */
+will_wcp_status_t will_wcp_broadcast(will_wcp_t *, will_wcp_type_t, uint32_t, const void *, size_t);
+/* Suppress standalone online heartbeats and transport liveness expiry;
+ * explicit clock consumers and timeslots retain clock maintenance. */
+void will_wcp_page_mode(will_wcp_t *, bool);
+/* Most recent fresh valid peer input, authenticated in secure mode, in ms. */
+bool will_wcp_last_rx(const will_wcp_t *, uint8_t, uint64_t *);
 will_wcp_status_t will_wcp_send(will_wcp_t *wcp, uint8_t dst,
                                 will_wcp_type_t type, const void *data,
                                 size_t length,

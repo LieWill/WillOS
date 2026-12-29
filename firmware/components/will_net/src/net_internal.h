@@ -41,6 +41,9 @@ typedef struct {
     uint8_t cancelled_lane;
     uint64_t next_probe, time_sent, clock_sample;
     replay_t replay[3];
+    uint32_t broadcast_rx, liveness_rx[4];
+    uint64_t last_rx;
+    bool has_last_rx;
 } peer_t;
 typedef struct {
     uint8_t dst, type, priority, count;
@@ -125,6 +128,8 @@ struct will_wcp {
     uint8_t feedback_overtakes;
     uint32_t rtt[128];
     size_t frame_limit, large, control_cursor;
+    uint32_t broadcast_sequence;
+    bool page_mode;
     bool implicit_ack, adaptive, running, stopping, started_before;
 };
 

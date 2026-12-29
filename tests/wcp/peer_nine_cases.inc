@@ -135,8 +135,41 @@ static bool nine_hold_hint(will_wcp_t *net,const will_wcp_message_t *msg,void *c
 }
 static void test_peer_nine(const char *mode,uint32_t seed) {
     if(!strcmp(mode,"random")) { nine_random(seed); goto done; }
+    if(!strncmp(mode,"traffic_",8)) nine_no_timeslots=true;
     bool q=!strcmp(mode,"quorum"); nine_init(q);
+    if (!strcmp(mode,"idle_traffic") || !strncmp(mode,"traffic_",8)) {
+        bool idle=!strcmp(mode,"idle_traffic") || !strcmp(mode,"traffic_idle");
+        bool half=!strcmp(mode,"traffic_half"), loss=!strcmp(mode,"traffic_loss");
+        wdsm_result_t results[20] = {0};
+        if (!idle) nine_obj(0,2);
+        nf.frames=nf.bytes=nf.hint_frames=0;
+        memset(nf.type_frames,0,sizeof(nf.type_frames));
+        memset(nf.type_bytes,0,sizeof(nf.type_bytes));
+        if (loss) {nf.random=true; nf.rng=20261229;}
+        for (unsigned i=0;i<20;++i) {
+            if (!idle && (!half || i%4==0)) {
+                unsigned dst=2+(i%8);
+                if (dst==watch[0].holder) dst=dst%8+2;
+                will_status_t st=will_mem_acquire(nodes[dst].memory,watch[0].ref,450,
+                                                  wdsm_done,&results[i]);
+                assert(st==WILL_OK || st==WILL_ERR_BUSY);
+            }
+            advance(500);
+        }
+        printf("nine %s duration_ms=10000 frames=%llu bytes=%llu lease_frames=%llu lease_bytes=%llu hint_frames=%llu\n", mode,
+            (unsigned long long)nf.frames, (unsigned long long)nf.bytes,
+            (unsigned long long)nf.type_frames[WILL_WCP_PAGE_LEASE],
+            (unsigned long long)nf.type_bytes[WILL_WCP_PAGE_LEASE],
+            (unsigned long long)nf.hint_frames);
+        for (unsigned t=0;t<256;++t) if (nf.type_frames[t])
+            printf("  type=%u frames=%llu bytes=%llu\n",t,
+                (unsigned long long)nf.type_frames[t],(unsigned long long)nf.type_bytes[t]);
+        assert(nf.frames && nf.type_frames[WILL_WCP_PAGE_LEASE]);
+        goto done;
+    }
     if(!strcmp(mode,"recovered")||!strcmp(mode,"contradiction"))nf.block_hintplane=true;
+    if(!strcmp(mode,"recovered")||!strcmp(mode,"contradiction")||!strcmp(mode,"hints"))
+        nf.block_taken_observers=true;
     nine_obj(0,2); nine_watch_t *w=watch; wdsm_result_t a={0},b={0};
     if(!strcmp(mode,"roster")||q) {
         /* Node 9 is both an independent allocator and voter. Absent ninth
@@ -188,6 +221,15 @@ static void test_peer_nine(const char *mode,uint32_t seed) {
                 nine_replay(); advance(250); assert(w->holder==8);
             }
         }
+    } else if(!strcmp(mode,"offline_bitmap")) {
+        will_wdsm_peer_stats_t s;
+        assert(will_wdsm_peer_stats(nodes[1].memory,&s) && (s.alive & 0x80));
+        nine_partition(will_member_bit(9),true); advance(8000);
+        assert(will_wdsm_peer_stats(nodes[1].memory,&s) && !(s.alive & 0x80));
+        assert(w->holder==2);
+        nine_heal(); advance(4000);
+        assert(will_wdsm_peer_stats(nodes[1].memory,&s) && (s.alive & 0x80));
+        assert(w->holder==2);
     } else if(!strcmp(mode,"chain")) {
         nf.type=WILL_WCP_P2P_TAKEN; nf.src=9; nf.dst=2; nine_request(9,0,900,&a); advance(220); assert(w->holder==9);
         nine_partition(will_member_bit(2),true); advance(1000);
@@ -206,8 +248,8 @@ static void test_peer_nine(const char *mode,uint32_t seed) {
             assert(will_wcp_register(nodes[i].wcp,WILL_WCP_P2P_LOCATE,NULL,NULL));
             assert(will_wcp_register(nodes[i].wcp,WILL_WCP_P2P_LOCATE,nine_hold_hint,NULL));
         }
-        nine_request(8,0,3700,&b);
-        for(unsigned i=0;i<2400 && (!held_hint[6].id || !held_hint[7].id);++i) advance(1);
+        nine_request(8,0,9000,&b);
+        for(unsigned i=0;i<7000 && (!held_hint[6].id || !held_hint[7].id);++i) advance(1);
         assert(held_hint[6].id && held_hint[6].id==held_hint[7].id);
         for(unsigned i=6;i<=7;++i) {
             const will_wcp_options_t opt={WILL_WCP_P0,true,held_hint[i].id};
@@ -298,6 +340,7 @@ static void test_peer_nine(const char *mode,uint32_t seed) {
     } else if(!strcmp(mode,"term")) {
         nf.capture_type=WILL_WCP_VIEW; nf.cap_src=1; nf.cap_dst=9;
         nine_partition(will_member_bit(9),true); advance(850); nine_heal(); advance(1400);
+        assert(will_txn_request_directory_sync(nodes[9].txn)); advance(600);
         assert(nf.captured&&nf.cap_count==nf.cap_total);
         nf.type=WILL_WCP_P2P_TAKEN;nf.src=9;nf.dst=2;
         nine_request(9,0,1000,&a);advance(270);assert(w->holder==9);

@@ -490,6 +490,76 @@ static bool unpack_feedback(will_wcp_t *w, peer_t *p, will_wcp_header_t *h,
     h->flags &= ~WILL_WCP_PIGGYBACK;
     return true;
 }
+
+enum { BC_HEAD=24, BC_ENTRY=1+WILL_WCP_TAG };
+void will_wcp_page_mode(will_wcp_t *w,bool enabled) { if(w) w->page_mode=enabled; }
+bool will_wcp_last_rx(const will_wcp_t *w,uint8_t id,uint64_t *ms) {
+    if(!w || !ms || !id || id>WILL_WCP_MAX_NODES || !w->peers[id].has_last_rx) return false;
+    *ms=w->peers[id].last_rx; return true;
+}
+will_wcp_status_t will_wcp_broadcast(will_wcp_t *w,will_wcp_type_t type,uint32_t transaction,const void *data,size_t length) {
+    if(!w || !w->running || !w->config.secure || (type!=WILL_WCP_PAGE_LEASE && type!=WILL_WCP_P2P_TAKEN) ||
+       (length && !data) || length>UINT16_MAX || w->broadcast_sequence==UINT32_MAX) return WILL_WCP_INVALID;
+    unsigned count=0; size_t limit=w->frame_limit;
+    for(unsigned id=1;id<=WILL_WCP_MAX_NODES;++id) {
+        peer_t *p=&w->peers[id];
+        if(p->config.id && p->status.online) {
+            ++count;
+            if(p->status.frame_limit<limit) limit=p->status.frame_limit;
+        }
+    }
+    if(!count) return WILL_WCP_OFFLINE;
+    if(BC_HEAD+length+count*BC_ENTRY>limit) return WILL_WCP_INVALID;
+    uint8_t frame[WILL_WCP_MAX_FRAME],saved[9],tag[32];
+    frame[0]='W'; frame[1]='B'; frame[2]=1; frame[3]=type; frame[4]=w->config.local_id; frame[5]=count;
+    will_wcp_write_le(frame+6,length,2); will_wcp_write_le(frame+8,++w->broadcast_sequence,4);
+    will_wcp_write_le(frame+12,transaction,4); will_wcp_write_le(frame+16,w->config.epoch,8);
+    if(length) memcpy(frame+BC_HEAD,data,length);
+    size_t common=BC_HEAD+length,off=common;
+    for(unsigned id=1;id<=WILL_WCP_MAX_NODES;++id) {
+        peer_t *p=&w->peers[id]; if(!p->config.id || !p->status.online) continue;
+        if(off>common) memcpy(saved,frame+common,9);
+        frame[common]=id; will_wcp_write_le(frame+common+1,p->status.epoch,8);
+        bool ok=w->config.transport.hmac(w->config.transport.ctx,p->key,sizeof(p->key),frame,common+9,tag);
+        if(off>common) memcpy(frame+common,saved,9);
+        if(!ok) return WILL_WCP_IO;
+        frame[off]=id; memcpy(frame+off+1,tag,WILL_WCP_TAG); off+=BC_ENTRY;
+    }
+    static const uint8_t mac[6]={255,255,255,255,255,255};
+    will_wcp_status_t result=w->config.transport.send(w->config.transport.ctx,mac,frame,off);
+    if(result==WILL_WCP_OK) { ++w->stats.tx_frames; w->stats.tx_bytes+=off; if(w->trace) ++w->trace->tx[type]; }
+    return result;
+}
+static void receive_broadcast(will_wcp_t *w,const uint8_t mac[6],const uint8_t *f,size_t n) {
+    if(!w->config.secure || n<BC_HEAD || f[2]!=1 || (f[3]!=WILL_WCP_PAGE_LEASE && f[3]!=WILL_WCP_P2P_TAKEN) ||
+       !f[4] || f[4]>WILL_WCP_MAX_NODES || f[4]==w->config.local_id || !f[5] || f[5]>WILL_WCP_MAX_NODES-1) { ++w->stats.invalid; return; }
+    size_t common=BC_HEAD+(size_t)will_wcp_read_le(f+6,2);
+    if(common>n || n-common!=(size_t)f[5]*BC_ENTRY) { ++w->stats.invalid; return; }
+    peer_t *p=&w->peers[f[4]];
+    if(!p->config.id || memcmp(mac,p->config.mac,6) || !p->status.online || will_wcp_read_le(f+16,8)!=p->status.epoch) { ++w->stats.auth_failed; return; }
+    const uint8_t *entry=NULL; uint16_t seen=0;
+    for(unsigned i=0;i<f[5];++i) {
+        const uint8_t *e=f+common+i*BC_ENTRY;
+        if(!e[0] || e[0]>WILL_WCP_MAX_NODES || e[0]==f[4] || (seen & (1u<<e[0]))) { ++w->stats.invalid; return; }
+        seen|=1u<<e[0]; if(e[0]==w->config.local_id) entry=e;
+    }
+    if(!entry) return;
+    uint8_t tag[32],diff=0;
+    memcpy(w->expanded,f,common); w->expanded[common]=w->config.local_id;
+    will_wcp_write_le(w->expanded+common+1,w->config.epoch,8);
+    if(!w->config.transport.hmac(w->config.transport.ctx,p->key,sizeof(p->key),w->expanded,common+9,tag)) { ++w->stats.auth_failed; return; }
+    for(unsigned i=0;i<WILL_WCP_TAG;++i) diff|=tag[i]^entry[1+i];
+    if(diff) { ++w->stats.auth_failed; return; }
+    uint32_t seq=(uint32_t)will_wcp_read_le(f+8,4);
+    if(!seq || seq<=p->broadcast_rx) { ++w->stats.duplicates; return; }
+    p->broadcast_rx=seq; p->last_rx=w->now; p->has_last_rx=true; p->status.seen_ms=w->now;
+    ++w->stats.rx_frames; w->stats.rx_bytes+=n; ++w->progress;
+    if(w->trace) ++w->trace->rx[f[3]];
+    if(w->handlers[f[3]].fn) {
+        will_wcp_message_t m={.peer=f[4],.type=(will_wcp_type_t)f[3],.transaction=(uint32_t)will_wcp_read_le(f+12,4),.data=f+BC_HEAD,.length=common-BC_HEAD};
+        w->handlers[f[3]].fn(w,&m,w->handlers[f[3]].ctx);
+    }
+}
 static void receive_frame(will_wcp_t *w,const uint8_t mac[6],const uint8_t *frame,size_t length);
 
 void will_wcp_receive_observed(will_wcp_t *w,const uint8_t mac[6],
@@ -510,6 +580,10 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
                           size_t length) {
     if (!w || !w->running || !mac)
         return;
+    if (frame && length>=2 && frame[0]=='W' && frame[1]=='B') {
+        if(length<=w->frame_limit) receive_broadcast(w,mac,frame,length); else ++w->stats.invalid;
+        return;
+    }
     will_wcp_header_t h;
     size_t header;
     if (length > w->frame_limit || !will_wcp_inspect(frame, length, &h, &header) ||
@@ -600,6 +674,8 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         if (h.epoch != p->status.epoch) {
             net_lose_peer(w, p);
             memset(p->replay, 0, sizeof(p->replay));
+            p->broadcast_rx=0;
+            memset(p->liveness_rx,0,sizeof(p->liveness_rx));
             p->status.epoch = h.epoch;
             p->heartbeat_rx = 0;
         }
@@ -609,6 +685,7 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         p->status.piggyback = piggy && w->config.secure && w->config.piggyback &&
                               p->status.compact;
         p->status.online = true;
+        p->last_rx=w->now; p->has_last_rx=true;
         p->status.seen_ms = w->now;
         return;
     }
@@ -620,6 +697,13 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         (!compact || !unpack_feedback(w, p, &h, data))) {
         ++w->stats.invalid;
         return;
+    }
+    /* Distinct monotonic spaces: control and three application lanes.
+     * Duplicated or reordered frames cannot extend the liveness clock. */
+    unsigned live_lane = h.type <= WILL_WCP_TIME ? 3 : h.flags & 3;
+    if (h.sequence > p->liveness_rx[live_lane]) {
+        p->liveness_rx[live_lane] = h.sequence;
+        p->last_rx = w->now; p->has_last_rx = true;
     }
     switch (h.type) {
     case WILL_WCP_HEARTBEAT:

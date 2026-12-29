@@ -17,6 +17,7 @@ static void p_hversion(will_wdsm_memory_t *m) {
 }
 static void p_hquarantine(will_wdsm_memory_t *m,unsigned pg) {
     m->peer->quarantine[pg/32]|=p_hbit(pg);
+    m->peer->view.owner[pg]=P_CONFLICT;
     object_t *o=&m->managed->objects[pg];
     if(o->state==VALID) {o->state=FROZEN;will_page_pool_freeze(&m->managed->pool,pg);}
 }
@@ -29,8 +30,17 @@ static bool p_hmerge(will_wdsm_memory_t *m,const peer_key_t *k,bool direct) {
     const will_member_view_t *v=will_txn_view(m->txn);
     if(!direct && (v->epoch[k->source]!=k->source_epoch || v->epoch[k->target]!=k->target_epoch))
         return false; /* a stale boot can be a clue, but cannot establish a new checkpoint */
-    peer_hint_t *r=p_hint(m,pg);
-    if(!r->home || r->gen!=k->gen || r->bytes!=k->bytes)return false;
+    peer_hint_t route=p_hint(m,pg), *r=&route;
+    if(!r->node || r->gen!=k->gen || r->bytes!=k->bytes)return false;
+    int order=will_peer_serial_order(r->serial,k->serial+1);
+    if (order==-2) {
+        /* A long partition needs a fresh LOCATE from an actual live token. */
+        if (!m->managed->objects[pg].ram.data) p->view.owner[pg]=P_UNKNOWN;
+        return false;
+    }
+    if (!order && r->node<=WILL_WCP_MAX_NODES && r->node!=k->target) {
+        p_hquarantine(m,pg); return false;
+    }
     peer_key_t *old=p->observations+pg; uint32_t bit=p_hbit(pg);
     if(old->id && old->gen==k->gen && old->serial>=k->serial) {
         if(old->serial==k->serial && !p_same(old,k)) {p_hquarantine(m,pg);return false;}
@@ -50,7 +60,7 @@ static bool p_hmerge(will_wdsm_memory_t *m,const peer_key_t *k,bool direct) {
     for(unsigned i=0;i<PEER_SLOTS;++i)
         if(p->waits[i].key.id && p->waits[i].key.page==pg && p->waits[i].sent)wait=true;
     if(!wait && !o->ram.data && k->target!=m->local && r->serial<k->serial+1) {
-        r->node=k->target;r->serial=k->serial+1;
+        p_record(p,pg,k->gen,k->target,k->serial+1);
     }
     return true;
 }

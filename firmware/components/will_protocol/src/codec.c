@@ -129,6 +129,16 @@ bool will_wcp_inspect(const uint8_t *frame, size_t size, will_wcp_header_t *h,
                       size_t *header) {
     if (!frame || !size || !h || !header)
         return false;
+    if (size >= 24 && frame[0]=='W' && frame[1]=='B' && frame[2]==1) {
+        size_t payload=will_wcp_read_le(frame+6,2);
+        if ((frame[3]!=WILL_WCP_PAGE_LEASE && frame[3]!=WILL_WCP_P2P_TAKEN) ||
+            !frame[4] || frame[4]>WILL_WCP_MAX_NODES || !frame[5] ||
+            frame[5]>WILL_WCP_MAX_NODES-1 || size != 24+payload+frame[5]*(1+WILL_WCP_TAG)) return false;
+        *h=(will_wcp_header_t){.type=frame[3],.flags=WILL_WCP_AUTH,.src=frame[4],
+            .dst=0,.sequence=will_wcp_read_le(frame+8,4),.transaction=will_wcp_read_le(frame+12,4),
+            .epoch=will_wcp_read_le(frame+16,8),.count=1,.length=payload};
+        *header=24; return h->sequence && h->epoch;
+    }
     if (frame[0] != WILL_WCP_SHORT) {
         *header = WILL_WCP_HEADER;
         return will_wcp_decode(frame, size, h);

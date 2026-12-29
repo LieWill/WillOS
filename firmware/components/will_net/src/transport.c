@@ -514,8 +514,11 @@ uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
     for (unsigned i=1; i<=WILL_WCP_MAX_NODES; ++i) {
         const peer_t *p=&w->peers[i];
         if (!p->config.id) continue;
-        EARLIER(p->next_probe);
-        if (p->status.online)
+        bool page_online = w->page_mode && p->status.online;
+        bool sample_clock = w->config.timeslots || w->config.clock_consumer;
+        if (!page_online || (sample_clock && i == w->config.time_reference))
+            EARLIER(p->next_probe);
+        if (p->status.online && !w->page_mode)
             EARLIER(p->status.seen_ms + 3ULL*w->config.heartbeat_ms);
     }
     for (unsigned i=0;i<RX_SLOTS;i++) {
