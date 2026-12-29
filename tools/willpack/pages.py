@@ -125,6 +125,7 @@ def build(source, dest, prefix, page_size=65536, provider_c=None):
         def array(b):
             return "{" + ",".join(map(str, b)) + "}"
         provider_pages = []
+        catalog_units = {}
         for manifest_i, (n, members) in enumerate(sorted(slots.items())):
             tool("objcopy", "-O", "binary", "-j", f".p{n}", "pages.elf", "page.bin")
             data = Path(tmp, "page.bin").read_bytes()
@@ -139,12 +140,44 @@ def build(source, dest, prefix, page_size=65536, provider_c=None):
             lines.append("{{.id=%d,.provider=%d,.abi=1,.version=%d,.logical_address=%d,"
                          ".byte_size=%d,.sha256=%s},%s}," %
                          (n+1,provider,version,BASE+n*PAGE,len(data),array(digest),array(layout)))
+            catalog_units[n] = (provider, version, len(data), hashlib.sha256(data).digest())
             (stage / f"page-{n+1}.bin").write_bytes(data)
             if provider_c == provider:
                 provider_pages.append((n+1,manifest_i,len(data),data))
         lines += ["};", "static const will_code_entry_t entries[] = {"+",".join(functions)+"};",
                   "const will_code_manifest_t will_pages = {pages,entries,%d,%d};" %
                   (len(slots),len(entries))]
+        # Emit the callable catalog from the actual final page assignment. Input
+        # object IDs, page IDs and function versions are different namespaces.
+        # The full image fingerprint fences independently rebuilt dependencies.
+        graph = {int(f["id"]): sorted((d["id"], d["version"]) for d in f.get("depends", []))
+                 for g, _, _ in groups.values() for f in g["functions"]}
+        generation = hashlib.sha256(json.dumps([
+            PAGE, sorted((n, p, v, sz, h.hex()) for n, (p, v, sz, h) in catalog_units.items()),
+            sorted((int(f), pc, exports[f][2]) for f, pc in entries.items()), sorted(graph.items())
+        ], separators=(",", ":")).encode()).digest()[:16]
+        lines.append("static const will_code_unit_t packed_units[] = {")
+        for n, (provider, version, length, digest) in sorted(catalog_units.items()):
+            lines.append("{.id=%d,.provider=%d,.abi=1,.version=%d,.logical_address=%d,"
+                         ".byte_size=%d,.build_id=%s,.sha256=%s}," %
+                         (n+1, provider, version, BASE+n*PAGE, length, array(generation), array(digest)))
+        lines.append("};")
+        funcs = []
+        for fid in sorted(graph):
+            key = str(fid)
+            uid, name, _ = exports[key]
+            deps = graph[fid]
+            if deps:
+                # The closure resolver is page-granular. Export versions were
+                # already validated above; convert each dependency to its page version.
+                encoded = ",".join("{%d,%d}" % (target, catalog_units[pages[exports[str(target)][0]]][1])
+                                   for target, _ in deps)
+                lines.append("static const will_code_dependency_t deps_%d[] = {%s};" % (fid, encoded))
+            funcs.append("{%d,%d,%s,%s,%d}" % (fid, pages[uid]+1, json.dumps(name),
+                         ("deps_%d" % fid) if deps else "NULL", len(deps)))
+        lines += ["static const will_code_function_t packed_functions[] = {" + ",".join(funcs) + "};",
+                  "const will_code_catalog_t will_pages_catalog = {packed_units,packed_functions,%d,%d};" %
+                  (len(slots), len(funcs))]
         (stage / "pages.c").write_text("\n".join(lines)+"\n")
         artifacts = ["pages.c"] + [f"page-{n+1}.bin" for n in sorted(slots)]
         (stage / lock.name).write_text(json.dumps({"groups": pages, "entries": entries, "page_size": PAGE, "base": BASE}, indent=2) + "\n")
@@ -155,6 +188,7 @@ def build(source, dest, prefix, page_size=65536, provider_c=None):
                 '#pragma once\n#include "willos/wcode/pages.h"\n'
                 '#include "willos/runtime/runtime.h"\n'
                 'extern const will_code_manifest_t will_pages;\n'
+                'extern const will_code_catalog_t will_pages_catalog;\n'
                 'extern const will_runtime_code_t will_provider_images[];\n'
                 'extern const unsigned will_provider_image_count;\n'
                 'will_status_t will_provider_register_local(will_code_space_t *, will_node_id_t);\n'

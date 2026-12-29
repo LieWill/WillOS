@@ -97,6 +97,9 @@ static uint32_t checksum(const index_t *idx) {
     return ~c;
 #endif
 }
+bool will_wcode_uses_manifest(const will_code_space_t *s, const will_code_manifest_t *m) {
+    return s && m && s->manifest == m && s->io.mappings && s->io.map_rx && s->io.unmap;
+}
 const will_code_page_t *will_wcode_lookup(const will_code_manifest_t *m,
                                           uintptr_t pc) {
     if (m)

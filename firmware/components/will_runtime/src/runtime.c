@@ -3,6 +3,12 @@
 #include <stdlib.h>
 #include <stdatomic.h>
 
+typedef struct {
+    will_runtime_action_t run;
+    void *ctx;
+} action_t;
+enum { ACTION_COUNT = 8, POST_CLOSED = 0x10000 };
+
 #ifdef ESP_PLATFORM
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -12,11 +18,8 @@
 #include "sdkconfig.h"
 #include "willos/net/wcp_espnow.h"
 #include "willos/wcode/fault.h"
-typedef struct {
-    will_runtime_action_t run;
-    void *ctx;
-} action_t;
-enum { ACTION_COUNT = 8, POST_CLOSED = 0x10000 };
+#else
+#include <threads.h>
 #endif
 
 enum service {
@@ -48,7 +51,12 @@ struct will_runtime {
     atomic_uint posting;
     atomic_bool stopping;
 #else
-    bool stopping;
+    atomic_bool stopping;
+    thrd_t owner;
+    mtx_t queue_lock;
+    atomic_uint queued;
+    unsigned head, tail;
+    action_t actions[ACTION_COUNT];
 #endif
     will_wcp_t *net;
     will_txn_t *txn;
@@ -56,6 +64,8 @@ struct will_runtime {
     will_gaddr_space_t *addresses;
     will_wdsm_memory_t *memory;
     will_dthread_service_t *threads;
+    will_offload_t *offload;
+    will_dthread_completion_v2_t completed_v2;
     will_wcp_rpc_t *rpc;
     will_wcode_wcp_t *code;
     will_runtime_completion_t completed;
@@ -144,7 +154,12 @@ static will_wcp_rpc_result_t run_task(void *ctx, will_wcp_type_t op,
                                       size_t size, uint8_t *out,
                                       size_t capacity, size_t *length) {
     will_runtime_t *runtime = ctx;
-    if (runtime->stopping || !runtime->threads)
+    if (runtime->stopping)
+        return WILL_WCP_RPC_DENIED;
+    if (input && size && input[0] == 2)
+        return will_offload_provider(runtime->offload, peer, object, version,
+                                     input, size, out, capacity, length);
+    if (!runtime->threads)
         return WILL_WCP_RPC_DENIED;
     return will_dthread_provider(runtime->threads, op, peer, object, version,
                                  input, size, out, capacity, length);
@@ -167,8 +182,13 @@ static bool completed(will_wcp_t *net, const will_wcp_message_t *msg,
     will_local_state_t state;
     uint32_t result;
     if (!will_wcp_node_status(net, msg->peer, &node) ||
-        !peer_current(runtime, msg->peer, &node) ||
-        !will_dthread_decode_completion(msg, &thread, &state, &result))
+        !peer_current(runtime, msg->peer, &node))
+        return false;
+    if (msg->data && msg->length && msg->data[0] == 2)
+        return will_offload_notify(runtime->offload, msg, node.epoch,
+                                   runtime->completed_v2,
+                                   runtime->completion_ctx);
+    if (!will_dthread_decode_completion(msg, &thread, &state, &result))
         return false;
     if (runtime->completed)
         runtime->completed(runtime->completion_ctx, msg->peer, node.epoch,
@@ -206,6 +226,15 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
             free(runtime);
             return NULL;
         }
+    }
+#endif
+#ifndef ESP_PLATFORM
+    runtime->owner = thrd_current();
+    atomic_init(&runtime->stopping, false);
+    atomic_init(&runtime->queued, 0);
+    if (mtx_init(&runtime->queue_lock, mtx_plain) != thrd_success) {
+        free(runtime);
+        return NULL;
     }
 #endif
     runtime->scheduler = will_sched_create();
@@ -261,6 +290,15 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
         if (!runtime->threads)
             goto rollback;
     }
+    if (config->offload) {
+        runtime->offload = will_offload_open(
+            runtime->net, runtime->txn, runtime->scheduler, runtime->memory,
+            config->catalog, config->pages, config->offload,
+            config->storage_free, config->job_priority);
+        if (!runtime->offload)
+            goto rollback;
+        runtime->completed_v2 = config->completed_v2;
+    }
     const will_wcp_providers_t providers = {
         .apply_ready = routed_peer_ready,
         .apply_service = {
@@ -282,7 +320,54 @@ rollback:
     return NULL;
 }
 
+will_offload_t *will_runtime_offload(will_runtime_t *r) {
+    return r && !r->stopping ? r->offload : NULL;
+}
+bool will_runtime_application_task(const will_runtime_t *r) {
 #ifdef ESP_PLATFORM
+    return r && !xPortInIsrContext() && xPortCanYield() &&
+           r->owner != xTaskGetCurrentTaskHandle();
+#else
+    return r && !thrd_equal(r->owner, thrd_current());
+#endif
+}
+
+#ifndef ESP_PLATFORM
+will_status_t will_runtime_post(will_runtime_t *r, will_runtime_action_t fn,
+                                void *ctx) {
+    if (!r || !fn || !r->net)
+        return WILL_ERR_INVALID;
+    if (mtx_trylock(&r->queue_lock) != thrd_success)
+        return WILL_ERR_BUSY;
+    will_status_t rc = r->stopping ? WILL_ERR_CANCELLED
+                       : atomic_load(&r->queued) == ACTION_COUNT ? WILL_ERR_BUSY
+                                                                 : WILL_OK;
+    if (rc == WILL_OK) {
+        r->actions[r->tail] = (action_t){fn, ctx};
+        r->tail = (r->tail + 1) % ACTION_COUNT;
+        atomic_fetch_add(&r->queued, 1);
+        mark_ready(r, READY(SERVICE_ACTIONS));
+    }
+    mtx_unlock(&r->queue_lock);
+    return rc;
+}
+static bool host_actions(will_runtime_t *r, bool closing) {
+    for (unsigned i = 0; i < ACTION_COUNT; ++i) {
+        if (mtx_trylock(&r->queue_lock) != thrd_success)
+            return false;
+        if (!atomic_load(&r->queued)) {
+            mtx_unlock(&r->queue_lock);
+            break;
+        }
+        action_t item = r->actions[r->head];
+        r->head = (r->head + 1) % ACTION_COUNT;
+        atomic_fetch_sub(&r->queued, 1);
+        mtx_unlock(&r->queue_lock);
+        item.run(closing ? NULL : r, item.ctx);
+    }
+    return true;
+}
+#else
 will_status_t will_runtime_post(will_runtime_t *r, will_runtime_action_t fn,
                                 void *ctx) {
     if (!r || !fn || xPortInIsrContext())
@@ -389,6 +474,10 @@ will_status_t will_runtime_close(will_runtime_t *runtime) {
     if (workers != WILL_OK)
         return workers;
 #endif
+#ifndef ESP_PLATFORM
+    if (!host_actions(runtime, true))
+        return WILL_ERR_BUSY;
+#endif
     if (paging != WILL_OK)
         return paging;
     if (runtime->threads) {
@@ -397,6 +486,9 @@ will_status_t will_runtime_close(will_runtime_t *runtime) {
             return status;
         runtime->threads = NULL;
     }
+    if (will_offload_close(runtime->offload) != WILL_OK)
+        return WILL_ERR_BUSY;
+    runtime->offload = NULL;
     if (runtime->scheduler) {
         will_status_t status = will_sched_destroy(runtime->scheduler);
         if (status != WILL_OK)
@@ -418,6 +510,8 @@ will_status_t will_runtime_close(will_runtime_t *runtime) {
 #ifdef ESP_PLATFORM
     if (runtime->actions)
         vQueueDelete(runtime->actions);
+#else
+    mtx_destroy(&runtime->queue_lock);
 #endif
     free(runtime);
     return WILL_OK;
@@ -495,10 +589,16 @@ static void service_deadlines(const will_runtime_t *r, uint64_t *due) {
     due[SERVICE_MEMORY] = will_wdsm_deadline_ms(r->memory);
     due[SERVICE_RPC] = will_rpc_deadline_ms(r->rpc);
     due[SERVICE_THREADS] = will_dthread_deadline_ms(r->threads);
+    uint64_t offload = will_offload_deadline(r->offload);
+    if (offload < due[SERVICE_THREADS])
+        due[SERVICE_THREADS] = offload;
     due[SERVICE_CODE] = will_wcode_wcp_ready(r->code) ? 0 : UINT64_MAX;
     due[SERVICE_ACTIONS] = UINT64_MAX;
 #ifdef ESP_PLATFORM
     if (r->actions && uxQueueMessagesWaiting(r->actions))
+        due[SERVICE_ACTIONS] = 0;
+#else
+    if (atomic_load(&r->queued))
         due[SERVICE_ACTIONS] = 0;
 #endif
 }
@@ -539,6 +639,7 @@ static unsigned poll_service(will_runtime_t *r, enum service service, uint64_t n
         break;
     case SERVICE_THREADS:
         will_dthread_service_poll(r->threads, now);
+        will_offload_poll(r->offload, now);
         break;
     case SERVICE_CODE:
         will_wcode_wcp_poll(r->code);
@@ -556,6 +657,8 @@ static unsigned poll_service(will_runtime_t *r, enum service service, uint64_t n
                 break;
             item.run(r, item.ctx);
         }
+#else
+        host_actions(r, false);
 #endif
         break;
     case SERVICE_COUNT:

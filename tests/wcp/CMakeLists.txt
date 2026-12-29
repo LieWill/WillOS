@@ -17,6 +17,8 @@ add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../tests/pma/mai
     "${parts}/will_wdsm/src/ownership.c"
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
+    "${parts}/will_dthread/src/offload.c" "${parts}/will_dthread/src/offload_wire.c"
+    "${parts}/will_runtime/src/pthread.c" "${parts}/will_wcode/src/stub.c"
     "${parts}/will_runtime/src/runtime.c" "${parts}/will_runtime/src/access.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/integrity.c"
     "${parts}/will_wcode/src/catalog.c"
     "${parts}/will_wdsm/src/memory.c"
@@ -72,7 +74,8 @@ foreach(scenario
         board2 board4 board8 board_bad_key cluster cluster8
         addresses address_clock txn_clock queued_release late_release
 
-        dthread reap_race
+        dthread reap_race offload_app offload_timeout offload_cancel offload_reference
+        offload_replay offload_wire offload_offline offload_paged offload_shutdown offload_loss offload_reboot
         fragment_timeout lost_cancel cross_priority replay_order
         move_chain move_direct move_retry move_ready_loss move_transfer_loss move_master move_loss move_rollback move_recover move_race move_reboot move_before move_after
         local_heap vmem_group vmem_fault vmem_abort vmem_scoped runtime star2 star4 star8)
@@ -119,6 +122,8 @@ add_test(NAME wcode_catalog COMMAND test_catalog)
 
 find_program(WCODE_RISCV_CC riscv32-esp-elf-gcc)
 if(WCODE_RISCV_CC)
+    add_test(NAME wcode_offload_pack COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/wcode/test_offload_pack.py"
+        "${CMAKE_CURRENT_LIST_DIR}/../.." "${WCODE_RISCV_CC}" "${CMAKE_C_COMPILER}")
     add_custom_command(OUTPUT "${wcode_work}/entry-rv32.o"
         COMMAND "${WCODE_RISCV_CC}" -c -Os -fno-pic -mno-relax
             -mabi=ilp32 -march=rv32imac_zicsr_zifencei

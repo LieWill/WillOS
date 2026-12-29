@@ -1,7 +1,12 @@
 #pragma once
-#include "willos/wcode/pages.h"
+#include "willos/wcode/stub.h"
 #ifdef CONFIG_WILL_CODE_FAULT
 bool will_wcode_faultable(void);
+/* One exact registered entry in the active loader manifest. The body and any
+ * fault wait run in the worker, not the ISR. No replay after entering body. */
+will_status_t will_wcode_controlled_call(const will_code_manifest_t *,
+                                         uint32_t id, uint32_t version,
+                                         will_wcode_stub_body_t, void *ctx);
 /* Use only on a worker with an internal stack. Single execution scope.
  * The pull callback runs in task context with interrupts enabled. */
 will_status_t will_wcode_start(const will_code_manifest_t *, will_code_pull_t,

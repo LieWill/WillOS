@@ -369,15 +369,19 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
 #endif
 }
 static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
-                             uintptr_t b, uintptr_t c, uint32_t *out) {
-    if (!out || xPortInIsrContext() || !xPortCanYield())
+                             uintptr_t b, uintptr_t c, uint32_t *out,
+                             const will_code_manifest_t *expected,
+                             will_wcode_stub_body_t body, void *ctx) {
+    if ((!out && !body) || xPortInIsrContext() || !xPortCanYield())
         return WILL_ERR_INVALID;
     unsigned idle = IDLE;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
     uintptr_t pc;
-    will_status_t rc = ready ? will_wcode_resolve(directory, id, v, &pc)
-                             : WILL_ERR_INVALID;
+    will_status_t rc = !ready ? WILL_ERR_OFFLINE
+                       : expected && expected != directory
+                           ? WILL_ERR_STALE
+                           : will_wcode_resolve(directory, id, v, &pc);
     if (rc) {
         phase = IDLE;
         return rc;
@@ -421,7 +425,10 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
 #endif
     if (!setjmp(unwind)) {
         phase = ACTIVE;
-        *out = ((uint32_t (*)(uintptr_t, uintptr_t, uintptr_t))pc)(a, b, c);
+        if (body)
+            error = body(pc, ctx);
+        else
+            *out = ((uint32_t (*)(uintptr_t, uintptr_t, uintptr_t))pc)(a, b, c);
     }
     phase = CLAIMED;
     while (count)
@@ -455,13 +462,21 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
 
 will_status_t will_wcode_run(uint32_t id, uint32_t v, uintptr_t a, uintptr_t b,
                              uintptr_t c, uint32_t *out) {
-    return execute(false, id, v, a, b, c, out);
+    return execute(false, id, v, a, b, c, out, NULL, NULL, NULL);
+}
+will_status_t will_wcode_controlled_call(const will_code_manifest_t *m,
+                                         uint32_t id, uint32_t version,
+                                         will_wcode_stub_body_t body,
+                                         void *ctx) {
+    if (!m || !body)
+        return WILL_ERR_INVALID;
+    return execute(false, id, version, 0, 0, 0, NULL, m, body, ctx);
 }
 #ifdef CONFIG_WILL_CODE_TRAP
 will_status_t will_wcode_run_replaceable(uint32_t id, uint32_t v, uintptr_t a,
                                          uintptr_t b, uintptr_t c,
                                          uint32_t *out) {
-    return execute(true, id, v, a, b, c, out);
+    return execute(true, id, v, a, b, c, out, NULL, NULL, NULL);
 }
 #endif
 #ifdef CONFIG_WILL_CODE_TRAP_PROBE

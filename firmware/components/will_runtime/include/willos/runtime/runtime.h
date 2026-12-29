@@ -1,7 +1,7 @@
 #ifndef WILLOS_RUNTIME_H
 #define WILLOS_RUNTIME_H
 
-#include "willos/dthread/service.h"
+#include "willos/dthread/offload.h"
 #include "willos/wcode/wcp_adapter.h"
 #include "willos/wdsm/memory.h"
 
@@ -62,6 +62,8 @@ typedef struct {
     bool quorum; /* Opt in to healthy-majority readiness. */
     will_wcode_page_observer_t code_observed;
     void *code_observer_ctx;
+    const will_dthread_registry_t *offload; /* optional, immutable, v2 only */
+    will_dthread_completion_v2_t completed_v2; /* shares completion_ctx */
 } will_runtime_config_t;
 
 /* Open and drive from one service task. The config is copied for startup.
@@ -106,13 +108,14 @@ const will_member_view_t *will_runtime_members(const will_runtime_t *);
 
 /* Use the target epoch from the member view for all calls associated with
  * one remote thread request. Code fetch returns a bounded unit block. */
-#ifdef ESP_PLATFORM
 /* Queue short work from any application task to the radio owner. Stop all
  * producers before closing. ctx is borrowed until the single callback,
  * which receives NULL on shutdown. No blocking or recursive shutdown. */
 typedef void (*will_runtime_action_t)(will_runtime_t *, void *);
 will_status_t will_runtime_post(will_runtime_t *, will_runtime_action_t, void *);
-#endif
+bool will_runtime_application_task(const will_runtime_t *);
+/* Owner-only typed offload service, borrowed. NULL if not configured. */
+will_offload_t *will_runtime_offload(will_runtime_t *);
 /* Blocking loader adapter. Call from a worker while the owner services requests.
  * Close unblocks the worker with WILL_ERR_CANCELLED for a pending pull. */
 #ifdef ESP_PLATFORM

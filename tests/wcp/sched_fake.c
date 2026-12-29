@@ -1,16 +1,17 @@
 #include "sched_fake.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 
 struct will_sched_control {
-    bool cancelled;
+    atomic_bool cancelled;
 };
 struct will_sched {
     will_sched_entry_t entry;
     void *ctx;
     will_local_thread_t id, next;
-    will_local_state_t state;
+    _Atomic(will_local_state_t) state;
     uint32_t result;
-    unsigned starts;
+    unsigned starts, stack_limit;
     bool finish_after_query;
     will_sched_control_t control;
 };
@@ -37,13 +38,17 @@ void sched_fake_tick(will_sched_t *s) {
     }
 }
 
+void sched_fake_stack_limit(will_sched_t *s, unsigned bytes) {
+    s->stack_limit = bytes;
+}
+
 unsigned sched_fake_started(const will_sched_t *s) { return s->starts; }
 
 will_status_t will_sched_sample(will_sched_t *s, uint32_t storage,
                                 will_sched_resources_t *out) {
     *out = (will_sched_resources_t){
-        .free_ram = 8192,
-        .largest_stack = 4096,
+        .free_ram = s->stack_limit ? 2 * s->stack_limit : 8192,
+        .largest_stack = s->stack_limit ? s->stack_limit : 4096,
         .storage_free = storage,
         .free_slots = !s->id,
         .load_valid = true,
@@ -78,7 +83,10 @@ will_status_t will_sched_query(will_sched_t *s, will_local_thread_t id,
     if (s->id != id || !id)
         return WILL_ERR_NOT_FOUND;
     *state = s->state;
-    *result = s->result;
+    *result =
+        (*state == WILL_THREAD_COMPLETE || *state == WILL_THREAD_CANCELLED)
+            ? s->result
+            : 0;
     /* Model a worker finishing just after the scheduler unlocks. */
     if (s->finish_after_query) {
         s->finish_after_query = false;

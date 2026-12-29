@@ -2377,6 +2377,8 @@ void test_pma_transport(void);
 void test_radio_drain(void);
 void test_ack_batch(void);
 void test_piggyback(void);
+#include "offload_cases.inc"
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -2566,6 +2568,7 @@ int main(int argc, char **argv) {
         test_cluster_board(8);
     else if (!strcmp(argv[1], "runtime"))
         test_runtime();
+    else if (!strncmp(argv[1], "offload_", 8)) test_offload(argv[1] + 8);
     else if (!strcmp(argv[1], "dthread"))
         test_dthread(false);
     else if (!strcmp(argv[1], "reap_race"))
