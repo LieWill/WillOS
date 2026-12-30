@@ -13,6 +13,9 @@
 #include <stdlib.h>
 
 #include "esp_idf_version.h"
+#ifdef CONFIG_WILL_CODE_TRAP
+enum { WILL_CODE_VIRTUAL_PAGES = 32, WILL_CODE_TRAP_PA = WILL_CODE_SIZE == 16384 ? 0x2ec000 : 0x2f0000 };
+#endif
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
 #include "esp_mmu_map.h"
 _Static_assert(CONFIG_MMU_PAGE_SIZE == WILL_CODE_SIZE, "WCODE page size");
@@ -22,7 +25,7 @@ static bool will_sdk_code_map(uint32_t va, uint32_t pa, bool enable) {
     void *mapped_va = NULL;
     int flags = 0;
 #ifdef CONFIG_WILL_CODE_TRAP
-    if (pa == 0x2f0000u)
+    if (pa == WILL_CODE_TRAP_PA)
         flags = ESP_MMU_MMAP_FLAG_PADDR_SHARED;
 #endif
     if (esp_mmu_map_virt(va, pa, WILL_CODE_SIZE, MMU_TARGET_FLASH0,
@@ -49,7 +52,7 @@ static will_wcode_loader_config_t loader;
 static uint64_t background_us;
 static _Atomic(void *) source;
 #ifdef CONFIG_WILL_CODE_TRAP
-enum { LIMIT = WILL_CODE_SLOTS - 1 };
+enum { LIMIT = WILL_CODE_SLOTS - 1 < WILL_CODE_VIRTUAL_PAGES ? WILL_CODE_SLOTS - 1 : WILL_CODE_VIRTUAL_PAGES };
 static uintptr_t previous_entry;
 static uint32_t working[64], observed;
 static bool replaceable;
@@ -279,7 +282,7 @@ void __attribute__((used, noinline)) will_code_wait(void) {
     uintptr_t pc = saved.mepc;
 #ifdef CONFIG_WILL_CODE_FAULT_TRACE
 #ifdef CONFIG_WILL_CODE_TRAP_SWEEP
-    if (!expected_probe || !(pc & 0xffffu) || pc != expected_probe)
+    if (!expected_probe || !(pc & (WILL_CODE_SIZE - 1u)) || pc != expected_probe)
 #endif
         printf("code_fault,mcause=%lu,mepc=%08lx,mtval=%08lx\n",
                (unsigned long)saved.mcause, (unsigned long)pc,
@@ -297,7 +300,7 @@ void __attribute__((used, noinline)) will_code_wait(void) {
         longjmp(unwind, 1);
     }
     for (unsigned i = 0; i < count; i++)
-        if ((held[i] >> 16) == (pc >> 16)) {
+        if ((held[i] / WILL_CODE_SIZE) == (pc / WILL_CODE_SIZE)) {
             error = WILL_ERR_IO;
             longjmp(unwind, 1);
         }
@@ -345,7 +348,7 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
 #ifdef CONFIG_WILL_CODE_TRAP
             !(offset & 1) && f->mcause == 2 &&
             (atomic_load_explicit(&trap_mask, memory_order_relaxed) &
-             (UINT32_C(1) << (offset >> 16)))
+             (UINT32_C(1) << (offset / WILL_CODE_SIZE)))
 #else
             f->mcause == 1
 #endif

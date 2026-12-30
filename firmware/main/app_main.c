@@ -31,6 +31,9 @@ bool will_wcp_load_profile(will_wcp_config_t *, will_wcp_espnow_config_t *);
 #include "willos/kernel/deadline.h"
 #include "willos/txn/nvs.h"
 #include "willos/telemetry/snapshot.h"
+#if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
+#include "willos/wcode/fault.h"
+#endif
 
 typedef struct {
     will_runtime_t *runtime;
@@ -153,6 +156,18 @@ static void run_wcp(void) {
         .open_transactions = will_txn_open_nvs,
     };
     will_app_runtime_configure(&runtime_config);
+#if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
+    /* Production shared-trap profile: a deployment that registers a served
+     * manifest uses the guarded loader by default. Keep generic runtime
+     * constructors and the software-stub profiles opt-in and independent. */
+    will_dthread_registry_t guarded_registry;
+    if (runtime_config.pages && runtime_config.offload &&
+        runtime_config.offload->serve) {
+        guarded_registry = *runtime_config.offload;
+        guarded_registry.controlled_fault = true;
+        runtime_config.offload = &guarded_registry;
+    }
+#endif
     /* A deployment hook may supply another transport. Never assume it
      * provides callback-backed credits simply because ESP-NOW did. */
     if (runtime_config.network.credit_wait &&
@@ -173,6 +188,27 @@ static void run_wcp(void) {
         ESP_LOGE(TAG, "Cluster service initialization failed");
         return;
     }
+#if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
+    /* No application manifest means no code cache access or guard programming.
+     * The WCP owner is created before the loader; it will pump requests once
+     * the loop below runs. Pulls may only block the separate code worker. */
+    if (runtime_config.pages && !will_wcode_faultable()) {
+        const will_wcode_loader_config_t loader = {
+            .pull = will_runtime_page_pull,
+            .planner = will_runtime_page_pull_plan,
+            .ctx = runtime,
+            .io = {.write_quantum = 1024, .bounce_bytes = 1024},
+        };
+        will_status_t ready = will_wcode_start_configured(runtime_config.pages, &loader);
+        if (ready != WILL_OK) {
+            ESP_LOGE(TAG, "WCODE guard initialization failed (%d): check SDK, dedicated partitions and page geometry", (int)ready);
+            while (will_runtime_close(runtime) == WILL_ERR_BUSY)
+                vTaskDelay(1);
+            return;
+        }
+        ESP_LOGI(TAG, "WCODE hardware guard: page=%u VA=0x%08x", (unsigned)WILL_CODE_SIZE, (unsigned)WILL_CODE_BASE);
+    }
+#endif
     cluster_loop_t loop = {
         .runtime = runtime,
         .previous = WILL_RUNTIME_SYNCHRONIZING,

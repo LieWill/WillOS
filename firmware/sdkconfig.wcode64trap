@@ -1,0 +1,10 @@
+# Legacy 64 KiB shared guard hardware code fault (PMA remains OFF).
+# CONFIG_WILL_C61_MMU_16K is not set
+CONFIG_WILL_CODE_FAULT=y
+CONFIG_WILL_CODE_TRAP=y
+# CONFIG_WILL_PSRAM_WINDOW is not set
+# CONFIG_WILL_PMA_WINDOW is not set
+# CONFIG_WILL_PMA_BUDDY is not set
+CONFIG_WILL_PAGE_SIZE=4096
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../config/partitions/firmware/partitions.csv"

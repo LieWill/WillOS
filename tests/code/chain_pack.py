@@ -33,7 +33,7 @@ addi a0,a0,1
     units.append(dict(id=n, file=obj, provider=1, version=1, page=n-1, functions=funcs))
 spec = out / "manifest.json"
 spec.write_text(json.dumps(dict(abi=1, units=units)))
-subprocess.run([sys.executable, "tools/willpack/pages.py", spec, out], check=True)
+subprocess.run([sys.executable, "tools/willpack/pages.py", spec, out, "--page-size", "65536"], check=True)
 with (out / "chain_images.c").open("w") as f:
     print('#include <stdint.h>', file=f)
     for n in range(1, 16):

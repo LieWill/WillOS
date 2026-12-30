@@ -81,13 +81,14 @@ WillOS/
 sudo apt install git build-essential cmake python3 libssl-dev
 git clone --branch willos-network-update https://github.com/LieWill/WillOS.git
 cd WillOS
-# 按实际 SDK 安装位置修改路径
-. ~/esp/esp-idf-v6.1.1/export.sh
+# 独立副本，不修改已安装 SDK；路径须不存在。
+tools/prepare-c61-sdk.sh ~/esp/esp-idf-v6.1.1 ~/esp/esp-idf-v6.1.1-willos
+. ~/esp/esp-idf-v6.1.1-willos/export.sh
 idf.py --version
 riscv32-esp-elf-gcc --version
 ```
 
-SDK 安装参考 [v6.1.1 官方发布](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) 和 [ESP32-C61 官方入门指南](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c61/get-started/index.html)。安装完整发布包（含子模块）和匹配工具链；普通固件不需要修改 SDK。
+SDK 安装参考 [v6.1.1 官方发布](https://github.com/espressif/esp-idf/releases/tag/v6.1.1) 和 [ESP32-C61 官方入门指南](https://docs.espressif.com/projects/esp-idf/en/v6.1.1/esp32c61/get-started/index.html)。安装完整发布包（含子模块）和匹配工具链。默认 C61 16 KiB 真实硬件缺页需要脚本安装的三个补丁；只编译 64 KiB 软件桩回退时可使用原 SDK。缺少相符的 MMU/trap 补丁时禁止生成默认固件。
 
 开发配置统一维护在 [config/](config/README.md)：Kconfig 定义、所有项目 sdkconfig 预设、分区表、公开模板及按节点的私密头配置。常用设置集中在 `config/profiles/firmware/`；旧路径的 SDKCONFIG_DEFAULTS 参数仍兼容。修改公开配置后运行 `python config/sync_legacy.py --sync` 并检查差异。
 
@@ -107,11 +108,14 @@ ctest --test-dir /tmp/willos-host --output-on-failure
 
 ```bash
 idf.py -C firmware -B /tmp/willos-local-idf611 -D SDKCONFIG=/tmp/willos-local-idf611/sdkconfig build
-# 下述为实板操作；替换实际串口设备
-idf.py -C firmware -B /tmp/willos-local-idf611 -D SDKCONFIG=/tmp/willos-local-idf611/sdkconfig -p /dev/ttyACM0 flash monitor
+
 ```
 
-默认目标为 ESP32-C61、8 MB Flash；WCP 默认关闭。正常启动日志包含平台信息和 `LOCAL`。
+默认目标为 ESP32-C61、8 MB Flash，WCODE 默认 16 KiB 硬件 MMU + 共享保护页异常恢复（真实 `mcause=2`）；WCP 默认关闭，普通 WDSM 软件页仍为 4 KiB × 256，PHY 保持 HT20 72.2 Mbps。没有注册代码 manifest 的本地固件不会初始化保护页或代码缓存。生成的 16 KiB manifest 默认为 0x42780000–0x427fffff，64 KiB 旧 manifest 必须重新打包到新的目录。
+
+**部署前务必备份。** 新默认分区表含 `will_trap16`（0x2ec000、16 KiB）及 `will_code16`（0x400000、1 MiB）。旧 `will_trap` / `will_code` 保留，不重解释旧缓存。若已有分区/用户数据覆盖新区域、或设备仍使用旧分区表，不要直接执行 `flash` 或整片擦除；需核对并明确迁移，统一升级全组。详见 [硬件缺页/回退](docs/wcode/mmu16.md)。
+
+需要临时回退时在全新构建目录将最后一个 defaults 改为 `sdkconfig.mmu16`（真实 16 KiB、软件桩）、`sdkconfig.wcode64trap`（64 KiB 共享保护页）、或 `sdkconfig.wcode64`（64 KiB 软件桩）；64 KiB 打包需显式 `--page-size 65536`。
 
 若只需复现集群交叉编译（不烧录、不需要实际无线密钥），可使用独立的 [sdkconfig.cluster](config/profiles/firmware/sdkconfig.cluster)：
 

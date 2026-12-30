@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-BASE, PAGE = 0x43E00000, 65536
+BASE, PAGE = 0x42780000, 16384
 
 
 def require(ok, reason):
@@ -14,7 +14,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def build(source, dest, prefix, page_size=65536, provider_c=None):
+def build(source, dest, prefix, page_size=16384, provider_c=None):
     require(page_size in (16384, 65536), "unsupported MMU page size")
     BASE, PAGE = (0x42780000, 16384) if page_size == 16384 else (0x43E00000, 65536)
     dest.mkdir(parents=True, exist_ok=True)
@@ -121,7 +121,7 @@ def build(source, dest, prefix, page_size=65536, provider_c=None):
             require(old["entries"].get(fid, pc) == pc, "public address moved " + name)
             entries[fid] = pc
             functions.append(f"{{{fid},{n+1},{pc%PAGE},{version}}}")
-        lines = ['#include "willos/wcode/pages.h"', 'static const will_code_page_t pages[] = {']
+        lines = ['#include "willos/wcode/pages.h"', f'_Static_assert(WILL_CODE_SIZE == {PAGE} && WILL_CODE_BASE == {BASE:#x}, "packed manifest geometry must match the target firmware");', 'static const will_code_page_t pages[] = {']
         def array(b):
             return "{" + ",".join(map(str, b)) + "}"
         provider_pages = []
@@ -231,7 +231,7 @@ if __name__ == "__main__":
     parser.add_argument("manifest", type=Path)
     parser.add_argument("dest", type=Path)
     parser.add_argument("--prefix", default="riscv32-esp-elf-")
-    parser.add_argument("--page-size", type=int, choices=(16384,65536), default=65536)
+    parser.add_argument("--page-size", type=int, choices=(16384,65536), default=16384)
     parser.add_argument("--provider-c", type=int, choices=range(1,9), help="Generate aligned immutable XIP sources for this provider")
     args = parser.parse_args()
     build(args.manifest,args.dest,args.prefix,args.page_size,args.provider_c)

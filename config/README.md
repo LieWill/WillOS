@@ -32,10 +32,10 @@ menuconfig 或本地 defaults 配置。
 
 ## 使用方式
 
-从仓库根目录，以 ESP-IDF v6.1.1 为例：
+从仓库根目录，以 ESP-IDF v6.1.1 为例。默认 WCODE 16 KiB 真实硬件缺页须先在独立 SDK 副本应用 C61、MMU16、trap16 三个补丁；从仓库根目录执行 `tools/prepare-c61-sdk.sh <已有SDK> <新的SDK目录>`，再 source 新 SDK 的 export.sh。
 
 ```sh
-# 默认 C61 本地固件。项目会自动选择 config/profiles/firmware/sdkconfig.defaults。
+# 默认 C61 本地固件：16 KiB MMU / shared trap，WCP 默认关闭。
 idf.py -C firmware -B /tmp/willos-local -D SDKCONFIG=/tmp/willos-local/sdkconfig build
 
 # 按顺序叠加预设，不改已生成的 sdkconfig。
@@ -51,7 +51,12 @@ idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkco
 公开预设；自定义路径原样保留。目标专用 `.esp32c61` 等后缀的 defaults
 保持 ESP-IDF 自动发现语义。启用新的默认值时使用新的生成目录：
 现存 `sdkconfig` 的显式值优先于 defaults，不能假设编辑 defaults
-会覆盖此前 menuconfig 选择；不要提交生成的 sdkconfig、build 或 SDK 补丁。
+会覆盖此前 menuconfig 选择；不要提交生成的 sdkconfig 或 build。
+回退按 `sdkconfig.defaults;sdkconfig.mmu16`（16 KiB 显式桩）、
+`sdkconfig.defaults;sdkconfig.wcode64trap`（64 KiB 硬件 guard）或
+`sdkconfig.defaults;sdkconfig.wcode64`（64 KiB 显式桩）。集群需保留 `sdkconfig.cluster`。
+16 KiB 默认分区布局含 0x2ec000 的 `will_trap16` 和 0x400000 的 `will_code16`；
+部署必须备份并核对空区、SDK、实际页尺寸与同批 manifest，勿自动烧录旧设备。
 
 如需自定义公共预设以外的开发设置，可将一个 defaults 文件保存到
 `config/local/`，作为列表最后一个参数（建议绝对路径）。不要直接

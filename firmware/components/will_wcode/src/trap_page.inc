@@ -5,7 +5,7 @@
 #endif
 #include <string.h>
 #include "willos/port/flash_gate.h"
-enum { TRAP_PA = 0x2f0000, VIRTUAL_PAGES = 32 };
+enum { TRAP_PA = WILL_CODE_TRAP_PA, VIRTUAL_PAGES = WILL_CODE_VIRTUAL_PAGES };
 static _Atomic uint32_t trap_mask;
 static uint32_t real_pa[VIRTUAL_PAGES];
 static bool zero_page_locked(const esp_partition_t *part) {
@@ -45,7 +45,7 @@ static bool alias_matches(uintptr_t va, uint32_t pa) {
 static bool init_aliases(void) {
     if (!will_port_flash_gate_enter()) return false;
     const esp_partition_t *part =
-        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x41, "will_trap");
+        esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x41, WILL_CODE_SIZE == 16384 ? "will_trap16" : "will_trap");
     will_port_flash_gate_leave();
     if (!part || part->address != TRAP_PA || part->size != WILL_CODE_SIZE ||
         part->encrypted || !zero_page(part))

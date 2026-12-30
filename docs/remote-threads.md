@@ -4,7 +4,7 @@
 
 ## 应用怎么用
 
-1. 用 `tools/willpack/pages.py spec.json out [--page-size 16384] [--provider-c 1]` 打包受信任 RV32 代码；各节点安装同一份 `pages.c`。它同时生成 `will_pages` 和 `will_pages_catalog`，后者按**最终链接页**而非输入对象 ID 描述依赖，并带整个已链接部署的构建标识。函数版本和容纳它的页版本无需相等。Provider 另编入其镜像并设置 `images/image_count`。热更新不得原地改写正在执行或被固定的页。
+1. 用 `tools/willpack/pages.py spec.json out [--provider-c 1]` 打包受信任 RV32 代码；各节点安装同一份 `pages.c`。它同时生成 `will_pages` 和 `will_pages_catalog`，后者按**最终链接页**而非输入对象 ID 描述依赖，并带整个已链接部署的构建标识。函数版本和容纳它的页版本无需相等。Provider 另编入其镜像并设置 `images/image_count`。热更新不得原地改写正在执行或被固定的页。
 2. 在应用的 `will_app_runtime_configure` 中设置 `config->catalog=&will_pages_catalog`、`config->pages=&will_pages` 和 `config->offload=&registry`。所有绑定为不可变静态表，函数 ID 升序、key 唯一。只发起任务的节点可设 `serve=false`。应用自己分配非零 schema ID，变更参数/返回布局时更新。运行代码是登记过的受信任固件/页，不是通用 ELF 注入或用户态沙箱。
 3. `paged=false` 时，执行节点运行本地安装的同 ABI 函数；`paged=true` 时，本地 key 只是名字，执行节点**只调用校验后映射的入口**。显式页配置见下文。共享信道上不要给每次 join 建一条新的连接。
 
@@ -64,7 +64,7 @@ if (rc == WILL_OK || (rc == WILL_ERR_TIMEOUT && job.handle.request)) {
 | `will_wdsm` | 分配代次、可读性、快照和唯一写权的唯一依据。过期结果中的引用不赋予现在的页任何权限。 |
 | `will_mmu` / `will_port` | 保持原有 C61 平台、Flash、映射和 PMA 边界；不负责 RPC 或阻塞重试。没有给未知异常新增全局处理器。 |
 
-**默认：软件缺页桩。** 对于分页 binding，worker 需要至少 16 KiB 内部栈。部署时先按 [显式 WCODE 映射](wcode/mmu16.md) 创建持久存活的 `will_port_store_t`、`will_code_backend_t`（`will_wcode_flash_explicit_backend`）以及 `will_wcode_open(&will_pages,backend)`；若此节点本身是 Provider，按生成物先注册本地 XIP 源。在 owner 任务、尚无运行中的分页线程时绑定：
+**可选回退：软件缺页桩。** 对于分页 binding，worker 需要至少 16 KiB 内部栈。部署时先按 [显式 WCODE 映射](wcode/mmu16.md) 创建持久存活的 `will_port_store_t`、`will_code_backend_t`（`will_wcode_flash_explicit_backend`）以及 `will_wcode_open(&will_pages,backend)`；若此节点本身是 Provider，按生成物先注册本地 XIP 源。在 owner 任务、尚无运行中的分页线程时绑定：
 
 ```c
 const will_wcode_loader_config_t loader = {
@@ -75,7 +75,7 @@ will_status_t rc = will_offload_set_space(will_runtime_offload(rt), space, &load
 
 空间和 manifest 必须相同；此后只允许该服务的一个 worker 操作该映射空间。页在**首次调用**时拉取，静态依赖预先固定至函数返回，不是指令粒度的透明陷阱。部署需预留不冲突的可执行窗口及正确页几何。依赖多于可固定映射数或页处于并发执行会返回明确失败，不在不安全状态尝试任意 PC。停止时先让应用任务与 worker 退出、解除绑定，再关闭空间。不要在运行中的网络回调打开 Flash、共用活跃 trap 的 VA，或在不同任务里直接操作该 space。
 
-**可选：64 KiB 受控异常。** 仅专用 C61 `CONFIG_WILL_CODE_FAULT` 构建（共享 trap 配置使用仓库匹配的 SDK 补丁）。在初始化任务中先使用**同一份** manifest 调用 `will_wcode_start_configured` 绑定现有 loader，再将 registry 的 `controlled_fault=true`；不再绑定上面的显式空间。硬件异常只在登记的 worker、有效中断/栈状态、正确异常种类及受控窗口内保存现场并改写返回点。离开异常上下文后，worker 的 trampoline 才通过独立网络 owner 拉取、校验、映射；成功后恢复原 PC，失败则结束本次作用域。**不在 ISR 等网络，不在不确定是否已经执行后改走另一条路径重跑。** 16 KiB 仍由原 CMake 守卫禁止自动 fault/PMA；在该几何上选显式桩。不支持任意线程、未受信代码、逃逸代码指针或不声明的动态调用。
+**正式 C61 默认：16 KiB 受控硬件异常（64 KiB 可回退）。** 仅专用 C61 `CONFIG_WILL_CODE_FAULT` 构建（共享 trap 配置使用仓库匹配的 SDK 补丁）。正式 `app_main` 在部署注册 manifest 后、owner 循环开始前用同一 manifest 自动初始化 loader，并把服务端 registry 切到 `controlled_fault=true`；没有 manifest 时跳过。自定义 `will_runtime_open` 应用仍需在初始化任务中自行调用 `will_wcode_start_configured` 并将 registry 的 `controlled_fault=true`。不再绑定上面的显式空间。硬件异常只在登记的 worker、有效中断/栈状态、正确异常种类及受控窗口内保存现场并改写返回点。离开异常上下文后，worker 的 trampoline 才通过独立网络 owner 拉取、校验、映射；成功后恢复原 PC，失败则结束本次作用域。**不在 ISR 等网络，不在不确定是否已经执行后改走另一条路径重跑。** 16 KiB 共享 trap 见 [16 KiB 硬件缺页](wcode/mmu16.md)；它以真实 `mcause=2`（保护页非法指令）恢复，而非 `mcause=1`。显式软件桩可通过独立回退 profile 使用；16 KiB 的 PMA/无 trap 取指访问异常路径仍由 CMake 拒绝。不支持任意线程、未受信代码、逃逸代码指针或不声明的动态调用。
 
 ## 通信与生命周期
 

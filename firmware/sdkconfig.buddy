@@ -8,3 +8,10 @@ CONFIG_WILL_PSRAM_WINDOW=y
 CONFIG_WILL_PMA_WINDOW=y
 CONFIG_WILL_PMA_BUDDY=y
 CONFIG_WILL_PSRAM_BASE=0x43c00000
+
+# Legacy fixed-window experiment; do not inherit production 16 KiB trap.
+# CONFIG_WILL_C61_MMU_16K is not set
+# CONFIG_WILL_CODE_FAULT is not set
+# CONFIG_WILL_CODE_TRAP is not set
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../config/partitions/firmware/partitions.csv"

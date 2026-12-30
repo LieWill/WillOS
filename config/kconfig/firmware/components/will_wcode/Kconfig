@@ -6,7 +6,10 @@ config WILL_C61_MMU_16K
         Requires the matching ESP-IDF MMU Kconfig patch and a separate
         will_code16 partition. WCODE uses a distinct VA window and persistent
         index; never reinterpret or erase the 64 KiB will_code cache.
-        Explicit acquire/map only; PMA and automatic code traps unsupported.
+        Production defaults select shared code traps; explicit map is a
+        selectable fallback. Shared 16 KiB code traps require
+        the additional trap16 SDK patch and separate will_trap16 partition.
+        PMA (including instruction-access-fault mode) remains unsupported.
 
 config WILL_CODE_FAULT
     bool "Experimental RV32 XIP demand paging (patched SDK)"
@@ -28,7 +31,8 @@ config WILL_CODE_TRAP
     default n
     help
         Keep verified mappings across calls. Requires the dedicated will_trap
-        partition and trusted RV32 images built with the trap-aware packer.
+        partition (will_trap16 for 16 KiB) and trusted RV32 images built
+        with the trap-aware packer.
 
 config WILL_CODE_TRAP_PROBE
     bool "Probe trap aliases before executing code"

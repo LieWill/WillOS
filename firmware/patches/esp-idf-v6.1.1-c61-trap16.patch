@@ -1,0 +1,72 @@
+--- a/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
++++ b/components/esp_hw_support/port/esp32c61/cpu_region_protect.c
+@@ -258,8 +258,12 @@
+ #endif
+
+ #if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
++#if CONFIG_MMU_PAGE_SIZE == 16384
++    PMP_ENTRY_SET(13, PMPADDR_NAPOT(0x42780000u, 0x42800000u), PMP_NAPOT | RX);
++#else
+     PMP_ENTRY_SET(13, PMPADDR_NAPOT(0x43e00000u, 0x44000000u), PMP_NAPOT | RX);
+ #endif
++#endif
+     // 5. Peripheral addresses
+     const uint32_t pmpaddr12 = PMPADDR_NAPOT(SOC_PERIPHERAL_LOW, SOC_PERIPHERAL_HIGH);
+     PMP_ENTRY_SET(12, pmpaddr12, PMP_NAPOT | RW);
+--- a/components/esp_mm/esp_mmu_map.c
++++ b/components/esp_mm/esp_mmu_map.c
+@@ -352,6 +352,20 @@
+     return found_region_id;
+ }
+
++#if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
++#if CONFIG_MMU_PAGE_SIZE == 16384
++#define WILL_CODE_VA_FIRST 0x42780000u
++#define WILL_CODE_VA_END   0x42800000u
++#define WILL_CODE_GUARD_PA 0x2ec000u
++#define WILL_CODE_LINEAR_LIMIT 0x780000u
++#else
++#define WILL_CODE_VA_FIRST 0x43e00000u
++#define WILL_CODE_VA_END   0x44000000u
++#define WILL_CODE_GUARD_PA 0x2f0000u
++#define WILL_CODE_LINEAR_LIMIT 0x1e00000u
++#endif
++#endif
++
+ esp_err_t esp_mmu_map_reserve_block_with_caps(size_t size, mmu_mem_caps_t caps, mmu_target_t target, const void **out_ptr)
+ {
+     ESP_RETURN_ON_FALSE(out_ptr, ESP_ERR_INVALID_ARG, TAG, "null pointer");
+@@ -368,7 +382,7 @@
+
+     laddr = (uint32_t)s_mmu_ctx.mem_regions[found_region_id].free_head;
+ #if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
+-    if (laddr + aligned_size > 0x1e00000u) return ESP_ERR_NOT_FOUND;
++    if (laddr + aligned_size > WILL_CODE_LINEAR_LIMIT) return ESP_ERR_NOT_FOUND;
+ #endif
+     s_mmu_ctx.mem_regions[found_region_id].free_head += aligned_size;
+     s_mmu_ctx.mem_regions[found_region_id].max_slot_size -= aligned_size;
+@@ -563,10 +577,10 @@
+ #if CONFIG_WILL_CODE_TRAP && !BOOTLOADER_BUILD
+                 /* Only the dedicated zero page may have identical WCODE aliases. */
+                 if (allow_overlap && target == MMU_TARGET_FLASH0 &&
+-                    paddr_start == 0x2f0000u && size == 65536u &&
+-                    vaddr_start >= 0x43e00000u && vaddr_start < 0x44000000u &&
++                    paddr_start == WILL_CODE_GUARD_PA && size == CONFIG_MMU_PAGE_SIZE &&
++                    vaddr_start >= WILL_CODE_VA_FIRST && vaddr_start < WILL_CODE_VA_END &&
+                     mem_block->paddr_start == paddr_start && mem_block->size == size &&
+-                    mem_block->vaddr_start >= 0x43e00000u && mem_block->vaddr_start < 0x44000000u) {
++                    mem_block->vaddr_start >= WILL_CODE_VA_FIRST && mem_block->vaddr_start < WILL_CODE_VA_END) {
+                     continue;
+                 }
+ #endif
+@@ -644,8 +658,8 @@
+             /* If we have no virtual address to map to, we need to find a block that has enough space */
+             if (vaddr_start == 0 && slot_len >= aligned_size) {
+ #if CONFIG_WILL_CODE_FAULT && !BOOTLOADER_BUILD
+-                _Static_assert(CONFIG_MMU_PAGE_SIZE == 65536 && SOC_MMU_LINEAR_ADDRESS_REGION_NUM == 1, "WCODE layout");
+-                if (last_end + aligned_size > 0x1e00000u) {
++                _Static_assert((CONFIG_MMU_PAGE_SIZE == 65536 || CONFIG_MMU_PAGE_SIZE == 16384) && SOC_MMU_LINEAR_ADDRESS_REGION_NUM == 1, "WCODE layout");
++                if (last_end + aligned_size > WILL_CODE_LINEAR_LIMIT) {
+                     ret = ESP_ERR_NOT_FOUND;
+                     goto err;
+                 }

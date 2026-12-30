@@ -54,3 +54,11 @@ int main(void) {
             str(components/"will_wcode/src/catalog.c"),str(components/"will_wcode/src/pages.c"),
             str(out/"pages.c"),str(work/"check.c"),"-lcrypto","-o",str(out/"check"))
         run(str(out/"check"))
+
+    production=work/"default"
+    run(sys.executable,str(root/"tools/willpack/pages.py"),str(work/"spec.json"),str(production),"--prefix",prefix,"--provider-c","1")
+    assert json.loads((production/"layout.json").read_text())["page_size"]==16384
+    assert (production/"pages.c").read_bytes()==(work/"16384"/"pages.c").read_bytes()
+    # A receiver without provider_c still rejects a wrong-size manifest at compile time.
+    mismatch=subprocess.run([cc,"-std=gnu11","-I"+str(components/"will_common/include"),"-I"+str(components/"will_wcode/include"),"-fsyntax-only",str(production/"pages.c")],capture_output=True)
+    assert mismatch.returncode and b"packed manifest geometry" in mismatch.stderr
