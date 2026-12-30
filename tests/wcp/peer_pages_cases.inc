@@ -1,6 +1,6 @@
 /* Clocked, authenticated WCP; only workload delay/time below is simulated. */
-static void peer_nodes(void) {
-    master=1; size=4; wide=true; managed_page=4096;
+static void peer_nodes_count(unsigned n) {
+    master=1; size=n; wide=true; managed_page=4096;
     for (unsigned id=1;id<=size;++id) {
         cluster_node(id,1);
         assert(will_txn_enable_peer_pages(nodes[id].txn));
@@ -8,12 +8,13 @@ static void peer_nodes(void) {
         nodes[id].memory=will_wdsm_memory_create(nodes[id].wcp,nodes[id].txn,nodes[id].addresses);
         assert(nodes[id].memory);
     }
-    advance(1200);
+    advance(n==9?3800:1200);
     for (unsigned i=1;i<=size;++i) {
         will_wdsm_peer_stats_t s; assert(will_wdsm_peer_stats(nodes[i].memory,&s));
         assert(s.online);
     }
 }
+static void peer_nodes(void) { peer_nodes_count(4); }
 static will_mem_ref_t peer_object(void) {
     will_mem_ref_t ref; wdsm_result_t r={0};
     assert(will_mem_alloc(nodes[2].memory,4096,&ref,1200,wdsm_done,&r)==WILL_OK);
@@ -258,4 +259,118 @@ static void test_peer_runtime(void) {
         assert(will_runtime_close(nodes[i].runtime)==WILL_OK);
         nodes[i].runtime=NULL; nodes[i].wcp=NULL;
     }
+}
+
+/* Linux host simulation: distinct per-node process aliases represent the
+ * same logical address. Never interpret this as C61 PMA verification. */
+static int guard_fault[2], guard_wake[2];
+static uintptr_t guard_expected;
+static void guarded_signal(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    uintptr_t addr=(uintptr_t)info->si_addr;
+    char ok=0;
+    if (sig!=SIGSEGV || info->si_code!=SEGV_ACCERR ||
+        addr<guard_expected || addr-guard_expected>=4096 ||
+        write(guard_fault[1],&addr,sizeof(addr))!=sizeof(addr) ||
+        read(guard_wake[0],&ok,1)!=1 || ok!='Y') _exit(101);
+}
+typedef struct { volatile uint32_t *p; unsigned phase; uint32_t sum; } guard_job_t;
+static void *guard_worker(void *arg) {
+    guard_job_t *j=arg;
+    if (j->phase==0)
+        for (uint32_t i=0;i<1024;++i) j->p[i]=i;
+    else if (j->phase==1)
+        for (uint32_t i=0;i<1024;++i) j->p[i]*=2;
+    else {
+        for (uint32_t i=0;i<1024;++i) {
+            uint32_t v=j->p[i];
+            assert(v==2*i);
+            j->sum+=v;
+        }
+    }
+    return NULL;
+}
+/* A stale or forbidden VA must actually fault, not merely fail an API. */
+static void guard_denied(const volatile uint32_t *ptr) {
+    pid_t pid=fork();
+    assert(pid>=0);
+    if (!pid) {
+        signal(SIGSEGV,SIG_DFL);
+        volatile uint32_t v=*ptr;
+        (void)v;
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(pid,&status,0)==pid && WIFSIGNALED(status) && WTERMSIG(status)==SIGSEGV);
+}
+/* Faulting worker executes ordinary loads/stores. Only the owner resolves. */
+static void guard_run(will_wdsm_memory_t *m,will_mem_ref_t ref,
+                      guard_job_t *j,volatile uint32_t *other) {
+    pthread_t t;
+    guard_expected=(uintptr_t)j->p;
+    assert(pthread_create(&t,NULL,guard_worker,j)==0);
+    uintptr_t fault;
+    assert(read(guard_fault[0],&fault,sizeof(fault))==sizeof(fault));
+    wdsm_result_t r={0};
+    assert(will_vmem_resolve(m,ref,fault,1500,wdsm_done,&r)==WILL_OK);
+    for(unsigned n=0;n<1500&&!r.calls;++n) advance(1);
+    assert(r.calls==1 && r.status==WILL_OK);
+    if(other) guard_denied(other);  /* before destination starts writing */
+    assert(write(guard_wake[1],"Y",1)==1 && pthread_join(t,NULL)==0);
+}
+static void test_peer_guarded(void) {
+    const unsigned dst=WILL_WCP_MAX_NODES==9?9:3;
+    peer_nodes_count(dst==9?9:4);
+    will_wdsm_memory_t *a=nodes[2].memory,*b=nodes[dst].memory;
+    assert(will_mem_enable_peer_guarded(a) && will_mem_enable_peer_guarded(b));
+    assert(!will_mem_enable_peer_guarded(a));
+    wdsm_result_t r={0};
+    will_mem_ref_t ref;
+    assert(will_mem_alloc(a,4096,&ref,1500,wdsm_done,&r)==WILL_OK);
+    advance(900); assert(r.calls==1 && r.status==WILL_OK);
+    guard_job_t x={.p=will_mem_peer_guarded_pointer(a,ref)},
+                y={.p=will_mem_peer_guarded_pointer(b,ref),.phase=1};
+    assert(x.p && y.p && x.p!=y.p);
+    guard_denied(x.p); guard_denied(y.p);
+    assert(pipe(guard_fault)==0 && pipe(guard_wake)==0);
+    struct sigaction prev,sa={.sa_sigaction=guarded_signal,.sa_flags=SA_SIGINFO};
+    sigemptyset(&sa.sa_mask); assert(!sigaction(SIGSEGV,&sa,&prev));
+    guard_run(a,ref,&x,y.p);
+    assert(x.p[1023]==1023);
+    assert(will_mem_peer_lock(a,ref,true)==WILL_OK); guard_denied(x.p);
+    assert(will_mem_peer_lock(a,ref,false)==WILL_OK);
+    r=(wdsm_result_t){0};
+    assert(will_vmem_resolve(a,ref,(uintptr_t)x.p,100,wdsm_done,&r)==WILL_OK &&
+           r.calls==1 && r.status==WILL_OK);
+    assert(x.p[1023]==1023);
+    /* Lose TAKEN: source still must stay inaccessible; target may publish. */
+    drop_src=dst; drop_forever=WILL_WCP_P2P_TAKEN;
+    guard_run(b,ref,&y,x.p);
+    assert(y.p[1023]==2046);
+    guard_denied(x.p);
+    will_wdsm_peer_stats_t stats;
+    assert(will_wdsm_peer_stats(a,&stats) && stats.frozen==1);
+    isolated=2; advance(1300); guard_denied(x.p);
+    isolated=drop_src=drop_forever=0; advance(2200);
+    assert(will_wdsm_peer_stats(a,&stats)&&!stats.frozen);
+    x.phase=2;
+    guard_run(a,ref,&x,y.p);
+    assert(x.sum==1047552);
+    advance(500); guard_denied(y.p);
+    r=(wdsm_result_t){0};
+    assert(will_mem_free(a,ref,1500,wdsm_done,&r)==WILL_OK);
+    guard_denied(x.p);
+    advance(1200); assert(r.calls==1&&r.status==WILL_OK);
+    will_mem_ref_t stale=ref;
+    r=(wdsm_result_t){0};
+    assert(will_mem_alloc(a,4096,&ref,1500,wdsm_done,&r)==WILL_OK);
+    advance(1200); assert(r.calls==1&&r.status==WILL_OK);
+    assert(stale.address==ref.address && stale.generation!=ref.generation);
+    r=(wdsm_result_t){0};
+    assert(will_vmem_resolve(a,stale,(uintptr_t)x.p,500,wdsm_done,&r)!=WILL_OK);
+    assert(!r.calls); guard_denied(x.p);
+    assert(will_vmem_resolve(a,ref,(uintptr_t)x.p+4096,500,wdsm_done,&r)==WILL_ERR_INVALID);
+    assert(!sigaction(SIGSEGV,&prev,NULL));
+    for(unsigned i=0;i<2;++i) {close(guard_fault[i]);close(guard_wake[i]);}
+    printf("guarded peer PASS nodes=%u sum=%u native faults=3 ACK loss/partition/stale/locked denied\n",size,x.sum);
 }

@@ -19,7 +19,7 @@ static void p_hquarantine(will_wdsm_memory_t *m,unsigned pg) {
     m->peer->quarantine[pg/32]|=p_hbit(pg);
     m->peer->view.owner[pg]=P_CONFLICT;
     object_t *o=&m->managed->objects[pg];
-    if(o->state==VALID) {o->state=FROZEN;will_page_pool_freeze(&m->managed->pool,pg);}
+    if(o->state==VALID) {will_page_pool_freeze(&m->managed->pool,pg);o->state=FROZEN;}
 }
 static bool p_hmerge(will_wdsm_memory_t *m,const peer_key_t *k,bool direct) {
     peer_pages_t *p=m->peer; unsigned pg=k->page;

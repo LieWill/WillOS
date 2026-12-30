@@ -86,6 +86,14 @@ will_status_t will_mem_peer_lock(will_wdsm_memory_t *,will_mem_ref_t,bool locked
 /* Enable once, immediately after creation, before any directory operations. */
 bool will_mem_enable_window(will_wdsm_memory_t *);
 bool will_mem_faultable(const will_wdsm_memory_t *);
+/* Experimental Linux-only fault simulation. Call on the owner before any
+ * allocation. Each simulated node has a different host VA for the same
+ * logical page. No production PMA claim. No grant is conferred by pointer().
+ * A controlled fault harness supplies its bound generation to resolve().
+ * The old address may be reused after FREE: all application references
+ * must have left their scope before FREE, just like the native design. */
+bool will_mem_enable_peer_guarded(will_wdsm_memory_t *);
+void *will_mem_peer_guarded_pointer(const will_wdsm_memory_t *,will_mem_ref_t);
 typedef void (*will_mem_visit_t)(will_status_t, void *data, uint32_t bytes,
                                  void *ctx);
 /* Automatic acquisition followed by scoped native access on the service task.

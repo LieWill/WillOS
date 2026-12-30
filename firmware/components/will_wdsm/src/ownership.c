@@ -144,8 +144,22 @@ bool will_mem_enable_window(will_wdsm_memory_t *m) {
     return ok;
 }
 
+bool will_mem_enable_peer_guarded(will_wdsm_memory_t *m) {
+    return m && m->peer && m->managed && !m->managed->started &&
+        m->managed->pooled && will_page_pool_enable_guarded(&m->managed->pool);
+}
+void *will_mem_peer_guarded_pointer(const will_wdsm_memory_t *m, will_mem_ref_t ref) {
+    will_page_id_t page;
+    uint32_t offset;
+    if (!m || !m->peer || !m->managed || !ref.generation ||
+        !will_gaddr_locate(m->directory,ref.address,&page,&offset) || offset)
+        return NULL;
+    /* An address is not a grant. The fault service validates the live ref. */
+    return will_page_pool_guard_address(&m->managed->pool,page);
+}
 bool will_mem_faultable(const will_wdsm_memory_t *m) {
-    return m && m->managed && m->managed->window.faultable;
+    return m && m->managed && (m->managed->window.faultable ||
+                               will_page_pool_guarded(&m->managed->pool));
 }
 void will_wdsm_set_wake(will_wdsm_memory_t *m, void (*wake)(void *), void *ctx) {
     if (m) {
@@ -1425,8 +1439,13 @@ static void acquired(will_status_t status, will_page_id_t page, void *ctx) {
             bytes = entry.bytes;
         }
     }
-    if (op.resume)
+    if (op.resume) {
+        if (status==WILL_OK && will_page_pool_guarded(&op.memory->managed->pool)) {
+            if (!will_page_pool_grant(&op.memory->managed->pool,page)) status=WILL_ERR_IO;
+            else will_page_pool_dirty(&op.memory->managed->pool,page);
+        }
         op.resume(status, page, op.ctx);
+    }
     else {
         if (status == WILL_OK && op.memory->managed->pooled)
             will_page_pool_dirty(&op.memory->managed->pool, page);
@@ -1454,8 +1473,13 @@ static will_status_t access_request(will_wdsm_memory_t *m, will_mem_ref_t ref, u
             result = writable(m);
             if (result != WILL_OK) return result;
         }
-        if (resume)
+        if (resume) {
+            if (will_page_pool_guarded(&m->managed->pool)) {
+                if (!will_page_pool_grant(&m->managed->pool,page)) return WILL_ERR_IO;
+                will_page_pool_dirty(&m->managed->pool,page);
+            }
             resume(WILL_OK, page, ctx);
+        }
         else {
             if (m->managed->pooled) will_page_pool_dirty(&m->managed->pool, page);
             visit(WILL_OK, application_ptr(m->managed, page), entry.bytes, ctx);
@@ -1487,9 +1511,15 @@ will_status_t will_vmem_resolve(will_wdsm_memory_t *m, will_mem_ref_t ref, uintp
         return WILL_ERR_UNSUPPORTED;
     will_page_id_t page;
     uint32_t offset;
-    if (!will_gaddr_locate(m->directory, fault, &page, &offset) ||
-        fault - offset != ref.address)
+    if (will_page_pool_guarded(&m->managed->pool)) {
+        uintptr_t origin=(uintptr_t)will_mem_peer_guarded_pointer(m,ref);
+        if (!origin || fault<origin || fault-origin>=WILL_POOL_PAGE_BYTES)
+            return WILL_ERR_INVALID;
+        offset=(uint32_t)(fault-origin);
+    } else if (!will_gaddr_locate(m->directory, fault, &page, &offset) ||
+               fault - offset != ref.address) {
         return WILL_ERR_INVALID;
+    }
     return access_request(m, ref, timeout, NULL, done, ctx, offset);
 }
 

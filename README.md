@@ -214,4 +214,5 @@ ctest --test-dir /tmp/willos-host -R 'wcp_serial_(single_fetch|single_move|press
 | 函数目录、ELF、分页加载 | [代码加载](docs/code-loading.md) · [分页实验](docs/code-paging.md) · [WCODE 例程](tests/wcp/wcode/README.md) · [WCP 与 WCODE Flash V3](docs/wcp/flash-v3.md) |
 | 固件生命周期、模块与应用 | [运行时](docs/runtime.md) · [组件索引](firmware/components/README.md) |
 | 主机回归、板级实验与实测计划 | [测试说明](tests/wcp/README.md) · [实机基准模板](docs/wcp/benchmark_report.md) |
+| 透明内存阶段 1（实验，不是 C61 默认） | [实施与单板探针操作说明](docs/transparent-stage1.md) |
 | 开发进度与历史方案 | [实施状态](docs/implementation-status.md) · [历史规划](docs/archive/planning/README.md) |

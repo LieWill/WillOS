@@ -47,6 +47,8 @@ if(WILL_TEST_NINE)
     endforeach()
     target_compile_definitions(test_wcp9 PRIVATE CONFIG_WILL_CLUSTER_NINE=1)
     add_test(NAME wcp9_broadcast_capacity COMMAND test_wcp9 broadcast_capacity)
+    add_test(NAME wcp9_peer_guarded COMMAND test_wcp9 peer_guarded)
+    set_tests_properties(wcp9_peer_guarded PROPERTIES TIMEOUT 30)
     foreach(scenario IN ITEMS idle_traffic traffic_idle traffic_half traffic_move traffic_loss offline_bitmap roster quorum before frozen fragment publish dual contention lease aba reboot chain recovered contradiction term digest hints)
         add_test(NAME wcp9_${scenario} COMMAND test_wcp9 nine_${scenario})
     endforeach()
@@ -55,7 +57,7 @@ if(WILL_TEST_NINE)
     endforeach()
 endif()
 foreach(scenario
-        peer_pages_fast peer_pages_serial peer_serial_order peer_small_page peer_pages_ack peer_pages_offline
+        peer_guarded peer_pages_fast peer_pages_serial peer_serial_order peer_small_page peer_pages_ack peer_pages_offline
         peer_pages_runtime peer_pages_free peer_pages_lock peer_pages_chain peer_pages_reboot peer_pages_reorder
         peer_pages_bench legacy_pages_bench
         piggyback wcode_piggyback
@@ -81,7 +83,7 @@ foreach(scenario
         local_heap vmem_group vmem_fault vmem_abort vmem_scoped runtime star2 star4 star8)
     add_test(NAME wcp_${scenario} COMMAND test_wcp ${scenario})
 endforeach()
-set_tests_properties(wcp_v2_pin PROPERTIES TIMEOUT 30)
+set_tests_properties(wcp_v2_pin wcp_peer_guarded PROPERTIES TIMEOUT 30)
 
 set_tests_properties(wcp_vmem_fault PROPERTIES TIMEOUT 15)
 
@@ -217,3 +219,16 @@ add_executable(test_buddy buddy.c)
 target_include_directories(test_buddy PRIVATE "${parts}/will_mmu/include")
 target_compile_options(test_buddy PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME buddy COMMAND test_buddy)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    add_executable(test_footer16 wcode/test_footer.c "${parts}/will_wcode/src/footer.c" "${parts}/will_wcode/src/pages.c")
+    target_include_directories(test_footer16 PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_definitions(test_footer16 PRIVATE WILL_WCODE_MMU16_TEST=1)
+    target_compile_options(test_footer16 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_footer16 PRIVATE OpenSSL::Crypto Threads::Threads)
+    if(WCP_SANITIZE)
+        target_compile_options(test_footer16 PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(test_footer16 PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_footer16 COMMAND test_footer16)
+endif()

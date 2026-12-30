@@ -237,7 +237,11 @@ static void p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
     object_t *o=&m->managed->objects[k->page];
     if (o->state!=FROZEN || !matches(o,k->gen,k->serial,k->bytes)) return;
     uint8_t b[PEER_H+4]; p_body(b,k); will_write_le(b+PEER_H,s->crc,4);
-    if (p_send(m,k->target,WILL_WCP_P2P_TRANSFER,k->id,b,sizeof(b),o->ram.data,k->bytes)==WILL_WCP_OK) {
+    /* WCP copies into its own reserved TX buffer synchronously. The service
+     * alias remains immutable while this transfer is outstanding. */
+    const uint8_t *frozen=will_page_pool_frozen_data(&m->managed->pool,k->page);
+    if (!frozen || frozen!=o->ram.data) return;
+    if (p_send(m,k->target,WILL_WCP_P2P_TRANSFER,k->id,b,sizeof(b),frozen,k->bytes)==WILL_WCP_OK) {
         ++m->peer->stats.data_tx;
         if (s->attempts<4) ++s->attempts;
     } else s->retry=p_after(now,10);
@@ -404,7 +408,7 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             if (!w->sent || !p_same(&w->key,&k) || !w->stage) continue;
             const uint8_t *bytes=msg->data+PEER_H+4;
             if (checksum(bytes,k.bytes)!=will_read_le(msg->data+PEER_H,4)) return false;
-            memcpy(w->stage,bytes,k.bytes);
+            if (!will_page_pool_store_staged(&m->managed->pool,k.page,w->stage,bytes,k.bytes)) return false;
             *o=(object_t){.ram={w->stage,k.bytes},.state=VALID,.generation=k.gen,.ownership=k.serial+1};
             will_page_pool_publish(&m->managed->pool,k.page);
             p_record(p,k.page,k.gen,m->local,k.serial+1); p_hmerge(m,&k,true);
@@ -467,8 +471,12 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
     will_wcp_peer_limits_t caps;
     if (!will_wcp_peer_limits(net,k.target,&caps) || !caps.secure ||
         caps.max_message<PEER_H+4u+k.bytes) return false;
-    *s=(peer_send_t){.key=k,.crc=checksum(o->ram.data,k.bytes)};
-    o->state=FROZEN; will_page_pool_freeze(&m->managed->pool,k.page);
+    /* Linearization of source revocation precedes even the first CRC read.
+     * All later reads use the immutable service-private backing. */
+    will_page_pool_freeze(&m->managed->pool,k.page); o->state=FROZEN;
+    const uint8_t *frozen=will_page_pool_frozen_data(&m->managed->pool,k.page);
+    if (!frozen || frozen!=o->ram.data) abort();
+    *s=(peer_send_t){.key=k,.crc=checksum(frozen,k.bytes)};
     p_data(m,s,now); ownership_wake(m); return true;
 }
 
@@ -707,7 +715,7 @@ static will_status_t p_free_away(will_wdsm_memory_t *m,uint8_t pg,
         .source_epoch=will_wcp_epoch(m->net),.target_epoch=will_txn_view(m->txn)->epoch[memory_leader(m)],
         .gen=e->generation,.serial=e->ownership,.bytes=(uint16_t)e->bytes},
         .deadline=now+ms,.done=done,.ctx=ctx};
-    o->state=FROZEN; will_page_pool_freeze(&m->managed->pool,pg);
+    will_page_pool_freeze(&m->managed->pool,pg); o->state=FROZEN;
     ownership_wake(m); return WILL_OK;
 }
 static void p_retire_decided(will_status_t status,will_page_id_t pg,void *ctx) {
@@ -746,9 +754,14 @@ will_status_t will_mem_peer_lock(will_wdsm_memory_t *m,will_mem_ref_t ref,bool l
     peer_hint_t route=p_hint(m,pg), *r=&route; object_t *o=&m->managed->objects[pg];
     if (r->gen!=ref.generation || r->node!=m->local || o->state!=VALID ||
         !matches(o,r->gen,r->serial,r->bytes)) return WILL_ERR_REJECTED;
-    if (p_retiring(m,pg) || move_by_page(m->managed,pg) || will_gaddr_local_pending(m->directory,pg))
+    if (p_retiring(m,pg) || move_by_page(m->managed,pg) ||
+        (m->managed->pinned && m->managed->pin_page==pg) ||
+        will_gaddr_local_pending(m->directory,pg))
         return WILL_ERR_BUSY;
     uint32_t mask=UINT32_C(1)<<(pg%32);
-    if (locked) m->peer->locks[pg/32]|=mask; else m->peer->locks[pg/32]&=~mask;
+    if (locked) {
+        if (!will_page_pool_revoke(&m->managed->pool,pg)) return WILL_ERR_IO;
+        m->peer->locks[pg/32]|=mask;
+    } else m->peer->locks[pg/32]&=~mask;
     ownership_wake(m); return WILL_OK;
 }

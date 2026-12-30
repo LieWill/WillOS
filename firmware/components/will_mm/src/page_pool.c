@@ -1,3 +1,8 @@
+#ifndef ESP_PLATFORM
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include "willos/mm/page_pool.h"
 #include <stdlib.h>
 #include <string.h>
@@ -55,8 +60,91 @@ bool will_page_pool_open(will_page_pool_t *p) {
     }
     return true;
 }
+bool will_page_pool_guarded(const will_page_pool_t *p) {
+#ifdef ESP_PLATFORM
+    (void)p;
+    return false;
+#else
+    return p && p->guarded_application;
+#endif
+}
+bool will_page_pool_enable_guarded(will_page_pool_t *p) {
+#ifdef ESP_PLATFORM
+    (void)p;
+    return false;
+#else
+    if (!p || !p->groups[0] || p->guarded_application ||
+        will_page_pool_count(&p->allocated) || sysconf(_SC_PAGESIZE) != WILL_POOL_PAGE_BYTES)
+        return false;
+    const size_t size = WILL_POOL_PAGES * WILL_POOL_PAGE_BYTES;
+    int fd = memfd_create("will-peer-pool", MFD_CLOEXEC);
+    if (fd < 0) return false;
+    if (ftruncate(fd, size)) { close(fd); return false; }
+    uint8_t *storage = mmap(NULL,size,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    uint8_t *app = mmap(NULL,size,PROT_NONE,MAP_SHARED,fd,0);
+    close(fd);
+    if (storage == MAP_FAILED || app == MAP_FAILED) {
+        if (storage != MAP_FAILED) munmap(storage,size);
+        if (app != MAP_FAILED) munmap(app,size);
+        return false;
+    }
+    will_page_pool_close(p);
+    memset(p->resident, WILL_POOL_NO_GROUP, sizeof(p->resident));
+    p->guarded_storage=storage;
+    p->guarded_application=app;
+    for (unsigned i=0;i<WILL_POOL_GROUPS;++i) p->groups[i]=storage+i*GROUP_BYTES;
+    return true;
+#endif
+}
+void *will_page_pool_guard_address(const will_page_pool_t *p, unsigned page) {
+#ifndef ESP_PLATFORM
+    if (will_page_pool_guarded(p) && page<WILL_POOL_PAGES)
+        return p->guarded_application + page*WILL_POOL_PAGE_BYTES;
+#else
+    (void)p; (void)page;
+#endif
+    return NULL;
+}
+bool will_page_pool_grant(will_page_pool_t *p, unsigned page) {
+    if (!will_page_pool_test(p ? &p->valid : NULL,page)) return false;
+#ifndef ESP_PLATFORM
+    void *app=will_page_pool_guard_address(p,page);
+    if (app) return mprotect(app,WILL_POOL_PAGE_BYTES,PROT_READ|PROT_WRITE)==0;
+#endif
+    return true;
+}
+bool will_page_pool_revoke(will_page_pool_t *p, unsigned page) {
+    if (!p || page>=WILL_POOL_PAGES) return false;
+#ifndef ESP_PLATFORM
+    void *app=will_page_pool_guard_address(p,page);
+    if (app) return mprotect(app,WILL_POOL_PAGE_BYTES,PROT_NONE)==0;
+#endif
+    return true;
+}
+const uint8_t *will_page_pool_frozen_data(will_page_pool_t *p, unsigned page) {
+    if (!p || !p->groups[0] || !will_page_pool_test(&p->allocated,page) ||
+        will_page_pool_test(&p->valid,page)) return NULL;
+    return where(p,page);
+}
+bool will_page_pool_store_staged(will_page_pool_t *p,unsigned page,
+                                uint8_t *stage,const void *bytes,size_t count) {
+    if (!stage || !bytes || count!=WILL_POOL_PAGE_BYTES ||
+        will_page_pool_frozen_data(p,page)!=stage) return false;
+    memcpy(stage,bytes,count);
+    return true;
+}
 void will_page_pool_close(will_page_pool_t *p) {
     if (!p) return;
+#ifndef ESP_PLATFORM
+    if (p->guarded_storage) {
+        const size_t size=WILL_POOL_PAGES*WILL_POOL_PAGE_BYTES;
+        if (munmap(p->guarded_application,size)) abort();
+        memset(p->guarded_storage,0,size);
+        if (munmap(p->guarded_storage,size)) abort();
+        *p=(will_page_pool_t){0};
+        return;
+    }
+#endif
     for (unsigned i = 0; i < WILL_POOL_GROUPS; ++i) {
         if (p->groups[i]) {
             memset(p->groups[i], 0, GROUP_BYTES);
@@ -94,6 +182,9 @@ void will_page_pool_publish(will_page_pool_t *p, unsigned page) {
 }
 void will_page_pool_freeze(will_page_pool_t *p, unsigned page) {
     if (!p || page >= WILL_POOL_PAGES || !bit(&p->allocated, page)) abort();
+    /* Revoke hardware/software alias before invalidating the metadata.
+     * If revoke fails we cannot safely transfer or release the bytes. */
+    if (!will_page_pool_revoke(p,page)) abort();
     set(&p->valid, page, false);
     set(&p->mapped, page, false);
 }

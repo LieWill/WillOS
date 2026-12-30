@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/wait.h>
 #include "../../firmware/components/will_wdsm/src/peer_serial.h"
 
 typedef struct {
@@ -2397,7 +2398,8 @@ int main(int argc, char **argv) {
         return 0;
     }
 #endif
-    if (!strcmp(argv[1], "peer_small_page")) test_peer_small_page();
+    if (!strcmp(argv[1], "peer_guarded")) test_peer_guarded();
+    else if (!strcmp(argv[1], "peer_small_page")) test_peer_small_page();
     else if (!strcmp(argv[1], "peer_pages_fast") || !strcmp(argv[1],"peer_pages_serial"))
         test_peer_fast(!strcmp(argv[1],"peer_pages_serial"));
     else if (!strcmp(argv[1],"peer_pages_ack")) test_peer_lost_ack();

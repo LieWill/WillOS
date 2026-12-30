@@ -1,0 +1,2 @@
+# Reuse canonical symbols without linking the production exception backend.
+rsource "../../../firmware/components/will_wcode/Kconfig"
