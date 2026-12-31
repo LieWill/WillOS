@@ -22,6 +22,13 @@ enum phase {
     RETRY,
     FAILED
 };
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+extern unsigned will_pair_guard_get_mode(void);
+extern bool will_pair_preflight_local(will_wdsm_memory_t *,will_mem_ref_t);
+static volatile unsigned loads,stores,restores;
+static volatile uintptr_t last_pc;
+void will_pair_fault_sample(unsigned *l,unsigned *s,unsigned *r,uintptr_t *pc){*l=loads;*s=stores;*r=restores;*pc=last_pc;}
+#endif
 static struct {
     _Atomic unsigned phase;
     TaskHandle_t worker, service;
@@ -93,6 +100,12 @@ void will_fault_poll(will_wdsm_memory_t *m) {
                     slot.bytes = entry.bytes;
             }
         }
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+        if(status==WILL_OK &&
+           will_mem_peer_guarded_pointer(m,slot.ref)!=(void*)(uintptr_t)slot.ref.address)
+            status=WILL_ERR_UNSUPPORTED;
+        if(status==WILL_OK)(void)will_pair_preflight_local(m,slot.ref);
+#endif
         complete(status, slot.page, NULL);
     } else if (slot.phase == REQUEST) {
         slot.phase = IN_FLIGHT;
@@ -164,6 +177,9 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
         !xPortInIsrContext() && xTaskGetCurrentTaskHandle() == slot.worker) {
         if (phase == RUNNING && (f->mcause == 5 || f->mcause == 7) &&
             (uintptr_t)f->mtval - (uintptr_t)slot.ref.address < slot.bytes) {
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+            if(f->mcause==5)++loads;else ++stores;last_pc=f->mepc;
+#endif
             slot.saved = *f;
             slot.phase = TRAPPED;
             f->mepc = (long)trampoline;
@@ -171,6 +187,9 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
         }
         if (phase == RETRY && f->mcause == 11 &&
             f->mepc == (long)will_fault_return && f->sp == slot.saved.sp) {
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+            ++restores;
+#endif
             *f = slot.saved;
             slot.phase = RUNNING;
             return;

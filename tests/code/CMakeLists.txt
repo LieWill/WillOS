@@ -5,3 +5,8 @@ set(EXTRA_COMPONENT_DIRS "../../firmware/components")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 idf_build_set_property(MINIMAL_BUILD ON)
 project(will_code_probe)
+
+if(WCODE_MODE STREQUAL "footer-goal")
+    idf_component_get_property(FOOTER_LIB will_wcode COMPONENT_LIB)
+    target_compile_definitions(${FOOTER_LIB} PRIVATE WILL_FOOTER_SCRATCH_FIXTURE=1)
+endif()

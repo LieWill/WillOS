@@ -33,6 +33,13 @@ void *will_page_pool_guard_address(const will_page_pool_t *, unsigned page);
 bool will_page_pool_grant(will_page_pool_t *, unsigned page);
 bool will_page_pool_revoke(will_page_pool_t *, unsigned page);
 /* Owner-only, service-private copy of an already frozen page. */
+/* Lab-only page0 is an application PMA slot; ordinary service pages remain
+ * private and never receive a CPU application alias. Host/nonfixture false. */
+bool will_page_pool_fixture(const will_page_pool_t *);
+bool will_page_pool_fixture_page(const will_page_pool_t *,unsigned page);
+bool will_page_pool_single_guarded(const will_page_pool_t *);
+bool will_page_pool_single_page(const will_page_pool_t *,unsigned page);
+bool will_page_pool_snapshot_into(will_page_pool_t *,unsigned page,void *private_buffer);
 const uint8_t *will_page_pool_frozen_data(will_page_pool_t *, unsigned page);
 /* Install incoming bytes only into an unpublished, reserved full page.
  * Does not publish or grant application permissions. */

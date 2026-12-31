@@ -51,7 +51,7 @@ int main(void) {
             "--page-size",str(geometry),"--prefix",prefix,"--provider-c","1")
         run(cc,"-std=gnu11","-Wall","-Wextra","-Werror",*(["-DWILL_WCODE_MMU16_TEST"] if geometry==16384 else []),
             "-I"+str(components/"will_common/include"),"-I"+str(components/"will_wcode/include"),
-            str(components/"will_wcode/src/catalog.c"),str(components/"will_wcode/src/pages.c"),
+            str(components/"will_wcode/src/catalog.c"),str(components/"will_wcode/src/pages.c"),str(components/"will_wcode/src/footer.c"),
             str(out/"pages.c"),str(work/"check.c"),"-lcrypto","-o",str(out/"check"))
         run(str(out/"check"))
 
@@ -62,3 +62,48 @@ int main(void) {
     # A receiver without provider_c still rejects a wrong-size manifest at compile time.
     mismatch=subprocess.run([cc,"-std=gnu11","-I"+str(components/"will_common/include"),"-I"+str(components/"will_wcode/include"),"-fsyntax-only",str(production/"pages.c")],capture_output=True)
     assert mismatch.returncode and b"packed manifest geometry" in mismatch.stderr
+
+    # Footer packs retain the same executable geometry and distinct hash
+    # domains, and bind the page manifest to the callable Catalog generation.
+    footer_check=work/"footer_check.c"
+    footer_check.write_text(r'''#include "willos/wcode/pages.h"
+#include <assert.h>
+#include <openssl/sha.h>
+#include <stdio.h>
+#include <string.h>
+extern const will_code_manifest_t will_pages;
+extern const will_code_catalog_t will_pages_catalog;
+int main(int argc,char**argv) {
+    assert(argc==2&&will_pages.count==1&&will_pages_catalog.unit_count==1);
+    const will_code_unit_t *page=&will_pages.pages[0].unit,*catalog=&will_pages_catalog.units[0];
+    uint8_t digest[32],zero_id[16]={0},image[16384]={0};
+    assert(page->byte_size==16252&&catalog->byte_size==16252);
+    assert(memcmp(page->build_id,zero_id,16)&&!memcmp(page->build_id,catalog->build_id,16));
+    FILE *f=fopen(argv[1],"rb");assert(f&&fread(image,1,16252,f)==16252&&fgetc(f)==EOF);fclose(f);
+    assert(SHA256(image,16252,digest)&&!memcmp(digest,catalog->sha256,32));
+    assert(SHA256(image,sizeof image,digest)&&!memcmp(digest,page->sha256,32));
+    assert(memcmp(page->sha256,catalog->sha256,32));
+    return 0;
+}''')
+    footer_spec={"abi":1,"units":[dict(id=9,provider=1,version=2,page=0,file="large.o",
+        functions=[dict(id=300,symbol="large",depends=[])])]}
+    (work/"footer_spec.json").write_text(json.dumps(footer_spec))
+    pack=[sys.executable,str(root/"tools/willpack/pages.py"),str(work/"footer_spec.json")]
+    def large_object(size):
+        (work/"large.S").write_text(f".text\n.option norvc\n.global large\n.type large,@function\nlarge:\nret\n.space {size-4},0\n.size large, .-large\n")
+        run(cross,"-c","-mno-relax","-march=rv32imac_zicsr_zifencei","-mabi=ilp32","large.S","-o","large.o",cwd=work)
+    large_object(16252)
+    out=work/"footer-max"
+    run(*pack,str(out),"--page-size","16384","--prefix",prefix,"--footer")
+    run(cc,"-std=gnu11","-Wall","-Wextra","-Werror","-DWILL_WCODE_MMU16_TEST",
+        "-I"+str(components/"will_common/include"),"-I"+str(components/"will_wcode/include"),
+        str(out/"pages.c"),str(footer_check),"-lcrypto","-o",str(out/"check"))
+    run(str(out/"check"),str(out/"page-1.bin"))
+    # The normal 16KiB pack accepts the same >Footer-cap payload, confirming
+    # failure is specifically the Footer reserve and not the compiler.
+    large_object(16256)
+    run(*pack,str(work/"normal-cap"),"--page-size","16384","--prefix",prefix)
+    excess=subprocess.run([*pack,str(work/"footer-excess"),"--page-size","16384","--prefix",prefix,"--footer"],capture_output=True)
+    assert excess.returncode and b"Footerguard" in excess.stderr
+    bad_geometry=subprocess.run([*pack,str(work/"footer-wrong-page"),"--page-size","65536","--prefix",prefix,"--footer"],capture_output=True)
+    assert bad_geometry.returncode and b"Footer only supports 16KiB" in bad_geometry.stderr

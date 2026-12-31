@@ -106,7 +106,7 @@ typedef void (*will_vmem_body_t)(void *, uint32_t, void *);
 /* Worker task only. Join the worker before closing the runtime. */
 will_status_t will_vmem_run_pinned(will_wdsm_memory_t *, will_mem_ref_t,
     uint16_t timeout_ms, will_vmem_body_t, void *);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
 will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
                             uint16_t timeout_ms, will_vmem_body_t, void *);
 #endif

@@ -5,6 +5,9 @@
 #include "willos/common/endian.h"
 #include "willos/mm/extent.h"
 #include "willos/mm/page_pool.h"
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+#include "willos/mm/pair_guard.h"
+#endif
 #include "willos/mmu/window.h"
 #include "willos/mmu/buddy.h"
 #include <string.h>
@@ -121,7 +124,7 @@ struct ownership {
     bool started, stopping;
 };
 
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
 bool ownership_pinned(const will_wdsm_memory_t *m, unsigned page) {
     return m->managed && m->managed->pinned && m->managed->pin_page == page;
 }
@@ -137,7 +140,7 @@ bool will_mem_enable_window(will_wdsm_memory_t *m) {
         will_page_pool_close(&m->managed->pool);
         m->managed->pooled = false;
     }
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (ok)
         will_fault_start(m);
 #endif
@@ -145,8 +148,12 @@ bool will_mem_enable_window(will_wdsm_memory_t *m) {
 }
 
 bool will_mem_enable_peer_guarded(will_wdsm_memory_t *m) {
-    return m && m->peer && m->managed && !m->managed->started &&
+    bool ok=m && m->peer && m->managed && !m->managed->started &&
         m->managed->pooled && will_page_pool_enable_guarded(&m->managed->pool);
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+    if(ok) will_fault_start(m);
+#endif
+    return ok;
 }
 void *will_mem_peer_guarded_pointer(const will_wdsm_memory_t *m, will_mem_ref_t ref) {
     will_page_id_t page;
@@ -156,6 +163,14 @@ void *will_mem_peer_guarded_pointer(const will_wdsm_memory_t *m, will_mem_ref_t 
         return NULL;
     /* An address is not a grant. The fault service validates the live ref. */
     return will_page_pool_guard_address(&m->managed->pool,page);
+}
+static bool fixture_page(const will_wdsm_memory_t *m,unsigned page){
+    return m && m->managed && will_page_pool_fixture_page(&m->managed->pool,page);
+}
+static bool fixture_ref(const will_wdsm_memory_t *m,will_mem_ref_t ref){
+    will_page_id_t page;uint32_t off;
+    return m && m->managed && will_gaddr_locate(m->directory,ref.address,&page,&off) &&
+           fixture_page(m,page);
 }
 bool will_mem_faultable(const will_wdsm_memory_t *m) {
     return m && m->managed && (m->managed->window.faultable ||
@@ -366,6 +381,8 @@ static peer_retire_t *p_retiring(const will_wdsm_memory_t *m,unsigned pg) {
 static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t old,
                     will_resource_t next) {
     will_wdsm_memory_t *m = ctx;
+    if(fixture_page(m,page)&&(old.owner||next.owner!=memory_leader(m)||next.bytes!=WILL_POOL_PAGE_BYTES))
+        return false; /* one trusted allocation only: no legacy owner move/free */
     object_t *obj = &m->managed->objects[page];
     if (m->peer && (old.bytes || next.bytes)) {
         /* Transactions create/retire the allocation anchor only. A stale
@@ -391,7 +408,7 @@ static bool prepare(void *ctx, uint32_t sequence, uint8_t page, will_resource_t 
     if ((m->managed->pinned && m->managed->pin_page == page) || !x ||
         next.bytes > will_gaddr_page_size(m->directory))
         return false;
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (!next.owner && will_fault_pinned(m, page))
         return false;
 #endif
@@ -796,7 +813,7 @@ static void move_poll(will_wdsm_memory_t *m, move_t *x, uint64_t now) {
 
 void ownership_poll(will_wdsm_memory_t *m) {
     pin_poll(m);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     will_fault_poll(m);
 #endif
     struct ownership *state = m->managed;
@@ -883,7 +900,10 @@ static bool receive(will_wcp_t *net, const will_wcp_message_t *msg, void *ctx) {
     will_wdsm_memory_t *m = ctx;
     if (msg->type == WILL_WCP_MEM_FETCH || msg->type == WILL_WCP_MEM_FETCH_RESULT ||
         msg->type == WILL_WCP_MEM_FETCH_BATCH)
-        return fetch_receive(m, msg);
+        return fetch_receive(m, msg); /* fetch_check blocks guarded page0 */
+    /* Legacy data moves cannot be accepted in this two-board P2P fixture.
+     * Ordinary pages retain normal P2P move and allocation/free control. */
+    if(will_page_pool_fixture(&m->managed->pool))return false;
     if (!msg->transaction)
         return false;
     will_wcp_message_t copy;
@@ -1126,7 +1146,7 @@ void ownership_stop(will_wdsm_memory_t *m) {
     for (unsigned i = 0; i < FETCH_SLOTS; ++i)
         if (m->managed->fetches[i].done)
             fetch_finish(m, &m->managed->fetches[i], WILL_ERR_CANCELLED);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     will_fault_stop(m);
 #endif
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
@@ -1170,6 +1190,7 @@ will_status_t will_mem_alloc(will_wdsm_memory_t *m, uint32_t size, will_mem_ref_
     if (!m || !m->managed || !size || !out || !timeout || !done ||
         size > will_gaddr_page_size(m->directory))
         return WILL_ERR_INVALID;
+    bool fixture=will_page_pool_fixture(&m->managed->pool);
     if (m->peer) size = WILL_POOL_PAGE_BYTES;
     bool pending_local = false;
 #ifdef CONFIG_WILL_PMA_BUDDY
@@ -1181,6 +1202,7 @@ will_status_t will_mem_alloc(will_wdsm_memory_t *m, uint32_t size, will_mem_ref_
         ? (m->local - 1u) * (WILL_TXN_RESOURCES / WILL_WCP_MAX_NODES) : 0;
     for (unsigned step = 0; step < WILL_TXN_RESOURCES; step++) {
         unsigned i = (start + step) % WILL_TXN_RESOURCES;
+        if(fixture && i==0 && m->local!=memory_leader(m))continue;
         will_page_entry_t entry;
         will_status_t status = will_gaddr_query(m->directory, i, &entry);
         if (status != WILL_OK)
@@ -1265,6 +1287,7 @@ static will_status_t local(will_wdsm_memory_t *m, will_page_id_t page,
 
 bool will_mem_peer_online(const will_wdsm_memory_t *m) { return m && m->peer && p_online(m); }
 will_status_t will_mem_peer_local(will_wdsm_memory_t *m,will_mem_ref_t ref,will_page_entry_t *e) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     if(!m || !m->peer || !e) return WILL_ERR_UNSUPPORTED;
     will_page_id_t pg;
     will_status_t rc=lookup(m,ref,&pg,e);
@@ -1292,6 +1315,7 @@ will_status_t will_mem_acquire(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16
 
 will_status_t will_mem_free(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16_t timeout,
                             will_gaddr_done_t done, void *ctx) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     will_page_id_t page;
     will_page_entry_t entry;
     will_status_t status = lookup(m, ref, &page, &entry);
@@ -1322,7 +1346,7 @@ static will_status_t local_bytes(will_wdsm_memory_t *m, will_mem_ref_t ref,
         return status;
     if (!will_range_valid((will_range_t){offset, size}, entry.bytes))
         return WILL_ERR_INVALID;
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (will_fault_pinned(m, page))
         return WILL_ERR_BUSY;
 #endif
@@ -1332,6 +1356,7 @@ static will_status_t local_bytes(will_wdsm_memory_t *m, will_mem_ref_t ref,
 
 will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
                             void *out, uint32_t size) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     if (!out)
         return WILL_ERR_INVALID;
     uint8_t *data;
@@ -1353,7 +1378,7 @@ will_status_t will_mem_read(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t 
         (state->pinned && state->pin_page == page) ||
         !will_range_valid((will_range_t){offset, size}, e.bytes))
         return WILL_ERR_OFFLINE;
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (will_fault_pinned(m, page))
         return WILL_ERR_BUSY;
 #endif
@@ -1389,6 +1414,7 @@ static will_status_t writable(will_wdsm_memory_t *m) {
 
 will_status_t will_mem_write(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
                              const void *in, uint32_t size) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     if (!in)
         return WILL_ERR_INVALID;
     uint8_t *data;
@@ -1498,11 +1524,27 @@ static will_status_t access_request(will_wdsm_memory_t *m, will_mem_ref_t ref, u
 
 will_status_t will_vmem_access(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16_t timeout,
                                will_mem_visit_t visit, void *ctx) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     if (!m || !visit || !timeout)
         return WILL_ERR_INVALID;
     return access_request(m, ref, timeout, visit, NULL, ctx, 0);
 }
 
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+#include "willos/mm/pair_guard.h"
+/* CHECK already runs in the owner. Grant only an independently verified
+ * live local holder; for all remote/frozen/stale cases keep hardware deny.
+ * The worker therefore still faults and enters the real P2P path. */
+bool will_pair_preflight_local(will_wdsm_memory_t *m,will_mem_ref_t ref){
+    if(will_pair_guard_get_mode()!=3 || !m || !will_page_pool_guarded(&m->managed->pool))return false;
+    will_page_id_t page;will_page_entry_t e;
+    if(lookup(m,ref,&page,&e)!=WILL_OK || page!=0 || e.owner!=m->local || local(m,page,&e)!=WILL_OK)
+        return false;
+    if(!will_page_pool_grant(&m->managed->pool,page))return false;
+    will_page_pool_dirty(&m->managed->pool,page);
+    return true;
+}
+#endif
 will_status_t will_vmem_resolve(will_wdsm_memory_t *m, will_mem_ref_t ref, uintptr_t fault,
                                 uint16_t timeout, will_gaddr_done_t done, void *ctx) {
     if (!m || !timeout || !done)
@@ -1549,6 +1591,7 @@ static void fetch_sent(will_wcp_status_t status, void *ctx) {
 static will_status_t fetch_check(will_wdsm_memory_t *m, const uint8_t *p,
                                  will_page_entry_t *e) {
     will_page_id_t page = p[28];
+    if(fixture_page(m,page))return WILL_ERR_UNSUPPORTED; /* peer-supplied single/batch FETCH */
     uint32_t offset = will_read_le(p + 29, 4), n = will_read_le(p + 33, 2);
     will_status_t rc = will_gaddr_query(m->directory, page, e);
     if (m->peer && rc==WILL_ERR_OFFLINE) {
@@ -1739,6 +1782,7 @@ static void fetch_poll(will_wdsm_memory_t *m, uint64_t now) {
 static will_status_t fetch_range(will_wdsm_memory_t *m, will_mem_ref_t ref, uint32_t offset,
                              void *out, uint32_t length, uint16_t timeout,
                              will_wdsm_done_t done, void *ctx, const span_plan_t *plan) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     if (!m || !out || !length || length > BATCH || !timeout || !done)
         return WILL_ERR_INVALID;
     struct ownership *s = m->managed;
@@ -1752,7 +1796,7 @@ static will_status_t fetch_range(will_wdsm_memory_t *m, will_mem_ref_t ref, uint
     if (!will_range_valid((will_range_t){offset,length},deferred?WILL_POOL_PAGE_BYTES:e.bytes) ||
         !ref.generation || UINT64_MAX-memory_now(m)<timeout) return WILL_ERR_INVALID;
     if (!deferred && e.owner == m->local) {
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
         if (will_fault_pinned(m, page))
             return WILL_ERR_BUSY;
 #endif
@@ -1822,7 +1866,7 @@ static will_wcp_status_t fetch_reply_send(will_wdsm_memory_t *m, uint8_t peer,
     struct ownership *s = m->managed;
     if (rc == WILL_OK)
         rc = local(m, page, &e);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (rc == WILL_OK && will_fault_pinned(m, page))
         rc = WILL_ERR_BUSY;
 #endif
@@ -2065,7 +2109,7 @@ static void pin_acquired(will_status_t rc, will_page_id_t page, void *ctx) {
         rc = lookup(m, s->pin_ref, &page, &entry);
     if (rc == WILL_OK)
         rc = local(m, page, &entry);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (rc == WILL_OK && will_fault_pinned(m, page))
         rc = WILL_ERR_BUSY;
 #endif
@@ -2148,7 +2192,7 @@ uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *m) {
     const struct ownership *o = m->managed;
     if (o->pin_phase == PIN_REQUEST || o->pin_phase == PIN_RELEASE)
         return 0;
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     if (will_fault_ready(m))
         return 0;
 #endif

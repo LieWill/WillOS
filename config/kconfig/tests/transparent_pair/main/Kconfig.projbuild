@@ -1,0 +1,3 @@
+config WILL_TEST_DUAL_GUARD
+    bool
+    default y

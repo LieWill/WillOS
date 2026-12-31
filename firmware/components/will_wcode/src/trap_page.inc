@@ -8,7 +8,7 @@
 enum { TRAP_PA = WILL_CODE_TRAP_PA, VIRTUAL_PAGES = WILL_CODE_VIRTUAL_PAGES };
 static _Atomic uint32_t trap_mask;
 static uint32_t real_pa[VIRTUAL_PAGES];
-static bool zero_page_locked(const esp_partition_t *part) {
+static bool zero_page_locked(const esp_partition_t *part,bool allow_init) {
     static const uint8_t zeros[512];
     uint8_t buf[sizeof zeros];
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -21,7 +21,7 @@ static bool zero_page_locked(const esp_partition_t *part) {
         }
         if (off == WILL_CODE_SIZE)
             return true;
-        if (pass ||
+        if (!allow_init || pass ||
             esp_partition_erase_range(part, 0, WILL_CODE_SIZE) != ESP_OK)
             return false;
         for (off = 0; off < WILL_CODE_SIZE; off += sizeof zeros)
@@ -30,9 +30,9 @@ static bool zero_page_locked(const esp_partition_t *part) {
     }
     return false;
 }
-static bool zero_page(const esp_partition_t *part) {
+static bool zero_page(const esp_partition_t *part,bool allow_init) {
     if (!will_port_flash_gate_enter()) return false;
-    bool ok = zero_page_locked(part);
+    bool ok = zero_page_locked(part,allow_init);
     will_port_flash_gate_leave();
     return ok;
 }
@@ -42,13 +42,13 @@ static bool alias_matches(uintptr_t va, uint32_t pa) {
     return esp_mmu_vaddr_to_paddr((void *)va, &actual, &target) == ESP_OK &&
            target == MMU_TARGET_FLASH0 && actual == pa;
 }
-static bool init_aliases(void) {
+static bool init_aliases(bool allow_init) {
     if (!will_port_flash_gate_enter()) return false;
     const esp_partition_t *part =
         esp_partition_find_first(ESP_PARTITION_TYPE_DATA, 0x41, WILL_CODE_SIZE == 16384 ? "will_trap16" : "will_trap");
     will_port_flash_gate_leave();
     if (!part || part->address != TRAP_PA || part->size != WILL_CODE_SIZE ||
-        part->encrypted || !zero_page(part))
+        part->encrypted || !zero_page(part,allow_init))
         return false;
     unsigned n = 0;
     for (; n < VIRTUAL_PAGES; ++n)

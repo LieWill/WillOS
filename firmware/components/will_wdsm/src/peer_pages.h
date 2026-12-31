@@ -23,7 +23,7 @@ typedef struct {
     void *ctx;
     bool sent;
 } peer_wait_t;
-typedef struct { peer_key_t key; uint32_t crc; uint64_t retry; uint8_t attempts; } peer_send_t;
+typedef struct { peer_key_t key; uint32_t crc; uint64_t retry; uint8_t attempts; bool crc_ready; } peer_send_t;
 typedef struct { peer_key_t key; uint64_t retry; uint32_t ticket; bool announced; } peer_ack_t;
 typedef struct {
     peer_key_t key;

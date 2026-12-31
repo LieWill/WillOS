@@ -1,0 +1,76 @@
+{
+  "abi": 1,
+  "units": [
+    {
+      "id": 10,
+      "file": "entry.o",
+      "provider": 1,
+      "version": 1,
+      "page": 0,
+      "functions": [
+        {
+          "id": 100,
+          "symbol": "entry",
+          "depends": [
+            {
+              "id": 200,
+              "version": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "file": "helper.o",
+      "provider": 2,
+      "version": 1,
+      "page": 1,
+      "functions": [
+        {
+          "id": 200,
+          "symbol": "helper"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "file": "third.o",
+      "provider": 3,
+      "version": 1,
+      "page": 2,
+      "functions": [
+        {
+          "id": 300,
+          "symbol": "third"
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "file": "fourth.o",
+      "provider": 4,
+      "version": 1,
+      "page": 3,
+      "functions": [
+        {
+          "id": 400,
+          "symbol": "fourth"
+        }
+      ]
+    },
+    {
+      "id": 50,
+      "file": "fifth.o",
+      "provider": 5,
+      "version": 1,
+      "page": 4,
+      "functions": [
+        {
+          "id": 500,
+          "symbol": "fifth"
+        }
+      ]
+    }
+  ]
+}

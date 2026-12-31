@@ -4,7 +4,7 @@
 #include <limits.h>
 
 /* Format v2, independent of the wire identity. Tail offsets in bytes. */
-enum { MAGIC=0x32464357, FORMAT=2, HASH_PADDED=1, CRC_AT=120, COMMIT_AT=124 };
+enum { MAGIC=0x32464357, FORMAT=3, HASH_PADDED=1, CRC_AT=120, COMMIT_AT=124 };
 #define COMMITTED UINT32_C(0x54494d43)
 static uint32_t crc(const uint8_t *p, unsigned n) {
     uint32_t c=UINT32_MAX;
@@ -30,6 +30,9 @@ static void encode(uint8_t *f,const will_code_page_t *p) {
     will_write_le(f+12,HASH_PADDED,2);
     memcpy(f+16,p->unit.sha256,32); memcpy(f+48,p->layout,32);
     will_write_le(f+80,p->unit.logical_address,4);
+    will_write_le(f+84,p->unit.id,4);will_write_le(f+88,p->unit.version,4);
+    will_write_le(f+92,p->unit.provider,4);
+    memcpy(f+96,p->unit.build_id,sizeof p->unit.build_id);
     will_write_le(f+CRC_AT,crc(f,CRC_AT),4);
     will_write_le(f+COMMIT_AT,COMMITTED,4);
 }
@@ -42,10 +45,16 @@ will_status_t will_wcode_footer_verify(const will_code_backend_t *io,
     unsigned addr,const will_code_page_t *p,uint8_t *scratch) {
     if (!valid_args(io,addr,p,scratch)) return WILL_ERR_INVALID;
     if (!io->read(io->ctx,addr,scratch,WILL_FOOTER_PAGE)) return WILL_ERR_IO;
-    uint8_t expected[WILL_FOOTER_SIZE];
-    encode(expected,p);
-    if (memcmp(scratch+WILL_FOOTER_OFFSET,expected,sizeof(expected)) ||
-        !prefix_valid(scratch,p)) return WILL_ERR_REJECTED;
+    return will_wcode_footer_validate_image(p,scratch);
+}
+will_status_t will_wcode_footer_validate_image(const will_code_page_t *p,const uint8_t *slot) {
+    if ((unsigned)WILL_CODE_SIZE!=WILL_FOOTER_PAGE || !p || !slot ||
+        p->unit.abi!=1 || !p->unit.byte_size || p->unit.byte_size>WILL_FOOTER_LIMIT ||
+        p->unit.logical_address>UINT32_MAX || p->unit.logical_address%WILL_FOOTER_PAGE)
+        return WILL_ERR_INVALID;
+    uint8_t expected[WILL_FOOTER_SIZE];encode(expected,p);
+    if (memcmp(slot+WILL_FOOTER_OFFSET,expected,sizeof expected) || !prefix_valid(slot,p))
+        return WILL_ERR_REJECTED;
     return WILL_OK;
 }
 will_status_t will_wcode_footer_install(const will_code_backend_t *io,

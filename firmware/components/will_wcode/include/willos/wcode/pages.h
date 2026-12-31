@@ -89,6 +89,12 @@ typedef struct {
     uint64_t install_success_count, install_failure_count;
     uint32_t min_internal_free, min_largest_internal;
     uint64_t local_xip_maps, local_xip_hits;
+    /* Footer opt-in: startup read+verification wall time; quarantine and
+     * canonical duplicate conflict counts are current, not cumulative.
+     * commit_us covers the complete install primitive and write_us is a
+     * subset (its physical backend write calls). */
+    uint64_t footer_scan_us, footer_read_us;
+    unsigned footer_slots, footer_quarantined, footer_conflict_count;
 } will_code_stats_t;
 typedef struct {
     unsigned write_quantum; /* Zero: existing write grouping; 4-byte aligned. */
@@ -130,6 +136,21 @@ will_status_t will_wcode_acquire_lazy(will_code_space_t *, uintptr_t,
                                       const will_wcode_loader_config_t *);
 will_code_space_t *will_wcode_open(const will_code_manifest_t *,
                                    will_code_backend_t);
+/* Same production centralized-index geometry and commit format, restricted
+ * to an explicitly allocated physical subregion of INDEX_BYTES + slots*PAGE.
+ * At least 2 slots, one spare retained. Caller owns exclusive NOR backend. */
+will_code_space_t *will_wcode_open_index_region(const will_code_manifest_t *,
+                                               will_code_backend_t,unsigned slots);
+/* Explicit experimental format. Caller MUST provide a distinct raw NOR
+ * backend of slots*16KiB, offset zero at the first isolated slot, exclusive
+ * owner and trusted immutable manifest. No central-index migration or
+ * auto-selection; unsupported at 64KiB. Startup scans all slots, preserves
+ * unknown/partial/duplicate ones without erasing. Full => BUSY. Explicit
+ * unpinned eviction retires marker before erasing; conflicted duplicates
+ * require offline management and cannot be evicted. No automatic preerase,
+ * DMA or async-only pull in this format. */
+will_code_space_t *will_wcode_open_footer(const will_code_manifest_t *,
+                                         will_code_backend_t,unsigned slots);
 /* Register a dedicated, immutable, full-page local executable image.
  * Single loader owns all calls; image must remain in trusted immutable App
  * Flash until eviction/close, and no concurrent OTA/Flash modification.

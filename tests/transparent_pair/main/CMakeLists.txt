@@ -1,0 +1,5 @@
+if(NOT DEFINED KERNEL_PACK AND DEFINED ENV{KERNEL_PACK})
+    set(KERNEL_PACK "$ENV{KERNEL_PACK}")
+endif()
+include("${CMAKE_CURRENT_LIST_DIR}/code_bench.cmake")
+idf_component_register(SRCS "pair.c" "data_bench.c" ${KERNEL_CODE_SRCS} EMBED_FILES ${KERNEL_CODE_EMBED} INCLUDE_DIRS "." REQUIRES will_runtime will_mm will_net will_wdsm esp_timer app_update esp_app_format esp_hw_support)

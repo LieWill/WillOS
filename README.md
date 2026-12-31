@@ -8,6 +8,10 @@ WillOS 基于 ESP-IDF / FreeRTOS，为 ESP32-C61（目标模组 N8R2）提供统
 
 [双 C61 标准基准套件 v2](benchmarks/README.md) 提供手动武装、严格双端配置/速率/协商验证、双串口采集与同口径 AB/BA 性能对照。默认不执行代码 Flash 写入。
 
+## 最新更新（2026-12-31）
+
+[综合内核版本介绍与双 C61 Benchmark](docs/kernel-update-20261231.md)：集成实验性 4 KiB 透明内存与 16 KiB 硬件代码缺页、同址 backing、Footer v3 缓存。双板真实代码冷装与完整重开耗时下降，主机回归 222/222 通过。新 guard 与 Footer **仍为 opt-in 实验，生产默认不变**。复现与硬件授权条件见 [综合测试](docs/kernel-wcode-bench.md) 和 [Footer 实验](docs/footer-backend-experimental.md)。
+
 ## 功能与状态
 
 | 能力 | 当前实现 |

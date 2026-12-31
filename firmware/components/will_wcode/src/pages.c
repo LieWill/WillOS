@@ -1,4 +1,6 @@
 #include "willos/wcode/pages.h"
+#include "willos/wcode/footer.h"
+#include "willos/common/endian.h"
 #include <stdlib.h>
 #include <string.h>
 #if WILL_WCODE_DMA_ENABLED
@@ -60,6 +62,10 @@ struct will_code_space {
      * page equivalents with the next ordinary index transaction. */
     uint32_t sectors[N];
     bool heap_sampled;
+    bool footer;
+    unsigned footer_slots,index_slots;
+    uint64_t footer_conflicts; /* indexed by selected canonical slot */
+    uint64_t footer_quarantine; /* non-erased, not authoritative */
     slot_phase_t phase[N];
     bool durable_known, preerase_active, preerase_attempted;
     uint8_t preerase_slot, preerase_progress;
@@ -75,6 +81,20 @@ struct will_code_space {
 #if WILL_WCODE_DMA_ENABLED
 static bool end_bounce(will_code_space_t *s);
 #endif
+static unsigned slot_offset(const will_code_space_t *s,unsigned i) {
+    return (s->footer?0u:WILL_CODE_INDEX_BYTES) + i*PAGE;
+}
+static uint8_t *footer_scratch(void) {
+#ifdef ESP_PLATFORM
+    return heap_caps_malloc(WILL_FOOTER_PAGE,MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT);
+#else
+    return malloc(WILL_FOOTER_PAGE);
+#endif
+}
+static bool all_ff(const uint8_t *b,unsigned n) {
+    for(unsigned i=0;i<n;i++)if(b[i]!=UINT8_MAX)return false;
+    return true;
+}
 static uint64_t now_us(void) {
 #ifdef ESP_PLATFORM
     return (uint64_t)esp_timer_get_time();
@@ -166,9 +186,9 @@ will_status_t will_wcode_manifest_validate(const will_code_manifest_t *m) {
     }
     return WILL_OK;
 }
-will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
-                                   will_code_backend_t io) {
-    if (will_wcode_manifest_validate(m) != WILL_OK || !io.read || !io.write ||
+will_code_space_t *will_wcode_open_index_region(const will_code_manifest_t *m,
+                                   will_code_backend_t io,unsigned slots) {
+    if (slots<2 || slots>N || will_wcode_manifest_validate(m) != WILL_OK || !io.read || !io.write ||
         !io.erase || (io.mappings && (!io.map_rx || !io.unmap)))
         return NULL;
 #if WILL_WCODE_DMA_ENABLED
@@ -179,7 +199,7 @@ will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
     if (!s)
         return NULL;
     s->manifest = m;
-    s->io = io;
+    s->io = io;s->index_slots=slots;
     index_t idx;
     for (unsigned i = 0; i < INDEX_RING; i++) {
         if (!io.read(io.ctx, i * INDEX_STRIDE, &idx, sizeof idx)) {
@@ -189,6 +209,14 @@ will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
         if (idx.magic == MAGIC && idx.seq % INDEX_RING == i && idx.seq > s->index.seq &&
             idx.crc == checksum(&idx))
             s->index = idx;
+    }
+    /* An index from a conflicting larger region must never authorize a
+     * physical slot beyond this backend's explicitly reserved extent. */
+    for(unsigned i=slots;i<N;i++)
+        if(s->index.slot[i].id){free(s);return NULL;}
+    if(slots<N){
+        unsigned used=0;for(unsigned i=0;i<slots;i++)used+=s->index.slot[i].id!=0;
+        if(used>=slots){free(s);return NULL;} /* preserve one shadow spare */
     }
     s->durable_known = true;
     for (unsigned i = 0; i < N; i++) {
@@ -205,6 +233,50 @@ will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
         }
     }
     return s;
+}
+will_code_space_t *will_wcode_open(const will_code_manifest_t *m,
+                                  will_code_backend_t io) {
+    return will_wcode_open_index_region(m,io,N);
+}
+static void footer_record(will_code_space_t *s,unsigned i,const will_code_page_t *p) {
+    record_t *r=&s->index.slot[i];r->id=p->unit.id;r->base=(uint32_t)p->unit.logical_address;
+    r->abi=p->unit.abi;r->length=p->unit.byte_size;
+    memcpy(r->hash,p->unit.sha256,sizeof r->hash);memcpy(r->layout,p->layout,sizeof r->layout);
+    s->phase[i]=SLOT_COMMITTED;s->durable_used|=UINT64_C(1)<<i;
+    s->live[i]=(live_t){.verified=true,.age=++s->clock};
+}
+will_code_space_t *will_wcode_open_footer(const will_code_manifest_t *m,will_code_backend_t io,unsigned slots) {
+    if ((unsigned)PAGE!=WILL_FOOTER_PAGE || !slots || slots>N ||
+        will_wcode_manifest_validate(m)!=WILL_OK || !io.read || !io.write || !io.erase ||
+        (io.mappings&&(!io.map_rx||!io.unmap))) return NULL;
+    for(unsigned n=0;n<m->count;n++)if(m->pages[n].unit.byte_size>WILL_FOOTER_LIMIT)return NULL;
+#if WILL_WCODE_DMA_ENABLED
+    will_code_space_t *s=will_wcode_dma_space_alloc(sizeof *s);
+#else
+    will_code_space_t *s=calloc(1,sizeof *s);
+#endif
+    uint8_t *scratch=footer_scratch();
+    if(!s||!scratch){free(s);free(scratch);return NULL;}
+    s->manifest=m;s->io=io;s->footer=true;s->footer_slots=slots;s->durable_known=true;
+    uint64_t started=now_us();
+    for(unsigned i=0;i<slots;i++) {
+        if(!io.read(io.ctx,slot_offset(s,i),scratch,PAGE)){free(scratch);free(s);return NULL;}
+        if(all_ff(scratch,PAGE))continue;
+        uintptr_t address=(uintptr_t)will_read_le(scratch+WILL_FOOTER_OFFSET+80,4);
+        const will_code_page_t *p=will_wcode_lookup(m,address);
+        if(p&&will_wcode_footer_validate_image(p,scratch)==WILL_OK) {
+            unsigned j=0;while(j<i&&!matches(&s->index.slot[j],p))j++;
+            if(j==i){footer_record(s,i,p);s->stats.recovered++;continue;}
+            /* Deterministic first/lowest physical slot wins. Duplicate
+             * retained, never silently erased or allowed to claim a pin.
+             * Explicit eviction of the chosen identity is refused while
+             * a complete duplicate could resurrect it after reboot. */
+            s->footer_conflicts|=UINT64_C(1)<<j;
+        }
+        s->footer_quarantine|=UINT64_C(1)<<i;
+    }
+    s->stats.footer_scan_us=now_us()-started;
+    free(scratch);return s;
 }
 #if defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR >= 6
 typedef psa_hash_operation_t page_digest_t;
@@ -317,6 +389,7 @@ static bool page_identity(const will_code_page_t *a,const will_code_page_t *b) {
 }
 will_status_t will_wcode_register_local_image(will_code_space_t *s, will_node_id_t node,
     const will_code_page_t *claimed,const void *source,size_t size) {
+    if(s&&s->footer)return WILL_ERR_UNSUPPORTED;
     if(!s||!claimed||!source||size!=PAGE||((uintptr_t)source&(PAGE-1))||
        !s->io.mappings||!s->io.validate_local||!s->io.map_local_rx)
         return WILL_ERR_INVALID;
@@ -367,7 +440,7 @@ void will_wcode_preerase_discard(will_code_space_t *s) {
     s->stats.preerase_discarded++;
 }
 static bool durable_free(const will_code_space_t *s, unsigned i) {
-    return s->durable_known && i < N && !(s->durable_used & (UINT64_C(1) << i)) &&
+    return s->durable_known && i < s->index_slots && !(s->durable_used & (UINT64_C(1) << i)) &&
            s->phase[i] < SLOT_WRITING &&
            !s->index.slot[i].id && !s->live[i].pins && !s->live[i].mapped;
 }
@@ -391,6 +464,7 @@ will_status_t will_wcode_configure_io(will_code_space_t *s,
 #endif
     if (!s) return WILL_ERR_INVALID;
     will_code_write_options_t next = options ? *options : (will_code_write_options_t){0};
+    if(s->footer&&(next.preerase||next.write_quantum||next.bounce_bytes))return WILL_ERR_UNSUPPORTED;
     if ((next.write_quantum & 3u) || next.write_quantum > sizeof s->buffer ||
         (next.bounce_bytes & 3u) || next.bounce_bytes > 1024)
         return WILL_ERR_INVALID;
@@ -404,6 +478,7 @@ will_status_t will_wcode_preerase_step(will_code_space_t *s, bool demand,
     if (s && s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
 #endif
     if (!s) return WILL_ERR_INVALID;
+    if(s->footer)return WILL_ERR_UNSUPPORTED;
     if (!demand || !s->options.preerase) {
         will_wcode_preerase_discard(s);
         return WILL_ERR_BUSY;
@@ -827,6 +902,51 @@ static uint8_t *pipeline_buffer(size_t bytes) {
     return malloc(bytes);
 #endif
 }
+static bool footer_io_read(void *ctx,unsigned a,void *dst,size_t n) {
+    will_code_space_t *s=ctx;uint64_t t=now_us();
+    bool ok=s->io.read(s->io.ctx,a,dst,n);s->stats.footer_read_us+=now_us()-t;
+    if(!ok)s->stats.read_errors++;
+    return ok;
+}
+static bool footer_io_write(void *ctx,unsigned a,const void *src,size_t n) {
+    will_code_space_t *s=ctx;uint64_t t=now_us();s->stats.program_calls++;
+    s->stats.program_bytes+=n;
+    bool ok=s->io.write(s->io.ctx,a,src,n);uint64_t dt=now_us()-t;
+    s->stats.write_us+=dt;s->stats.program_us+=dt;if(ok)s->stats.writes++;
+    return ok;
+}
+static will_status_t install_footer_page(will_code_space_t *s,const will_code_page_t *p,
+    will_code_pull_t pull,void *ctx,const will_code_pull_plan_t *plan,int *out) {
+    if(!pull)return WILL_ERR_OFFLINE; /* asynchronous-only mode not supported */
+    unsigned i=0;for(;i<s->footer_slots;i++)
+        if(!((s->durable_used|s->footer_quarantine)&(UINT64_C(1)<<i)))break;
+    if(i==s->footer_slots)return WILL_ERR_BUSY;
+    uint8_t *payload=malloc(p->unit.byte_size),*scratch=footer_scratch();
+    if(!payload||!scratch){free(payload);free(scratch);return WILL_ERR_NO_SPACE;}
+    will_status_t rc=WILL_OK;unsigned received=0;
+    while(received<p->unit.byte_size){
+        unsigned n=will_wcode_plan_length(plan,p->unit.byte_size,received);
+        if(!n||n>p->unit.byte_size-received){rc=WILL_ERR_INVALID;break;}
+        uint64_t started=now_us();rc=pull(ctx,p,received,payload+received,n);
+        uint64_t dt=now_us()-started;s->stats.pull_us+=dt;s->stats.pull_wait_us+=dt;
+        if(rc)break;
+        s->stats.bytes+=n;received+=n;
+    }
+    if(!rc&&!will_wcode_page_matches_digest(p,payload,p->unit.byte_size))rc=WILL_ERR_REJECTED;
+    if(!rc) {
+        /* Quarantine before entering mutating API. Even a false backend
+         * return may have persisted some/all bytes including the marker.
+         * Reopen is the only way to promote an uncertain complete slot. */
+        s->footer_quarantine|=UINT64_C(1)<<i;
+        uint64_t started=now_us();
+        will_code_backend_t io={.ctx=s,.read=footer_io_read,.write=footer_io_write};
+        rc=will_wcode_footer_install(&io,slot_offset(s,i),p,payload,scratch);
+        s->stats.commit_us+=now_us()-started;
+        if(!rc){s->footer_quarantine&=~(UINT64_C(1)<<i);footer_record(s,i,p);
+            s->stats.downloads++;*out=(int)i;}
+    }
+    free(scratch);free(payload);return rc;
+}
 static will_status_t install_remote_page(will_code_space_t *s, const will_code_page_t *p,
                              will_code_pull_t pull, void *ctx, const will_code_pull_plan_t *plan,
                              const will_code_pull_async_t *async_pull, int *out) {
@@ -853,7 +973,7 @@ static will_status_t install_remote_page(will_code_space_t *s, const will_code_p
     if (preerase_matches(s, s->preerase_slot) &&
         s->preerase_progress == PAGE / SECTOR)
         target = s->preerase_slot;
-    if (target < 0 || (used >= N - 1 && victim < 0))
+    if (target < 0 || (used >= (int)s->index_slots - 1 && victim < 0))
         return WILL_ERR_NO_SPACE;
     unsigned base = WILL_CODE_INDEX_BYTES + target * PAGE;
     uint8_t *second = NULL;
@@ -931,7 +1051,7 @@ static will_status_t install_remote_page(will_code_space_t *s, const will_code_p
     r->abi = p->unit.abi;
     memcpy(r->hash, p->unit.sha256, 32);
     memcpy(r->layout, p->layout, 32);
-    if (used >= N - 1) {
+    if (used >= (int)s->index_slots - 1) {
         if (!detach(s, victim))
             return WILL_ERR_IO;
         next.slot[victim].id = 0;
@@ -941,7 +1061,7 @@ static will_status_t install_remote_page(will_code_space_t *s, const will_code_p
     s->stats.commit_us += now_us() - started;
     if (!committed)
         return WILL_ERR_IO;
-    if (used >= N - 1) {
+    if (used >= (int)s->index_slots - 1) {
         s->history[s->ghost++ % (N - 1)] =
             will_wcode_lookup(s->manifest, next.slot[victim].base)->unit.id;
         s->live[victim] = (live_t){0};
@@ -973,8 +1093,21 @@ static int lookup_resident(will_code_space_t *s, const will_code_page_t *p) {
 static will_status_t verify_local_slot(will_code_space_t *s, int i,
                                        const will_code_page_t *p) {
     if (i == N) return WILL_ERR_NOT_FOUND;
-    if (s->live[i].verified) return WILL_OK;
+    if (s->live[i].verified) return WILL_OK; /* isolated backend has no external writers */
     uint64_t started = now_us();
+    if(s->footer) {
+        /* Never fall through to the legacy physical offset or whole-image
+         * digest. An unexpected loss of verified state is fail-closed. */
+        if(s->live[i].mapped||s->live[i].pins)return WILL_ERR_IO;
+        uint8_t *scratch=footer_scratch();if(!scratch)return WILL_ERR_NO_SPACE;
+        will_status_t rc=will_wcode_footer_verify(&s->io,slot_offset(s,(unsigned)i),p,scratch);
+        free(scratch);s->stats.verify_us+=now_us()-started;
+        if(rc==WILL_OK){s->live[i].verified=true;return WILL_OK;}
+        if(rc!=WILL_ERR_REJECTED)return rc;
+        uint64_t bit=UINT64_C(1)<<i;s->footer_quarantine|=bit;s->durable_used&=~bit;
+        s->index.slot[i]=(record_t){0};s->live[i]=(live_t){0};s->phase[i]=SLOT_FREE;
+        s->stats.corrupt++;return WILL_ERR_NOT_FOUND;
+    }
     verification_t result = verify(s, i, p->unit.sha256);
     s->stats.verify_us += now_us() - started;
     if (result == VALID) {
@@ -1028,7 +1161,7 @@ static will_status_t publish_mapping(will_code_space_t *s, int i,
         if (s->mapped >= s->io.mappings)
             return WILL_ERR_NO_SPACE;
         uint64_t started = now_us();
-        bool mapped = s->io.map_rx(s->io.ctx, WILL_CODE_INDEX_BYTES + i * PAGE, p->unit.logical_address);
+        bool mapped = s->io.map_rx(s->io.ctx, slot_offset(s,(unsigned)i), p->unit.logical_address);
         s->stats.map_us += now_us() - started;
         if (!mapped)
             return WILL_ERR_IO;
@@ -1066,6 +1199,11 @@ static will_status_t acquire_slow(will_code_space_t *s, uintptr_t pc,
     will_code_pull_plan_t plan = fixed ? *fixed : resolve_transfer_plan(c, p);
     if (!fixed) s->stats.plan_wait_us += now_us() - start;
     if (!plan_valid(&plan, p->unit.byte_size)) return WILL_ERR_INVALID;
+    if(s->footer) {
+        rc=install_footer_page(s,p,c->pull,c->ctx,&plan,&i);
+        if(rc){s->stats.install_failure_count++;return rc;}
+        s->stats.install_success_count++;return publish_mapping(s,i,p,false);
+    }
     begin_bounce(s);
     rc = install_remote_page(s, p, c->pull, c->ctx, &plan,
         c->async_pull.begin && c->async_pull.finish ? &c->async_pull : NULL, &i);
@@ -1145,6 +1283,27 @@ will_status_t will_wcode_release_page(will_code_space_t *s, uintptr_t pc) {
         }
     return WILL_ERR_INVALID;
 }
+static will_status_t footer_evict(will_code_space_t *s,unsigned i) {
+    uint64_t bit=UINT64_C(1)<<i;
+    if(s->footer_conflicts&bit)return WILL_ERR_BUSY;
+    if(!detach(s,i))return WILL_ERR_BUSY;
+    /* Mapping and all pins absent before mutating marker. Quarantine once
+     * retirement starts; a failed write or erase cannot return slot to free. */
+    unsigned at=slot_offset(s,i);uint32_t invalid=0,readback=UINT32_MAX;
+    s->footer_quarantine|=bit;s->durable_used&=~bit;
+    s->index.slot[i]=(record_t){0};s->live[i]=(live_t){0};s->phase[i]=SLOT_FREE;
+    if(!s->io.write(s->io.ctx,at+WILL_FOOTER_COMMIT_AT,&invalid,4) ||
+       !s->io.read(s->io.ctx,at+WILL_FOOTER_COMMIT_AT,&readback,4) || readback!=0)
+        return WILL_ERR_IO;
+    if(!s->io.erase(s->io.ctx,at,PAGE))return WILL_ERR_IO;
+    record_erase(s,i,PAGE/SECTOR);s->stats.erases++;
+    uint8_t *scratch=footer_scratch();
+    if(!scratch)return WILL_ERR_NO_SPACE;
+    bool erased=s->io.read(s->io.ctx,at,scratch,PAGE)&&all_ff(scratch,PAGE);
+    free(scratch);
+    if(!erased)return WILL_ERR_IO;
+    s->footer_quarantine&=~bit;s->stats.evictions++;return WILL_OK;
+}
 will_status_t will_wcode_evict_page(will_code_space_t *s, uint32_t id) {
 #if WILL_WCODE_DMA_ENABLED
     if (s && s->dma && !end_bounce(s)) return WILL_ERR_BUSY;
@@ -1157,6 +1316,7 @@ will_status_t will_wcode_evict_page(will_code_space_t *s, uint32_t id) {
     if (s && !s->durable_known) return WILL_ERR_IO;
     for (int i = 0; s && id && i < N; i++)
         if (s->index.slot[i].id == id) {
+            if(s->footer)return footer_evict(s,(unsigned)i);
             if (!detach(s, i))
                 return WILL_ERR_BUSY;
             index_t next = s->index;
@@ -1190,7 +1350,11 @@ will_status_t will_wcode_close(will_code_space_t *s) {
     return WILL_OK;
 }
 will_code_stats_t will_wcode_stats(const will_code_space_t *s) {
-    return s->stats;
+    will_code_stats_t st=s->stats;
+    if(s->footer){st.footer_slots=s->footer_slots;
+        st.footer_quarantined=(unsigned)__builtin_popcountll(s->footer_quarantine);
+        st.footer_conflict_count=(unsigned)__builtin_popcountll(s->footer_conflicts);}
+    return st;
 }
 will_status_t will_wcode_unmap_idle(will_code_space_t *s) {
     if (!s)

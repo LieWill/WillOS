@@ -14,8 +14,9 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def build(source, dest, prefix, page_size=16384, provider_c=None):
+def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
     require(page_size in (16384, 65536), "unsupported MMU page size")
+    require(not footer or page_size == 16384, "Footer only supports 16KiB hardware pages")
     BASE, PAGE = (0x42780000, 16384) if page_size == 16384 else (0x43E00000, 65536)
     dest.mkdir(parents=True, exist_ok=True)
     lock = dest / "layout.json"
@@ -131,7 +132,7 @@ def build(source, dest, prefix, page_size=16384, provider_c=None):
             data = Path(tmp, "page.bin").read_bytes()
             # Leave the last halfword zero. No linked instruction can start
             # there and consume bytes from the next virtual page.
-            require(0 < len(data) <= PAGE - 2, "image crosses page guard")
+            require(0 < len(data) <= (16252 if footer else PAGE - 2), "image crosses page/Footerguard")
             digest = hashlib.sha256(data.ljust(PAGE,bytes(1))).digest()
             layout = hashlib.sha256(json.dumps({k:v for k,v in entries.items() if (v-BASE)//PAGE == n},
                                                sort_keys=True).encode()).digest()
@@ -156,6 +157,12 @@ def build(source, dest, prefix, page_size=16384, provider_c=None):
             PAGE, sorted((n, p, v, sz, h.hex()) for n, (p, v, sz, h) in catalog_units.items()),
             sorted((int(f), pc, exports[f][2]) for f, pc in entries.items()), sorted(graph.items())
         ], separators=(",", ":")).encode()).digest()[:16]
+        if footer:
+            # Both authenticated identities bind the same image generation,
+            # but Catalog hashes effective bytes while pages hash padded 16KiB.
+            for k,line in enumerate(lines):
+                if line.startswith("{{.id="):
+                    lines[k]=line.replace(".byte_size=", ".build_id="+array(generation)+",.byte_size=",1)
         lines.append("static const will_code_unit_t packed_units[] = {")
         for n, (provider, version, length, digest) in sorted(catalog_units.items()):
             lines.append("{.id=%d,.provider=%d,.abi=1,.version=%d,.logical_address=%d,"
@@ -233,5 +240,6 @@ if __name__ == "__main__":
     parser.add_argument("--prefix", default="riscv32-esp-elf-")
     parser.add_argument("--page-size", type=int, choices=(16384,65536), default=16384)
     parser.add_argument("--provider-c", type=int, choices=range(1,9), help="Generate aligned immutable XIP sources for this provider")
+    parser.add_argument("--footer",action="store_true",help="Reserve the 128-byte footer and four-byte guard; bind build generation")
     args = parser.parse_args()
-    build(args.manifest,args.dest,args.prefix,args.page_size,args.provider_c)
+    build(args.manifest,args.dest,args.prefix,args.page_size,args.provider_c,args.footer)

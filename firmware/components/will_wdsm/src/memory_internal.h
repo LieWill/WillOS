@@ -26,7 +26,7 @@ void ownership_wake(will_wdsm_memory_t *);
 bool ownership_start(will_wdsm_memory_t *);
 void ownership_poll(will_wdsm_memory_t *);
 void ownership_stop(will_wdsm_memory_t *);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
 void will_fault_start(will_wdsm_memory_t *);
 void will_fault_poll(will_wdsm_memory_t *);
 bool will_fault_ready(const will_wdsm_memory_t *);

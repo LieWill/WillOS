@@ -236,6 +236,48 @@ static void p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
     }
     object_t *o=&m->managed->objects[k->page];
     if (o->state!=FROZEN || !matches(o,k->gen,k->serial,k->bytes)) return;
+    if(will_page_pool_single_page(&m->managed->pool,k->page)){
+        will_wcp_reservation_t h={0}; uint8_t *buf=NULL;
+        will_wcp_options_t opt={WILL_WCP_P1,true,k->id};
+        if(k->page!=0||k->bytes!=WILL_POOL_PAGE_BYTES)return;
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+        static bool reserve_skip,submit_skip;
+        if(will_pair_guard_get_mode()==5&&!reserve_skip) {
+            reserve_skip=true;unsigned g,r,c;bool rw;
+            will_pair_guard_sample(&g,&r,&c,&rw);
+            if(rw)abort();
+            ESP_LOGI("wdsm","PAIR INJECT reserved_busy deny=1 frozen=1");
+            s->retry=p_after(now,10);return;
+        }
+#endif
+        will_wcp_status_t rc=will_wcp_tx_reserve(m->net,k->target,WILL_WCP_P2P_TRANSFER,
+                            PEER_H+4+k->bytes,&opt,0,&h,&buf);
+        if(rc!=WILL_WCP_OK){s->retry=p_after(now,10);return;}
+        if(!will_page_pool_snapshot_into(&m->managed->pool,k->page,buf+PEER_H+4)){
+            will_wcp_tx_release(h);return; /* still frozen */
+        }
+        uint32_t c=checksum(buf+PEER_H+4,k->bytes);
+        if(s->crc_ready&&s->crc!=c){will_wcp_tx_release(h);return;} /* never send changed contents */
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+        if(will_pair_guard_get_mode()==5&&s->crc_ready){
+            unsigned g,r,cycles;bool rw;will_pair_guard_sample(&g,&r,&cycles,&rw);if(rw)abort();
+            ESP_LOGI("wdsm","PAIR INJECT retry_crc=%08lx equal=1 deny=1 frozen=1",(unsigned long)c);
+        }
+#endif
+        s->crc=c;s->crc_ready=true;p_body(buf,k);will_write_le(buf+PEER_H,c,4);
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+        if(will_pair_guard_get_mode()==5&&!submit_skip){
+            submit_skip=true;unsigned g,r,cycles;bool rw;
+            will_pair_guard_sample(&g,&r,&cycles,&rw);if(rw)abort();
+            ESP_LOGI("wdsm","PAIR INJECT submit_rejected deny=1 frozen=1 crc=%08lx",(unsigned long)c);
+            will_wcp_tx_release(h);s->retry=p_after(now,10);return;
+        }
+#endif
+        if(will_wcp_tx_submit(h,NULL,NULL,NULL)==WILL_WCP_OK){
+            ++m->peer->stats.data_tx;if(s->attempts<4)++s->attempts;
+        }else{will_wcp_tx_release(h);s->retry=p_after(now,10);}
+        return;
+    }
     uint8_t b[PEER_H+4]; p_body(b,k); will_write_le(b+PEER_H,s->crc,4);
     /* WCP copies into its own reserved TX buffer synchronously. The service
      * alias remains immutable while this transfer is outstanding. */
@@ -254,6 +296,13 @@ static void p_ack_done(will_wcp_status_t st,void *ctx) {
 static void p_ack(will_wdsm_memory_t *m,peer_ack_t *a,uint64_t now) {
     if (a->ticket) return;
     a->retry=p_after(now,PEER_RETRY_MS);
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+    static bool ack_skip;
+    if(will_pair_guard_get_mode()==5&&!ack_skip){
+        ack_skip=true;ESP_LOGI("wdsm","PAIR INJECT ack_delay_ms=%u",PEER_RETRY_MS);
+        return; /* one scheduling delay; receipt retained, source still frozen */
+    }
+#endif
     const peer_key_t *k=&a->key;
     if (!p_session(m,k->source,k->source_epoch)) return;
     uint8_t b[PEER_H]; p_body(b,k);
@@ -308,6 +357,7 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
     peer_key_t k;
     if (!p_key(msg,&k) || !p_session(m,k.source,k.source_epoch) ||
         !p_session(m,k.target,k.target_epoch)) return false;
+    if(fixture_page(m,k.page)&&k.bytes!=WILL_POOL_PAGE_BYTES)return false;
     if (msg->type==WILL_WCP_P2P_TAKEN && m->local!=k.source) {
         if (msg->peer!=k.target || msg->length!=PEER_H || m->local==k.target) return false;
         return p_hmerge(m,&k,false);
@@ -468,15 +518,23 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
         !matches(o,k.gen,k.serial,k.bytes) || move_by_page(m->managed,k.page) ||
         (m->managed->pinned && m->managed->pin_page==k.page) ||
         will_gaddr_local_pending(m->directory,k.page)) return false;
+#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+    /* No source snapshot while a local guarded application scope is active. */
+    if(will_fault_pinned(m,k.page)) return false;
+#endif
     will_wcp_peer_limits_t caps;
     if (!will_wcp_peer_limits(net,k.target,&caps) || !caps.secure ||
         caps.max_message<PEER_H+4u+k.bytes) return false;
     /* Linearization of source revocation precedes even the first CRC read.
      * All later reads use the immutable service-private backing. */
     will_page_pool_freeze(&m->managed->pool,k.page); o->state=FROZEN;
-    const uint8_t *frozen=will_page_pool_frozen_data(&m->managed->pool,k.page);
-    if (!frozen || frozen!=o->ram.data) abort();
-    *s=(peer_send_t){.key=k,.crc=checksum(frozen,k.bytes)};
+    if(will_page_pool_single_page(&m->managed->pool,k.page)){
+        *s=(peer_send_t){.key=k}; /* CRC only after filling private WCP reservation */
+    }else{
+        const uint8_t *frozen=will_page_pool_frozen_data(&m->managed->pool,k.page);
+        if (!frozen || frozen!=o->ram.data) abort();
+        *s=(peer_send_t){.key=k,.crc=checksum(frozen,k.bytes),.crc_ready=true};
+    }
     p_data(m,s,now); ownership_wake(m); return true;
 }
 
@@ -746,6 +804,7 @@ static void p_retire_poll(will_wdsm_memory_t *m,uint64_t now) {
     }
 }
 will_status_t will_mem_peer_lock(will_wdsm_memory_t *m,will_mem_ref_t ref,bool locked) {
+    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     will_page_id_t pg; uint32_t off;
     if (!m || !m->peer || !ref.generation || !will_gaddr_locate(m->directory,ref.address,&pg,&off) || off)
         return WILL_ERR_INVALID;

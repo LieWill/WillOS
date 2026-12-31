@@ -39,6 +39,25 @@ will_status_t will_wcode_run(uint32_t id, uint32_t version, uintptr_t arg0,
 will_code_stats_t will_wcode_fault_stats(void);
 #endif
 #ifdef CONFIG_WILL_CODE_TRAP
+/* Explicit isolated Footer loader. The loader itself resolves and binds a
+ * dedicated will_code_footer data partition and 16KiB aligned region;
+ * one partition object serves reads, writes, erases and executable mappings.
+ * No caller-provided physical address or raw hardware callbacks. The named
+ * C61 fixture has a compile-time exact scratch-only exception. Existing
+ * zero guard is read-only. Never automatically selects old cache/index. */
+will_status_t will_wcode_start_footer_partition(const will_code_manifest_t *,
+    const will_wcode_loader_config_t *,const char *partition_label,
+    unsigned offset,unsigned slots,bool allow_erase);
+/* Benchmark-only counterpart of bounded centralized index storage. Normal
+ * builds do not authorize an experimental scratch region. */
+will_status_t will_wcode_start_index_partition(const will_code_manifest_t *,
+    const will_wcode_loader_config_t *,const char *partition_label,
+    unsigned offset,unsigned slots);
+typedef struct {unsigned program_calls,program_bytes,erase_calls,erase_sectors;
+    uint64_t program_us,erase_us,read_us,max_io_us;
+} will_code_footer_storage_stats_t;
+/* Single loader between execution scopes, counters since this open. */
+bool will_wcode_footer_storage_stats(will_code_footer_storage_stats_t *);
 /* Explicit opt-in for trusted code only. No cross-page data references or
  * escaped pointers into code pages anywhere in the reachable call tree. */
 will_status_t will_wcode_run_replaceable(uint32_t, uint32_t, uintptr_t, uintptr_t, uintptr_t, uint32_t *);

@@ -19,7 +19,7 @@ add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../tests/pma/mai
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
     "${parts}/will_dthread/src/offload.c" "${parts}/will_dthread/src/offload_wire.c"
     "${parts}/will_runtime/src/pthread.c" "${parts}/will_wcode/src/stub.c"
-    "${parts}/will_runtime/src/runtime.c" "${parts}/will_runtime/src/access.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/integrity.c"
+    "${parts}/will_runtime/src/runtime.c" "${parts}/will_runtime/src/access.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/footer.c" "${parts}/will_wcode/src/integrity.c"
     "${parts}/will_wcode/src/catalog.c"
     "${parts}/will_wdsm/src/memory.c"
     "${parts}/will_wcode/src/wcp_adapter.c" "${parts}/will_dthread/src/wcp_adapter.c")
@@ -157,7 +157,7 @@ endif()
 add_test(NAME wcode_resident COMMAND test_resident)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
-    add_executable(test_pages wcode/test_pages.c "${parts}/will_wcode/src/pages.c")
+    add_executable(test_pages wcode/test_pages.c "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/footer.c")
     target_include_directories(test_pages PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
     target_compile_options(test_pages PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     target_link_libraries(test_pages PRIVATE OpenSSL::Crypto Threads::Threads)
@@ -168,7 +168,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
     add_test(NAME wcode_pages COMMAND test_pages)
     set_tests_properties(wcode_pages PROPERTIES TIMEOUT 15)
 
-    add_executable(test_hot wcode/test_hot.c "${parts}/will_wcode/src/pages.c")
+    add_executable(test_hot wcode/test_hot.c "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/footer.c")
     target_include_directories(test_hot PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
     target_compile_options(test_hot PRIVATE -Wall -Wextra -Werror -UNDEBUG)
     target_link_options(test_hot PRIVATE -Wl,--wrap=clock_gettime)
@@ -178,7 +178,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
         target_link_options(test_hot PRIVATE -fsanitize=address,undefined -no-pie)
     endif()
     add_test(NAME wcode_hot COMMAND test_hot)
-    add_executable(test_dma wcode/test_dma.c "${parts}/will_wcode/src/pages.c")
+    add_executable(test_dma wcode/test_dma.c "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/footer.c")
     target_include_directories(test_dma PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include" "${parts}/will_wcode/src")
     target_compile_definitions(test_dma PRIVATE WILL_WCODE_DMA_TEST=1)
     target_compile_options(test_dma PRIVATE -Wall -Wextra -Werror -UNDEBUG)
@@ -190,7 +190,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
     add_test(NAME wcode_dma COMMAND test_dma)
 
     foreach(geometry 64 16)
-        add_executable(test_local_xip_${geometry} wcode/test_local_xip.c "${parts}/will_wcode/src/pages.c")
+        add_executable(test_local_xip_${geometry} wcode/test_local_xip.c "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/footer.c")
         target_include_directories(test_local_xip_${geometry} PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
         target_compile_options(test_local_xip_${geometry} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
         target_link_libraries(test_local_xip_${geometry} PRIVATE OpenSSL::Crypto)
@@ -231,4 +231,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
         target_link_options(test_footer16 PRIVATE -fsanitize=address,undefined -no-pie)
     endif()
     add_test(NAME wcode_footer16 COMMAND test_footer16)
+    add_executable(test_footer_backend16 wcode/test_footer_backend.c "${parts}/will_wcode/src/footer.c" "${parts}/will_wcode/src/pages.c")
+    target_include_directories(test_footer_backend16 PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_definitions(test_footer_backend16 PRIVATE WILL_WCODE_MMU16_TEST=1)
+    target_compile_options(test_footer_backend16 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_footer_backend16 PRIVATE OpenSSL::Crypto Threads::Threads)
+    if(WCP_SANITIZE)
+        target_compile_options(test_footer_backend16 PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(test_footer_backend16 PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_footer_backend16 COMMAND test_footer_backend16)
+    add_executable(test_index_region16 wcode/test_index_region.c "${parts}/will_wcode/src/footer.c" "${parts}/will_wcode/src/pages.c")
+    target_include_directories(test_index_region16 PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_definitions(test_index_region16 PRIVATE WILL_WCODE_MMU16_TEST=1)
+    target_compile_options(test_index_region16 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_index_region16 PRIVATE OpenSSL::Crypto Threads::Threads)
+    if(WCP_SANITIZE)
+        target_compile_options(test_index_region16 PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(test_index_region16 PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_index_region16 COMMAND test_index_region16)
 endif()

@@ -77,6 +77,58 @@ static uintptr_t held[LIMIT];
 static unsigned count;
 #ifdef CONFIG_WILL_CODE_TRAP
 #include "trap_page.inc"
+static struct {
+    will_port_store_t store;
+    unsigned offset,bytes;
+    bool allow_erase,index_format;
+    will_code_footer_storage_stats_t stats;
+} footer_store;
+static bool footer_span(unsigned a,size_t n) {
+    return footer_store.store.partition && n && a<footer_store.bytes && n<=footer_store.bytes-a;
+}
+static bool footer_partition_read(void *ctx,unsigned a,void *dst,size_t n) {
+    (void)ctx;
+    if(!footer_span(a,n))return false;
+    uint64_t start=esp_timer_get_time();
+    bool ok=will_port_store_read(&footer_store.store,footer_store.offset+a,dst,n)==ESP_OK;
+    uint64_t elapsed=esp_timer_get_time()-start;footer_store.stats.read_us+=elapsed;
+    if(elapsed>footer_store.stats.max_io_us)footer_store.stats.max_io_us=elapsed;
+    return ok;
+}
+static bool footer_partition_write(void *ctx,unsigned a,const void *src,size_t n) {
+    (void)ctx;
+    if(!footer_span(a,n)||a%4||n%4)return false;
+    while(n) {
+        size_t chunk=n>8192?8192:n;
+        footer_store.stats.program_calls++;footer_store.stats.program_bytes+=(unsigned)chunk;
+        uint64_t start=esp_timer_get_time();
+        bool ok=will_port_store_write(&footer_store.store,footer_store.offset+a,src,chunk)==ESP_OK;
+        uint64_t elapsed=esp_timer_get_time()-start;footer_store.stats.program_us+=elapsed;
+        if(elapsed>footer_store.stats.max_io_us)footer_store.stats.max_io_us=elapsed;
+        if(!ok)return false;
+        a+=(unsigned)chunk;src=(const uint8_t*)src+chunk;n-=chunk;
+    }
+    return true;
+}
+static bool footer_partition_erase(void *ctx,unsigned a,size_t n) {
+    (void)ctx;
+    footer_store.stats.erase_calls++;
+    bool shape=footer_store.index_format&&a<WILL_CODE_INDEX_BYTES ?
+        (a%8192u==0&&n==8192u) : (a%WILL_CODE_SIZE==0&&n==WILL_CODE_SIZE);
+    if(!footer_store.allow_erase||!footer_span(a,n)||!shape)return false;
+    footer_store.stats.erase_sectors+=(unsigned)n/4096;
+    uint64_t start=esp_timer_get_time();
+    bool ok=will_port_store_erase(&footer_store.store,footer_store.offset+a,n)==ESP_OK;
+    uint64_t elapsed=esp_timer_get_time()-start;footer_store.stats.erase_us+=elapsed;
+    if(elapsed>footer_store.stats.max_io_us)footer_store.stats.max_io_us=elapsed;
+    return ok;
+}
+static bool map_footer_rx(void *ctx,unsigned a,uintptr_t va) {
+    (void)ctx;
+    return (!footer_store.index_format||a>=WILL_CODE_INDEX_BYTES)&&
+           a%WILL_CODE_SIZE==0&&footer_span(a,WILL_CODE_SIZE)&&
+           replace_alias(va,footer_store.store.partition->address+footer_store.offset+a);
+}
 #else
 #define SLOTS(X) X(0, 7) X(1, 12) X(2, 13)
 #define ACCESS (PMA_NAPOT | PMA_EN | PMA_R | PMA_X)
@@ -170,7 +222,7 @@ static will_status_t start_loader(const will_code_manifest_t *m,
         space = NULL;
     }
 #ifdef CONFIG_WILL_CODE_TRAP
-    if (!space || !init_aliases()) {
+    if (!space || !init_aliases(true)) {
         if (space)
             will_wcode_close(space);
         space = NULL;
@@ -205,6 +257,88 @@ will_status_t will_wcode_start_configured(const will_code_manifest_t *m,
     phase = IDLE;
     return rc;
 }
+#ifdef CONFIG_WILL_CODE_TRAP
+static will_status_t start_bound_partition(const will_code_manifest_t *m,
+        const will_wcode_loader_config_t *c,const char *label,unsigned offset,
+        unsigned slots,bool allow_erase,bool index_format) {
+    if(WILL_CODE_SIZE!=16384 || !label || !c || !slots || slots>WILL_CODE_SLOTS ||
+        offset%WILL_CODE_SIZE || c->async_pull.begin || c->async_pull.finish || c->io.preerase ||
+        (!index_format&&(c->io.write_quantum||c->io.bounce_bytes)) ||
+        (index_format&&(slots<2||(c->io.write_quantum&3u)||c->io.write_quantum>8192||
+                        (c->io.bounce_bytes&3u)||c->io.bounce_bytes>1024)))return WILL_ERR_INVALID;
+    bool allowed=!index_format&&!strcmp(label,"will_code_footer");
+#ifdef WILL_FOOTER_SCRATCH_FIXTURE
+    /* This exceptional range is compiled only into the approved experiment,
+     * not normal firmware. No writes outside it and no erase. */
+    allowed=allowed||(!index_format&&!strcmp(label,"will_code16")&&offset==0x40000&&slots==4&&!allow_erase);
+#endif
+#ifdef WILL_KERNEL_CODE_BENCH
+    /* Four disjoint, explicitly reviewed blank scratch extents. No access
+     * to existing production central index or previously tested slots. */
+    if(!strcmp(label,"will_code16")) {
+        allowed=allowed||(index_format&&allow_erase&&slots==3&&
+              (offset==0x50000||offset==0x74000))||
+            (!index_format&&!allow_erase&&slots==2&&(offset==0x6c000||offset==0x90000));
+    }
+#endif
+    if(!allowed)return WILL_ERR_INVALID;
+    unsigned idle=IDLE;
+    if(!atomic_compare_exchange_strong(&phase,&idle,CLAIMED))return WILL_ERR_BUSY;
+    will_status_t rc=WILL_ERR_BUSY;
+    if(!space) {
+        will_port_store_t bound={0};
+        rc=WILL_ERR_INVALID;
+        if(will_port_store_open(label,&bound)==ESP_OK) {
+            const esp_partition_t *p=bound.partition;
+            unsigned bytes=slots*WILL_CODE_SIZE+(index_format?WILL_CODE_INDEX_BYTES:0);
+            bool exact=true;
+#if defined(WILL_FOOTER_SCRATCH_FIXTURE)||defined(WILL_KERNEL_CODE_BENCH)
+            if(!strcmp(label,"will_code16"))
+                exact=p&&p->address==0x400000&&p->size==0x100000;
+#endif
+            if(exact&&p&&!p->encrypted&&!p->readonly&&p->erase_size==4096&&
+                p->address%WILL_CODE_SIZE==0&&offset<=p->size&&bytes<=p->size-offset&&
+                p->address<=UINT32_MAX-offset&&p->address+offset<=UINT32_MAX-bytes) {
+                unsigned base=p->address+offset;
+                if(!(base<=WILL_CODE_TRAP_PA&&WILL_CODE_TRAP_PA-base<bytes)) {
+                    memset(&footer_store,0,sizeof footer_store);
+                    footer_store.store=bound;footer_store.offset=offset;
+                    footer_store.bytes=bytes;footer_store.allow_erase=allow_erase;footer_store.index_format=index_format;
+                    will_code_backend_t backend={.ctx=&footer_store,.read=footer_partition_read,
+                        .write=footer_partition_write,.erase=footer_partition_erase,
+                        .map_rx=map_footer_rx,.unmap=unmap,.mappings=LIMIT};
+                    space=index_format?will_wcode_open_index_region(m,backend,slots):
+                                       will_wcode_open_footer(m,backend,slots);rc=WILL_ERR_IO;
+                    if(space&&will_wcode_configure_io(space,&c->io)==WILL_OK&&init_aliases(false)) {
+                        directory=m;loader=*c;background_us=0;source=c->ctx;ready=true;rc=WILL_OK;
+                    } else {
+                        if(space){will_wcode_close(space);space=NULL;}
+                        memset(&footer_store,0,sizeof footer_store);
+                    }
+                }
+            }
+        }
+    }
+    phase=IDLE;return rc;
+}
+will_status_t will_wcode_start_footer_partition(const will_code_manifest_t *m,
+        const will_wcode_loader_config_t *c,const char *label,unsigned offset,
+        unsigned slots,bool allow_erase) {
+    return start_bound_partition(m,c,label,offset,slots,allow_erase,false);
+}
+will_status_t will_wcode_start_index_partition(const will_code_manifest_t *m,
+        const will_wcode_loader_config_t *c,const char *label,unsigned offset,unsigned slots) {
+    return start_bound_partition(m,c,label,offset,slots,true,true);
+}
+bool will_wcode_footer_storage_stats(will_code_footer_storage_stats_t *out) {
+    if(!out)return false;
+    unsigned idle=IDLE;
+    if(!atomic_compare_exchange_strong(&phase,&idle,CLAIMED))return false;
+    bool ok=space&&footer_store.store.partition;
+    if(ok)*out=footer_store.stats;
+    phase=IDLE;return ok;
+}
+#endif
 will_status_t will_wcode_background_step(bool demand, bool idle, bool pressure) {
     unsigned state = IDLE;
     if (xPortInIsrContext() || !xPortCanYield()) return WILL_ERR_INVALID;
@@ -264,6 +398,7 @@ will_status_t will_wcode_stop(void *ctx) {
                 abort();
         }
         trap_mask = 0;
+        memset(&footer_store,0,sizeof footer_store);
         previous_entry = 0;
         memset(working, 0, sizeof working);
 #else
@@ -326,7 +461,7 @@ static void IRAM_ATTR __attribute__((naked)) resume_gate(void) {
                  "will_code_return\nwill_code_return: ecall\nunimp\n");
 }
 extern void __real_xt_unhandled_exception(void *);
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
 extern void will_data_exception(void *);
 void will_code_abandon_nested(void) {
     if (phase != ACTIVE || worker != xTaskGetCurrentTaskHandle())
@@ -365,7 +500,7 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
             return;
         }
     }
-#ifdef CONFIG_WILL_PMA_WINDOW
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
     will_data_exception(ptr);
 #else
     __real_xt_unhandled_exception(ptr);
