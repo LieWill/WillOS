@@ -27,11 +27,18 @@ typedef struct {
     uint64_t local_hint_digest, leader_hint_digest;
     uint16_t waiting, frozen, quarantined;
     uint32_t beacons, keepalives, probes, queries, announcements, offline_events;
+    uint32_t pipeline_early_stages, pipeline_credit_promotions;
     uint8_t alive; /* workers in ascending node order, excluding leader */
     bool online;
 } will_wdsm_peer_stats_t;
 bool will_mem_peer_online(const will_wdsm_memory_t *);
 bool will_wdsm_peer_stats(const will_wdsm_memory_t *, will_wdsm_peer_stats_t *);
+/* Experimental owner-task-only bounded pipeline. Default 3 descriptors; a
+ * quiescent peer service can opt into 4 already-requested pages. Existing
+ * WCP TX payload limits and single large message per peer remain unchanged.
+ * Enable at both endpoints for the full four-request admission capacity.
+ * Returns false on non-peer service or while a wait/send/retire is active. */
+bool will_mem_peer_pipeline(will_wdsm_memory_t *, bool enabled);
 
 /* Owner task only. Default off. Enable transmission only when the entire
  * group supports sparse 4 KiB moves. Reception is always supported outside
@@ -86,9 +93,10 @@ will_status_t will_mem_peer_lock(will_wdsm_memory_t *,will_mem_ref_t,bool locked
 /* Enable once, immediately after creation, before any directory operations. */
 bool will_mem_enable_window(will_wdsm_memory_t *);
 bool will_mem_faultable(const will_wdsm_memory_t *);
-/* Experimental Linux-only fault simulation. Call on the owner before any
- * allocation. Each simulated node has a different host VA for the same
- * logical page. No production PMA claim. No grant is conferred by pointer().
+/* Experimental guarded backends. Call on the owner before any
+ * allocation. Linux simulated nodes use different host VAs; C61 mode6
+ * requires the complete reserved same-VA range, authenticated peer pages,
+ * and the controlled fixture. No grant is conferred by pointer().
  * A controlled fault harness supplies its bound generation to resolve().
  * The old address may be reused after FREE: all application references
  * must have left their scope before FREE, just like the native design. */
@@ -106,9 +114,18 @@ typedef void (*will_vmem_body_t)(void *, uint32_t, void *);
 /* Worker task only. Join the worker before closing the runtime. */
 will_status_t will_vmem_run_pinned(will_wdsm_memory_t *, will_mem_ref_t,
     uint16_t timeout_ms, will_vmem_body_t, void *);
-#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
 will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
                             uint16_t timeout_ms, will_vmem_body_t, void *);
+#endif
+#if defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+/* Controlled single-worker multi-page scope. Each ref names a page base and
+ * current allocation generation. No duplicate pages, escaping pointers,
+ * blocking in callbacks, or access outside the declared refs. No hardware
+ * grant survives return. Body receives the declared refs in caller order. */
+typedef void (*will_vmem_refs_body_t)(const will_mem_ref_t *,size_t,void *);
+will_status_t will_vmem_run_refs(will_wdsm_memory_t *,const will_mem_ref_t *,
+    size_t count,uint16_t timeout_ms,will_vmem_refs_body_t,void *);
 #endif
 /* Service-task half of a fault handler. The caller supplies the original
  * reference, never just a recycled address. Resume only on callback OK. */

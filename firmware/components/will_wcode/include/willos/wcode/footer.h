@@ -23,4 +23,8 @@ will_status_t will_wcode_footer_verify(const will_code_backend_t *io,
  * executable SHA remains the canonical zero-padded 16 KiB SHA. */
 will_status_t will_wcode_footer_validate_image(const will_code_page_t *,
                                                const uint8_t *slot);
+/* Verify a complete durably retired slot: exact trusted bytes/metadata/CRC,
+ * with all-zero retirement marker. A torn erase is not automatically free. */
+will_status_t will_wcode_footer_validate_retired_image(const will_code_page_t *,
+                                                        const uint8_t *slot);
 enum { WILL_FOOTER_COMMIT_AT=WILL_FOOTER_OFFSET+124 };

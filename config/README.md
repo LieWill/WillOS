@@ -7,19 +7,21 @@ Kconfig/menuconfig 和 generated sdkconfig；本目录不是另一套运行时�
 
 | 目录 | 用途 |
 |---|---|
-| [kconfig/firmware/main/Kconfig.projbuild](kconfig/firmware/main/Kconfig.projbuild) | WCP/集群、Leader、成员位图、页面大小、PSRAM/PMA、Quorum、遥测 |
+| [kconfig/firmware/main/Kconfig.projbuild](kconfig/firmware/main/Kconfig.projbuild) | WCP/集群、Leader、成员位图、页面大小、PSRAM/PMA、C61 透明页池与共同 VA、Quorum、遥测 |
 | [kconfig/firmware/components/will_net/Kconfig](kconfig/firmware/components/will_net/Kconfig) | PHY、发送窗口、RX 深度、回调看门狗、信用事件、实验 RTO |
 | [kconfig/firmware/components/will_mm/Kconfig](kconfig/firmware/components/will_mm/Kconfig) | 本地私有内存池 |
 | [kconfig/firmware/components/will_mmu/Kconfig](kconfig/firmware/components/will_mmu/Kconfig) | PMA 粒度、跨区复制块、Buddy 驻留实验 |
-| [kconfig/firmware/components/will_wcode/Kconfig](kconfig/firmware/components/will_wcode/Kconfig) | WCODE 取指缺页、trap、跟踪及可选 DMA 内存中转 |
+| [kconfig/firmware/components/will_wcode/Kconfig](kconfig/firmware/components/will_wcode/Kconfig) | WCODE 取指缺页、trap、跟踪、Footer 与 metadata-first 扫描、可选 DMA 内存中转 |
 | [kconfig/tests/](kconfig/tests/) | 板级实验选项，保持原项目隔离，不混入生产菜单 |
-| [profiles/firmware/](profiles/firmware/) | 官方 C61 默认 + 目标补充、普通集群、PSRAM、PMA、Buddy 预设 |
+| [profiles/firmware/](profiles/firmware/) | 官方 C61 默认 + 目标补充、普通集群、16 KiB Footer、PSRAM、PMA、Buddy 和回退预设 |
 | [profiles/tests/code/](profiles/tests/code/), [profiles/tests/pma/](profiles/tests/pma/), [profiles/tests/wcp/](profiles/tests/wcp/) | 代码/内存/无线板级测试专用预设（包括手动 RUN、旧 PHY A/B） |
+| [profiles/tests/transparent_full/](profiles/tests/transparent_full/) / [transparent_pair/](profiles/tests/transparent_pair/) | 256 页/64 槽实测及历史单页双板对照，独立手工 RUN |
 | [profiles/benchmarks/c61/](profiles/benchmarks/c61/) | 双板历史 v2 严格固定 24 Mbps 对照预设（非生产默认） |
 | [profiles/performance.defaults](profiles/performance.defaults) | 可独立追加的 SDK 编译器性能优化级预设（不改网络/Flash 配置） |
 | [profiles/wcode-dma.defaults](profiles/wcode-dma.defaults) | 可追加的 C61 WCODE DMA 实验预设 |
 | [profiles/wcp-piggyback.defaults](profiles/wcp-piggyback.defaults) | 可追加的双端协商 WCP ACK/WINDOW 捎带实验（默认关闭） |
 | [profiles/wdsm-peer-pages.defaults](profiles/wdsm-peer-pages.defaults) / [9 成员](profiles/wdsm-peer-pages-nine.defaults) | 独立集群的弱 Leader 租约、P2P 页迁移；[布局与兼容性](../docs/peer-page-custody.md) |
+| [profiles/wdsm-transparent-pages.defaults](profiles/wdsm-transparent-pages.defaults) | 协调启用 C61 P2P 256 页透明后端、相同 VA 及 layout7 |
 | [partitions/](partitions/) | 各项目的公开 Flash 分区布局；默认文件名按各项目路径指向此处 |
 | [templates/](templates/) | 节点部署、独立 WCP 测试和 benchmark 的公开配对模板 |
 | [project.cmake](project.cmake) | SDKCONFIG_DEFAULTS 兼容路径和构建级 BENCH/WCP 测试选项 |
@@ -55,8 +57,39 @@ idf.py -C firmware -B /tmp/willos-cluster -D SDKCONFIG=/tmp/willos-cluster/sdkco
 回退按 `sdkconfig.defaults;sdkconfig.mmu16`（16 KiB 显式桩）、
 `sdkconfig.defaults;sdkconfig.wcode64trap`（64 KiB 硬件 guard）或
 `sdkconfig.defaults;sdkconfig.wcode64`（64 KiB 显式桩）。集群需保留 `sdkconfig.cluster`。
-16 KiB 默认分区布局含 0x2ec000 的 `will_trap16` 和 0x400000 的 `will_code16`；
-部署必须备份并核对空区、SDK、实际页尺寸与同批 manifest，勿自动烧录旧设备。
+16 KiB 新装默认分区布局含 0x2ec000 的 `will_trap16`、0x400000 的 `will_code16`
+和 0x700000 的独立 `will_code_footer`（各缓存 1 MiB）。已有设备的 App-only 更新不改实际
+分区表；部署必须备份并核对空区、SDK、实际页尺寸与同批 manifest，勿自动烧录旧设备。
+
+### 16 KiB 后端选择与回退
+
+仅在支持的 C61、16 KiB shared-trap、PSRAM 和 P2P 集群配置下，透明页池自动选用；
+`wdsm-transparent-pages.defaults` 可显式协调全组。普通本地/非 P2P 构建不打开透明页池。
+Footer 与 lazy 是支持的 16 KiB 配置默认，仍要求有效生产 wrapper 和独立物理分区；
+缺区或旧包走受检集中索引。`sdkconfig.footer16` 用于显式从其他 MMU/guard profile
+恢复 16 KiB shared-trap 与 Footer，并非需要与默认配置同时重复添加的参数。
+
+需要保持旧 ordinary P2P、集中索引和旧 16 KiB 分区几何时，创建一个本地覆盖文件，
+例如 `config/local/legacy-peer.defaults`（不要覆盖已有本地文件）：
+
+```text
+CONFIG_WILL_WDSM_PEER_PAGES=y
+# CONFIG_WILL_WDSM_TRANSPARENT_PAGES is not set
+# CONFIG_WILL_WCODE_FOOTER_CACHE is not set
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../config/partitions/firmware/partitions-mmu16-trap.csv"
+```
+
+使用新构建目录并将覆盖放在最后（从仓库根执行，仅交叉编译）：
+
+```sh
+idf.py -C firmware -B /tmp/willos-legacy-peer -D SDKCONFIG=/tmp/willos-legacy-peer/sdkconfig \
+  -D "SDKCONFIG_DEFAULTS=$PWD/config/profiles/firmware/sdkconfig.defaults;$PWD/config/profiles/firmware/sdkconfig.cluster;$PWD/config/local/legacy-peer.defaults" build
+```
+
+仅对 Footer 选择 eager 时，不必切换数据后端或分区，只设置
+`# CONFIG_WILL_WCODE_FOOTER_LAZY_SCAN is not set`。透明布局7与旧布局6、持久目录、
+同 VA 需要全组一致；回退不重解释或自动擦除旧 NVS/缓存。保持原实板分区表并核对
+备份，不能将构建命令视作烧录授权。参见[阶段2](../docs/kernel-stage2.md)和[对照实验](../tests/transparent_full/README.md)。
 
 如需自定义公共预设以外的开发设置，可将一个 defaults 文件保存到
 `config/local/`，作为列表最后一个参数（建议绝对路径）。不要直接

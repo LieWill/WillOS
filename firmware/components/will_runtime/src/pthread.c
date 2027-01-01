@@ -46,12 +46,12 @@ static uint32_t left(uint64_t deadline) {
     uint64_t t = clock_ms();
     return t >= deadline ? 0 : (uint32_t)(deadline - t);
 }
-static void pause_ms(uint64_t deadline) {
+static void pause_ms(uint64_t deadline, unsigned cap) {
     unsigned ms = left(deadline);
     if (!ms)
         return;
-    if (ms > 10)
-        ms = 10;
+    if (ms > cap)
+        ms = cap;
 #ifdef ESP_PLATFORM
     vTaskDelay(pdMS_TO_TICKS(ms) ? pdMS_TO_TICKS(ms) : 1);
 #else
@@ -153,6 +153,9 @@ static void replied(will_wcp_rpc_result_t status, const uint8_t *b, size_t n,
                 ? x->result.status
                 : WILL_ERR_IO);
 }
+enum { WAIT_NOTICE = 0x100, NOTICE_FALLBACK_MS = 100 };
+static void notice_done(will_status_t rc, void *ctx) { done(ctx, rc); }
+
 static void submit(will_runtime_t *r, void *ctx) {
     exchange_t *x = ctx;
     uint32_t budget = left(x->deadline);
@@ -183,6 +186,11 @@ static void submit(will_runtime_t *r, void *ctx) {
     }
     if (will_wcp_epoch(will_runtime_transport(r)) != x->h.caller_epoch) {
         done(x, WILL_ERR_STALE);
+        return;
+    }
+    if (x->op == WAIT_NOTICE) {
+        will_status_t rc = will_offload_wait_notice(s, &x->h, budget, notice_done, x);
+        if (rc != WILL_OK) done(x, rc);
         return;
     }
     will_wcp_status_t rc = will_offload_send(s, will_runtime_rpc(r), &x->h,
@@ -229,10 +237,61 @@ static will_status_t until(will_runtime_t *r, will_dthread_handle_t *h,
         will_status_t rc = attempt(r, h, op, fn, deadline, out);
         if (!retryable(rc))
             return rc;
-        pause_ms(deadline);
+        pause_ms(deadline, 10);
     }
     return WILL_ERR_TIMEOUT;
 }
+/* The authenticated notification only shortens the wait. Its payload is not
+ * the join result. A lost notice always falls back to a bounded REAP, and
+ * the final short slice reserves time for an authoritative RPC. */
+static will_status_t reap_when_ready(will_runtime_t *r, will_dthread_handle_t *h,
+                                     uint64_t deadline, will_dthread_outcome_t *out) {
+    bool hinted = false;
+    while (left(deadline)) {
+        unsigned remaining = left(deadline);
+        unsigned slice = remaining > 2 * NOTICE_FALLBACK_MS ? NOTICE_FALLBACK_MS
+                                                            : remaining / 2;
+        if (slice && !hinted) {
+            uint64_t until_notice = clock_ms() + slice;
+            if (until_notice > deadline) until_notice = deadline;
+            will_status_t n = attempt(r, h, WAIT_NOTICE, NULL, until_notice, NULL);
+            if (n == WILL_OK) hinted = true;
+            else if (n == WILL_ERR_STALE || n == WILL_ERR_CANCELLED) return n;
+            else pause_ms(until_notice, slice); /* missing/evicted hint: slow fallback */
+        }
+        if (!left(deadline)) break;
+        will_status_t rc = attempt(r, h, WILL_DTHREAD_REAP, NULL, deadline, out);
+        if (!retryable(rc)) return rc;
+        if (hinted) pause_ms(deadline, NOTICE_FALLBACK_MS);
+    }
+    return WILL_ERR_TIMEOUT;
+}
+
+/* No application stack/handle is retained by cleanup. Queue one bounded
+ * attempt; a caller requiring confirmation can retry idempotent release. */
+typedef struct { will_dthread_handle_t h; uint64_t deadline; } forget_t;
+static void forget_done(will_wcp_rpc_result_t rc, const uint8_t *b, size_t n, void *ctx) {
+    (void)rc; (void)b; (void)n; (void)ctx;
+}
+static void submit_forget(will_runtime_t *r, void *ctx) {
+    forget_t *f = ctx;
+    uint32_t budget = left(f->deadline);
+    if (r && budget) {
+        will_offload_t *s = will_runtime_offload(r);
+        if (s) (void)will_offload_send(s, will_runtime_rpc(r), &f->h,
+                         WILL_DTHREAD_FORGET, budget, forget_done, NULL);
+    }
+    free(f);
+}
+static void forget_later(will_runtime_t *r, const will_dthread_handle_t *h,
+                         uint64_t deadline) {
+    if (!left(deadline)) return;
+    forget_t *f = malloc(sizeof(*f));
+    if (!f) return;
+    *f = (forget_t){.h = *h, .deadline = deadline};
+    if (will_runtime_post(r, submit_forget, f) != WILL_OK) free(f);
+}
+
 will_status_t will_pthread_create(will_runtime_t *r, will_pthread_t *t,
                                   uint8_t worker, will_epoch_t epoch,
                                   will_dthread_start_t fn, const void *args,
@@ -250,9 +309,15 @@ will_status_t will_pthread_create(will_runtime_t *r, will_pthread_t *t,
     if (rc)
         return rc; /* a delayed prepare can never submit a CREATE */
     *t = (will_pthread_t){.handle = h};
-    rc = until(r, &t->handle, WILL_DTHREAD_CREATE, NULL, deadline, NULL);
-    if (rc == WILL_OK)
+    will_dthread_outcome_t result = {0};
+    rc = until(r, &t->handle, WILL_DTHREAD_CREATE, NULL, deadline, &result);
+    if (rc == WILL_OK) {
         t->accepted = true;
+        if (result.terminal != WILL_DTHREAD_PENDING) {
+            t->saved = result;
+            t->terminal_cached = true;
+        }
+    }
     return rc;
 }
 will_status_t will_pthread_join(will_runtime_t *r, will_pthread_t *t,
@@ -267,15 +332,18 @@ will_status_t will_pthread_join(will_runtime_t *r, will_pthread_t *t,
     uint64_t deadline = clock_ms() + timeout;
     will_dthread_outcome_t result = {0};
     will_status_t rc = WILL_ERR_TIMEOUT;
-    if (!t->accepted) {
-        rc = until(r, &t->handle, WILL_DTHREAD_CREATE, NULL, deadline, NULL);
-        if (rc)
-            goto unknown;
-        t->accepted = true;
+    if (t->terminal_cached) result = t->saved;
+    else {
+        if (!t->accepted) {
+            rc = until(r, &t->handle, WILL_DTHREAD_CREATE, NULL, deadline, &result);
+            if (rc) goto unknown;
+            t->accepted = true;
+        }
+        if (result.terminal == WILL_DTHREAD_PENDING) {
+            rc = reap_when_ready(r, &t->handle, deadline, &result);
+            if (rc) goto unknown;
+        }
     }
-    rc = until(r, &t->handle, WILL_DTHREAD_REAP, NULL, deadline, &result);
-    if (rc)
-        goto unknown;
     if (result.terminal == WILL_DTHREAD_PENDING) {
         rc = WILL_ERR_IO;
         goto unknown;
@@ -283,9 +351,7 @@ will_status_t will_pthread_join(will_runtime_t *r, will_pthread_t *t,
     t->saved = result;
     t->joined = true;
     *out = result;
-    if (left(deadline))
-        t->released = attempt(r, &t->handle, WILL_DTHREAD_FORGET, NULL,
-                              deadline, NULL) == WILL_OK;
+    forget_later(r, &t->handle, deadline);
     return WILL_OK;
 unknown:
     *out = (will_dthread_outcome_t){.terminal = WILL_DTHREAD_UNKNOWN,

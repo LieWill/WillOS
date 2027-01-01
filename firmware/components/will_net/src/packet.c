@@ -1,3 +1,4 @@
+#include "willos/short_trace.h"
 #include "net_internal.h"
 
 bool will_wcp_set_feedback_priority(will_wcp_t *w, bool enabled) {
@@ -16,7 +17,7 @@ bool will_wcp_set_lane_preflight(will_wcp_t *w, bool enabled) {
 bool will_wcp_set_credit_wait(will_wcp_t *w, bool enabled) {
     if (!w || (enabled && (!w->config.transport.credit_waiting ||
                            !w->config.transport.can_send_lane))) return false;
-    w->config.credit_wait = w->credit_wait = enabled;
+    w->credit_wait = enabled;
     memset(w->credit_blocked, 0, sizeof(w->credit_blocked));
     return true;
 }
@@ -172,6 +173,7 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
                 h->type == WILL_WCP_HEARTBEAT || h->type == WILL_WCP_LEAVE ||
                 h->type == WILL_WCP_TIME) ++w->trace->preflight_control_blocked;
         }
+        WST(WST_CREDIT,h->type,h->transaction,h->flags&3);
         net_credit_arm(w,h->flags&3,h->type);
         return WILL_WCP_BUSY;
     }
@@ -211,9 +213,13 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
     if (extra_size)
         memcpy(frame + WILL_WCP_HEADER + business_length, extra, extra_size);
     if (w->config.secure) {
+#ifdef WILL_SHORT_TRACE
+        uint32_t seal_begin=will_st_time();
+#endif
         if (!w->config.transport.hmac(w->config.transport.ctx, peer->key,
                                       sizeof(peer->key), frame, length, tag))
             return WILL_WCP_IO;
+        WST(WST_H_TX,h->type,h->transaction,will_st_time()-seal_begin);
         memcpy(frame + length, tag, WILL_WCP_TAG);
         length += WILL_WCP_TAG;
     }
@@ -616,6 +622,9 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
     }
     if (w->config.secure) {
         uint8_t tag[32], diff = 0;
+#ifdef WILL_SHORT_TRACE
+        uint32_t check_begin=will_st_time();
+#endif
         size_t signed_length = length - WILL_WCP_TAG;
         if (!w->config.transport.hmac(w->config.transport.ctx, p->key,
                                       sizeof(p->key), frame, signed_length,
@@ -625,6 +634,7 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         }
         for (unsigned i = 0; i < WILL_WCP_TAG; ++i)
             diff |= tag[i] ^ frame[signed_length + i];
+        WST(WST_H_RX,h.type,h.transaction,will_st_time()-check_begin);
         if (diff) {
             ++w->stats.auth_failed;
             return;
@@ -654,7 +664,11 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
                             (uint16_t)h.transaction > 250 && w->frame_limit > 250;
             bool piggy = extended && w->config.secure && w->config.piggyback &&
                          (h.transaction & PIGGY_CAP);
-            will_wcp_write_le(reply, w->frame_limit | (piggy ? PIGGY_CAP : 0), 2);
+            bool p2p_ack = extended && w->config.secure && (h.transaction & P2P_ACK_CAP);
+            bool taken = p2p_ack && w->config.p2p_taken_ack && (h.transaction & P2P_TAKEN_CAP);
+            will_wcp_write_le(reply, w->frame_limit | (piggy ? PIGGY_CAP : 0) |
+                              (p2p_ack ? P2P_ACK_CAP : 0) |
+                              (taken ? P2P_TAKEN_CAP : 0), 2);
             net_control(w, h.src, WILL_WCP_JOIN_REPLY, h.epoch, h.sequence,
                         reply, extended ? 2 : 0);
         }
@@ -666,7 +680,9 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
             return;
         size_t remote = h.length ? will_wcp_read_le(data, 2) : 250;
         bool piggy = (remote & PIGGY_CAP) != 0;
-        remote &= ~((size_t)PIGGY_CAP);
+        bool p2p_ack = (remote & P2P_ACK_CAP) != 0;
+        bool taken = (remote & P2P_TAKEN_CAP) != 0;
+        remote &= ~((size_t)(PIGGY_CAP | P2P_ACK_CAP | P2P_TAKEN_CAP));
         if (remote > WILL_WCP_MAX_FRAME || remote < 250)
             return;
         p->status.frame_limit = remote < w->frame_limit ? remote : w->frame_limit;
@@ -684,6 +700,8 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         p->challenge = 0;
         p->status.piggyback = piggy && w->config.secure && w->config.piggyback &&
                               p->status.compact;
+        p->p2p_ack = p2p_ack && w->config.secure && p->status.compact;
+        p->p2p_taken_ack = taken && p->p2p_ack && w->config.p2p_taken_ack;
         p->status.online = true;
         p->last_rx=w->now; p->has_last_rx=true;
         p->status.seen_ms = w->now;

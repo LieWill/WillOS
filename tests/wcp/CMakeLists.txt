@@ -8,7 +8,7 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 set(parts "../../firmware/components")
 set(core_sources)
-foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rpc will_member will_txn will_gaddr)
+foreach(component will_telemetry will_mm will_mmu will_net will_protocol will_rpc will_member will_txn will_gaddr will_dsync)
     file(GLOB sources CONFIGURE_DEPENDS "${parts}/${component}/src/*.c")
     list(APPEND core_sources ${sources})
 endforeach()
@@ -18,14 +18,14 @@ add_executable(test_wcp test_wcp.c radio_cases.c ack_cases.c ../../tests/pma/mai
     "${parts}/will_wdsm/src/wcp_adapter.c"
     sched_fake.c "${parts}/will_sched/src/placement.c" "${parts}/will_dthread/src/service.c"
     "${parts}/will_dthread/src/offload.c" "${parts}/will_dthread/src/offload_wire.c"
-    "${parts}/will_runtime/src/pthread.c" "${parts}/will_wcode/src/stub.c"
+    "${parts}/will_runtime/src/pthread.c" "${parts}/will_runtime/src/sync.c" "${parts}/will_wcode/src/stub.c"
     "${parts}/will_runtime/src/runtime.c" "${parts}/will_runtime/src/access.c" "${parts}/will_wcode/src/pages.c" "${parts}/will_wcode/src/footer.c" "${parts}/will_wcode/src/integrity.c"
     "${parts}/will_wcode/src/catalog.c"
     "${parts}/will_wdsm/src/memory.c"
     "${parts}/will_wcode/src/wcp_adapter.c" "${parts}/will_dthread/src/wcp_adapter.c")
 target_include_directories(test_wcp PRIVATE "${parts}/will_telemetry/include" "${parts}/will_kernel/include" "${parts}/will_mmu/include" "${parts}/will_mm/include" esp32c61/main "${parts}/will_common/include" "${parts}/will_gaddr/include" "${parts}/will_member/include" "${parts}/will_txn/include" "${parts}/will_net/include"
     "${parts}/will_protocol/include" "${parts}/will_rpc/include"
-    "${parts}/will_wdsm/include" "${parts}/will_wcode/include" "${parts}/will_dthread/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
+    "${parts}/will_wdsm/include" "${parts}/will_wcode/include" "${parts}/will_dthread/include" "${parts}/will_dsync/include" "${parts}/will_sched/include" "${parts}/will_runtime/include")
 target_link_options(test_wcp PRIVATE -Wl,--wrap=will_mmu_sync,--wrap=will_mmu_access)
 option(WILL_TEST_NINE "Build the coordinated 9-member WCP cluster profile" OFF)
 
@@ -57,9 +57,10 @@ if(WILL_TEST_NINE)
     endforeach()
 endif()
 foreach(scenario
-        peer_guarded peer_pages_fast peer_pages_serial peer_serial_order peer_small_page peer_pages_ack peer_pages_offline
+        peer_guarded peer_pages_fast peer_pages_serial peer_serial_order peer_small_page peer_pages_ack peer_pages_query_retry peer_pages_offline peer_taken_clean peer_taken_disabled peer_taken_unilateral peer_taken_busy peer_taken_loss peer_taken_reboot peer_taken_crc
         peer_pages_runtime peer_pages_free peer_pages_lock peer_pages_chain peer_pages_reboot peer_pages_reorder
         peer_pages_bench legacy_pages_bench
+        peer_pipeline_1 peer_pipeline_2 peer_pipeline_4 peer_pipeline_4_on peer_pipeline_fault
         piggyback wcode_piggyback
         distributed_alloc staged_move direct_reorder direct_vote direct_fence direct_batch_gate
         profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
@@ -68,7 +69,7 @@ foreach(scenario
         peer_pressure_guard_off peer_pressure_guard_on adaptive_peer_baseline adaptive_peer_combo
         time_sync_idle_legacy time_sync_idle_consumer time_sync_clock time_sync_runtime_legacy time_sync_runtime_consumer wcode_plan wcp_trace lane_preflight feedback_grace_off feedback_grace_on multi_rto_off multi_rto_on credit_event feedback_observed feedback_priority feedback_window_schedule feedback_loss
         wdsm_parallel wdsm_pressure wdsm_runtime_pressure fetch_pressure fetch_backpressure txn_fanout gaddr_pressure
-        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready access_intent txn_store txn_store_fault txn_store_bootstrap txn_store_group directory256 directory256_wide8 pool256
+        quorum quorum_view_confirmation quorum_majority_four term view_diff runtime_replay_ready access_intent txn_store txn_store_fault txn_store_bootstrap txn_store_group txn_transparent_layout directory256 directory256_wide8 pool256
         first_alloc v2_queue v2_expiry v2_sync v2_poison v2_early v2_duplicate v2_corrupt
         v2_first v2_middle v2_last v2_bounds v2_handles v2_fetch_race
         v2_fetch v2_pin v2_offline v2_frames v2_pool v2_big v2_medium v2_tail v2_full
@@ -77,6 +78,7 @@ foreach(scenario
         addresses address_clock txn_clock queued_release late_release
 
         dthread reap_race offload_app offload_timeout offload_cancel offload_reference
+        offload_notify_event offload_notify_loss
         offload_replay offload_wire offload_offline offload_paged offload_shutdown offload_loss offload_reboot
         fragment_timeout lost_cancel cross_priority replay_order
         move_chain move_direct move_retry move_ready_loss move_transfer_loss move_master move_loss move_rollback move_recover move_race move_reboot move_before move_after
@@ -251,4 +253,43 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_6
         target_link_options(test_index_region16 PRIVATE -fsanitize=address,undefined -no-pie)
     endif()
     add_test(NAME wcode_index_region16 COMMAND test_index_region16)
+    add_executable(test_footer_lru16 wcode/test_footer_lru.c "${parts}/will_wcode/src/footer.c" "${parts}/will_wcode/src/pages.c")
+    target_include_directories(test_footer_lru16 PRIVATE "${parts}/will_common/include" "${parts}/will_wcode/include")
+    target_compile_definitions(test_footer_lru16 PRIVATE WILL_WCODE_MMU16_TEST=1)
+    target_compile_options(test_footer_lru16 PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    target_link_libraries(test_footer_lru16 PRIVATE OpenSSL::Crypto Threads::Threads)
+    if(WCP_SANITIZE)
+        target_compile_options(test_footer_lru16 PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(test_footer_lru16 PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+    add_test(NAME wcode_footer_lru16 COMMAND test_footer_lru16)
 endif()
+
+# Blocking application wrapper lifetime test, real wrapper with controlled
+# owner adapter (no RF or transport performance claim).
+add_executable(test_runtime_sync ../dsync_host/test_runtime_sync.c "${parts}/will_runtime/src/sync.c")
+target_include_directories(test_runtime_sync PRIVATE
+    $<TARGET_PROPERTY:test_wcp,INCLUDE_DIRECTORIES>)
+target_link_libraries(test_runtime_sync PRIVATE Threads::Threads)
+target_compile_options(test_runtime_sync PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_runtime_sync PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_runtime_sync PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME dsync_runtime_wrapper COMMAND test_runtime_sync)
+
+# Actual home authority and network adapter; the latter uses a deterministic
+# fake WCP peer transport for duplicate/loss/session tests.
+add_executable(test_dsync_core ../dsync_host/test_core.c "${parts}/will_dsync/src/core.c")
+add_executable(test_dsync_transport ../dsync_host/test_transport.c
+    "${parts}/will_dsync/src/core.c" "${parts}/will_dsync/src/transport.c")
+foreach(sync_case test_dsync_core test_dsync_transport)
+    target_include_directories(${sync_case} PRIVATE $<TARGET_PROPERTY:test_wcp,INCLUDE_DIRECTORIES>)
+    target_compile_options(${sync_case} PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    if(WCP_SANITIZE)
+        target_compile_options(${sync_case} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+        target_link_options(${sync_case} PRIVATE -fsanitize=address,undefined -no-pie)
+    endif()
+endforeach()
+add_test(NAME dsync_core COMMAND test_dsync_core)
+add_test(NAME dsync_transport COMMAND test_dsync_transport)

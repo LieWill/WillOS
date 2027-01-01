@@ -30,6 +30,10 @@ static runtime_apply_report_t runtime_apply_call(will_runtime_t *source,
     return report;
 }
 
+static void runtime_count_action(will_runtime_t *r, void *ctx) {
+    assert(r); ++*(unsigned *)ctx;
+}
+
 static void test_runtime_replay_ready(void) {
     const will_apply_entry_t method = {1, 1, apply_increment};
     will_runtime_config_t config = {
@@ -39,6 +43,7 @@ static void test_runtime_replay_ready(void) {
     size = 2;
     for (unsigned i = 1; i <= size; ++i) {
         config.network = node_config(i, 1, false);
+        config.scan_all_deadlines = i == 2; /* same host network, reference scan policy */
         nodes[i].runtime = will_runtime_open(&config);
         assert(nodes[i].runtime);
         nodes[i].wcp = will_runtime_transport(nodes[i].runtime);
@@ -49,7 +54,33 @@ static void test_runtime_replay_ready(void) {
     will_wdsm_memory_t *owner = will_runtime_memory(nodes[2].runtime);
     for (unsigned i = 1; i <= size; ++i) {
         assert(will_runtime_state(nodes[i].runtime) == WILL_RUNTIME_ACTIVE);
-        assert(will_runtime_deadline_ms(nodes[i].runtime) > clock_ms(&nodes[i]));
+        will_runtime_t *runtime=nodes[i].runtime;
+        uint64_t now=clock_ms(&nodes[i]), due=will_runtime_deadline_ms(runtime);
+        assert(due > now);
+        will_runtime_owner_stats_t before, after, again;
+        will_runtime_owner_stats(runtime,&before);
+        assert(will_runtime_prepare_wait(runtime)==due);
+        will_runtime_update(runtime,now); /* no transport/application mutation */
+        will_runtime_owner_stats(runtime,&after);
+        assert(after.prepare_wait_calls==before.prepare_wait_calls+1);
+        assert(after.deadline_cached_updates==before.deadline_cached_updates+(i==1));
+        for(unsigned k=0;k<WILL_RUNTIME_SERVICE_COUNT;k++) {
+            assert(after.deadline_scans[k]==before.deadline_scans[k]+(i==1?1:2));
+            assert(after.deadline_skips[k]==before.deadline_skips[k]+(i==1));
+            assert(after.service_polls[k]==before.service_polls[k]);
+        }
+        will_runtime_update(runtime,now); /* cannot consume same snapshot twice */
+        will_runtime_owner_stats(runtime,&again);
+        assert(again.deadline_cached_updates==after.deadline_cached_updates);
+        for(unsigned k=0;k<WILL_RUNTIME_SERVICE_COUNT;k++)
+            assert(again.deadline_scans[k]==after.deadline_scans[k]+1);
+        assert(will_runtime_prepare_wait(runtime)>now);
+        unsigned actions=0;
+        assert(will_runtime_post(runtime,runtime_count_action,&actions)==WILL_OK);
+        will_runtime_update(runtime,now); /* worker/queue dirty invalidates snapshot */
+        will_runtime_owner_stats(runtime,&after);
+        assert(actions==1 && after.deadline_cached_updates==again.deadline_cached_updates);
+        assert(after.service_polls[WILL_RUNTIME_SERVICE_ACTIONS]==again.service_polls[WILL_RUNTIME_SERVICE_ACTIONS]+1);
     }
     address_result_t allocated = {0};
     will_mem_ref_t ref;

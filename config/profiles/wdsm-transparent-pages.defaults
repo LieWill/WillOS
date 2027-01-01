@@ -1,0 +1,5 @@
+# Coordinated C61 transparent P2P profile; apply after cluster and MMU16 presets.
+# Enable only on a provisioned group with compatible independent directory storage.
+CONFIG_WILL_WDSM_PEER_PAGES=y
+CONFIG_WILL_WDSM_TRANSPARENT_PAGES=y
+CONFIG_WILL_WDSM_TRANSPARENT_BASE=0x42100000

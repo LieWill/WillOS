@@ -1,3 +1,4 @@
+#include "willos/dsync/dsync.h"
 #include "willos/runtime/transport.h"
 #include "willos/wcode/wcp_adapter.h"
 #include <stdlib.h>
@@ -33,6 +34,7 @@ enum service {
     SERVICE_COUNT,
 };
 #define READY(service) (1u << (service))
+_Static_assert((unsigned)SERVICE_COUNT == (unsigned)WILL_RUNTIME_SERVICE_COUNT, "owner telemetry order");
 enum {
     TRANSPORT_SERVICES = READY(SERVICE_TXN) | READY(SERVICE_ADDRESS) |
                          READY(SERVICE_MEMORY) | READY(SERVICE_RPC) |
@@ -43,15 +45,16 @@ struct will_runtime {
     atomic_uint dirty;
     uint32_t transport_progress;
     unsigned cursor;
-    bool control_budget;
+    bool control_budget, scan_all_deadlines, due_hint_valid;
+    uint32_t due_hint_progress;
+    uint64_t due_hint[SERVICE_COUNT];
     will_runtime_owner_stats_t owner_stats;
+    atomic_bool stopping;
 #ifdef ESP_PLATFORM
     TaskHandle_t owner;
     QueueHandle_t actions;
     atomic_uint posting;
-    atomic_bool stopping;
 #else
-    atomic_bool stopping;
     thrd_t owner;
     mtx_t queue_lock;
     atomic_uint queued;
@@ -65,6 +68,7 @@ struct will_runtime {
     will_wdsm_memory_t *memory;
     will_dthread_service_t *threads;
     will_offload_t *offload;
+    will_dsync_t *sync;
     will_dthread_completion_v2_t completed_v2;
     will_wcp_rpc_t *rpc;
     will_wcode_wcp_t *code;
@@ -174,6 +178,12 @@ static will_wcp_rpc_result_t provide_code(
                                  size, out, capacity, length);
 }
 
+static size_t code_reply_size(void *ctx, uint8_t peer, uint64_t object, uint32_t version,
+                              const uint8_t *in, size_t size) {
+    will_runtime_t *runtime=ctx;
+    return will_wcode_wcp_reply_size(runtime->code,peer,object,version,in,size);
+}
+
 static bool completed(will_wcp_t *net, const will_wcp_message_t *msg,
                       void *ctx) {
     will_runtime_t *runtime = ctx;
@@ -211,14 +221,20 @@ static void memory_ready(void *ctx) {
     mark_ready(ctx, READY(SERVICE_MEMORY) | READY(SERVICE_TXN));
 }
 
+static void threads_ready(void *ctx) {
+    will_runtime_t *r = ctx;
+    if (!atomic_load(&r->stopping))
+        mark_ready(r, READY(SERVICE_THREADS));
+}
+
 will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     will_runtime_t *runtime = calloc(1, sizeof(*runtime));
     if (!runtime)
         return NULL;
     atomic_init(&runtime->dirty, 0);
+    atomic_init(&runtime->stopping, false);
 #ifdef ESP_PLATFORM
     runtime->owner = xTaskGetCurrentTaskHandle();
-    atomic_init(&runtime->stopping, false);
     atomic_init(&runtime->posting, 0);
     if (config) {
         runtime->actions = xQueueCreate(ACTION_COUNT, sizeof(action_t));
@@ -230,7 +246,6 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
 #endif
 #ifndef ESP_PLATFORM
     runtime->owner = thrd_current();
-    atomic_init(&runtime->stopping, false);
     atomic_init(&runtime->queued, 0);
     if (mtx_init(&runtime->queue_lock, mtx_plain) != thrd_success) {
         free(runtime);
@@ -242,6 +257,8 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
         goto rollback;
     if (!config)
         return runtime;
+    runtime->scan_all_deadlines = config->scan_all_deadlines;
+    will_sched_set_wake(runtime->scheduler, threads_ready, runtime);
     will_wcp_config_t net = config->network;
     runtime->control_budget = net.control_guard_ms != 0;
     if (!will_member_configure_mesh(&net, config->master, config->roster) ||
@@ -258,6 +275,8 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     runtime->code = will_wcode_wcp_create(runtime->net, &code);
     if (!runtime->code || will_wcp_start(runtime->net) != WILL_WCP_OK)
         goto rollback;
+    if (config->enable_sync && !(runtime->sync = will_dsync_open(runtime->net)))
+        goto rollback;
     const will_txn_config_t txn_config = {.master = config->master,
                                           .roster = config->roster};
     runtime->txn = config->open_transactions
@@ -267,8 +286,13 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     if (!runtime->txn ||
         (config->quorum && !will_txn_set_policy(runtime->txn, WILL_MEMBER_QUORUM)))
         goto rollback;
+    if(config->transparent_peer_pages &&
+       (!config->peer_pages || config->fixed_window || !config->base ||
+        config->base%UINT64_C(1048576) || config->page_size!=4096))
+        goto rollback;
     if (config->peer_pages && (config->fixed_window || config->page_size != 4096 ||
-                              !will_txn_enable_peer_pages(runtime->txn)))
+        !(config->transparent_peer_pages ? will_txn_enable_transparent_peer_pages(runtime->txn)
+                                         : will_txn_enable_peer_pages(runtime->txn))))
         goto rollback;
     runtime->addresses = will_gaddr_create(runtime->net, runtime->txn,
                                            config->base, config->page_size);
@@ -277,7 +301,8 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     runtime->memory =
         will_wdsm_memory_create(runtime->net, runtime->txn, runtime->addresses);
     if (!runtime->memory ||
-        (config->fixed_window && !will_mem_enable_window(runtime->memory)))
+        (config->fixed_window && !will_mem_enable_window(runtime->memory)) ||
+        (config->transparent_peer_pages && !will_mem_enable_peer_guarded(runtime->memory)))
         goto rollback;
     will_wdsm_set_wake(runtime->memory, memory_ready, runtime);
     runtime->completed = config->completed;
@@ -305,7 +330,7 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
             .methods = config->methods, .method_count = config->method_count,
             .read = apply_read, .write = apply_write,
         },
-        .code = provide_code, .task = run_task, .ctx = runtime,
+        .code = provide_code, .task = run_task, .ctx = runtime, .code_reply_size=code_reply_size,
     };
     runtime->rpc = will_wcp_rpc_create(runtime->net, &providers);
     if (!runtime->rpc || !will_wcp_register(runtime->net, WILL_WCP_TASK_NOTIFY,
@@ -322,6 +347,9 @@ rollback:
 
 will_offload_t *will_runtime_offload(will_runtime_t *r) {
     return r && !r->stopping ? r->offload : NULL;
+}
+will_dsync_t *will_runtime_sync(will_runtime_t *r) {
+    return r && !r->stopping ? r->sync : NULL;
 }
 bool will_runtime_application_task(const will_runtime_t *r) {
 #ifdef ESP_PLATFORM
@@ -410,6 +438,22 @@ will_status_t will_runtime_page_pull(void *ctx, const will_code_page_t *p,
     return will_wcode_wcp_page_pull(r->code, p, offset, out, n);
 }
 
+will_status_t will_runtime_page_pull_whole(void *ctx,const will_code_page_t *p,
+                                            void *out,unsigned n) {
+    will_runtime_t *r=ctx;
+    if(!r)return WILL_ERR_INVALID;
+    if(r->stopping)return WILL_ERR_CANCELLED;
+    return will_wcode_wcp_page_pull_whole(r->code,p,out,n);
+}
+
+will_status_t will_runtime_page_pull_whole_batched(void *ctx,const will_code_page_t *p,
+                                                    void *out,unsigned n,unsigned batch) {
+    will_runtime_t *r=ctx;
+    if(!r)return WILL_ERR_INVALID;
+    if(r->stopping)return WILL_ERR_CANCELLED;
+    return will_wcode_wcp_page_pull_whole_batched(r->code,p,out,n,batch);
+}
+
 static will_status_t page_begin(void *ctx, const will_code_page_t *p,
                                unsigned offset, void *out, unsigned n) {
     will_runtime_t *r = ctx;
@@ -468,6 +512,10 @@ will_status_t will_runtime_close(will_runtime_t *runtime) {
 #ifdef ESP_PLATFORM
     atomic_fetch_or(&runtime->posting, POST_CLOSED);
 #endif
+    if (runtime->sync) {
+        will_dsync_close(runtime->sync);
+        runtime->sync = NULL;
+    }
     will_status_t paging = will_wcode_wcp_stop(runtime->code);
 #ifdef ESP_PLATFORM
     will_status_t workers = stop_workers(runtime);
@@ -583,24 +631,30 @@ will_wcp_rpc_t *will_runtime_rpc(const will_runtime_t *r) {
     return r && !r->stopping ? r->rpc : NULL;
 }
 
-static void service_deadlines(const will_runtime_t *r, uint64_t *due) {
-    due[SERVICE_TXN] = will_txn_service_deadline_ms(r->txn);
-    due[SERVICE_ADDRESS] = will_gaddr_deadline_ms(r->addresses);
-    due[SERVICE_MEMORY] = will_wdsm_deadline_ms(r->memory);
-    due[SERVICE_RPC] = will_rpc_deadline_ms(r->rpc);
-    due[SERVICE_THREADS] = will_dthread_deadline_ms(r->threads);
-    uint64_t offload = will_offload_deadline(r->offload);
-    if (offload < due[SERVICE_THREADS])
-        due[SERVICE_THREADS] = offload;
-    due[SERVICE_CODE] = will_wcode_wcp_ready(r->code) ? 0 : UINT64_MAX;
-    due[SERVICE_ACTIONS] = UINT64_MAX;
+/* Compute only the services that can add a new ready bit. Already-ready
+ * services will be polled regardless of their deadline. */
+static uint64_t service_deadline(const will_runtime_t *r, enum service service) {
+    switch (service) {
+    case SERVICE_TXN: return will_txn_service_deadline_ms(r->txn);
+    case SERVICE_ADDRESS: return will_gaddr_deadline_ms(r->addresses);
+    case SERVICE_MEMORY: return will_wdsm_deadline_ms(r->memory);
+    case SERVICE_RPC: return will_rpc_deadline_ms(r->rpc);
+    case SERVICE_THREADS: {
+        uint64_t a = will_dthread_deadline_ms(r->threads), b = will_offload_deadline(r->offload);
+        uint64_t next = a < b ? a : b;
+        uint64_t sync_due = r->sync ? will_dsync_deadline_ms(r->sync) : UINT64_MAX;
+        return sync_due < next ? sync_due : next;
+    }
+    case SERVICE_CODE: return will_wcode_wcp_ready(r->code) ? 0 : UINT64_MAX;
+    case SERVICE_ACTIONS:
 #ifdef ESP_PLATFORM
-    if (r->actions && uxQueueMessagesWaiting(r->actions))
-        due[SERVICE_ACTIONS] = 0;
+        return r->actions && uxQueueMessagesWaiting(r->actions) ? 0 : UINT64_MAX;
 #else
-    if (atomic_load(&r->queued))
-        due[SERVICE_ACTIONS] = 0;
+        return atomic_load(&r->queued) ? 0 : UINT64_MAX;
 #endif
+    case SERVICE_COUNT: break;
+    }
+    return UINT64_MAX;
 }
 
 static unsigned poll_txn(will_runtime_t *r, uint64_t now) {
@@ -640,6 +694,7 @@ static unsigned poll_service(will_runtime_t *r, enum service service, uint64_t n
     case SERVICE_THREADS:
         will_dthread_service_poll(r->threads, now);
         will_offload_poll(r->offload, now);
+        if (r->sync) will_dsync_poll(r->sync);
         break;
     case SERVICE_CODE:
         will_wcode_wcp_poll(r->code);
@@ -677,16 +732,31 @@ void will_runtime_update(will_runtime_t *r, uint64_t now) {
     ++r->owner_stats.calls;
     r->owner_stats.last_update_ms = now;
     unsigned ready = atomic_exchange(&r->dirty, 0);
+    if (ready) ++r->owner_stats.explicit_dirty_updates;
     uint32_t progress = will_wcp_progress(r->net);
     if (progress != r->transport_progress) {
         r->transport_progress = progress;
         ready |= TRANSPORT_SERVICES;
+        ++r->owner_stats.transport_dirty_updates;
     }
-    uint64_t due[SERVICE_COUNT];
-    service_deadlines(r, due);
-    for (unsigned i = 0; i < SERVICE_COUNT; ++i)
-        if (due[i] != UINT64_MAX && due[i] <= now)
-            ready |= READY(i);
+    /* An earlier owner wait snapshot is safe only with no intervening
+     * transport progress or explicit worker signals. Consume it once. */
+    bool reuse = !r->scan_all_deadlines && r->due_hint_valid && !ready &&
+                 progress == r->due_hint_progress;
+    r->due_hint_valid = false;
+    if (reuse) ++r->owner_stats.deadline_cached_updates;
+    for (unsigned i = 0; i < SERVICE_COUNT; ++i) {
+        if (!r->scan_all_deadlines && (reuse || (ready & READY(i)))) {
+            ++r->owner_stats.deadline_skips[i];
+            if (reuse && r->due_hint[i] != UINT64_MAX && r->due_hint[i] <= now)
+                ready |= READY(i);
+            continue;
+        }
+        ++r->owner_stats.deadline_scans[i];
+        uint64_t due = service_deadline(r, (enum service)i);
+        if (due != UINT64_MAX && due <= now) ready |= READY(i);
+    }
+    if (!ready) ++r->owner_stats.idle_updates;
 
     /* Each service gets one turn. Earlier slots dirtied while polling carry
      * into the next update, along with concurrent worker signals. */
@@ -695,6 +765,7 @@ void will_runtime_update(will_runtime_t *r, uint64_t now) {
         unsigned bit = READY(service);
         if (ready & bit) {
             ready &= ~bit;
+            ++r->owner_stats.service_polls[service];
             ready |= poll_service(r, service, now);
         }
     }
@@ -762,11 +833,31 @@ uint64_t will_runtime_deadline_ms(const will_runtime_t *r) {
         return UINT64_MAX;
     if (atomic_load(&r->dirty) || will_wcp_progress(r->net) != r->transport_progress)
         return 0;
-    uint64_t due[SERVICE_COUNT];
-    service_deadlines(r, due);
     uint64_t next = UINT64_MAX;
-    for (unsigned i = 0; i < SERVICE_COUNT; ++i)
-        if (due[i] < next)
-            next = due[i];
+    for (unsigned i = 0; i < SERVICE_COUNT; ++i) {
+        uint64_t due = service_deadline(r, (enum service)i);
+        if (due < next) next = due;
+    }
+    return next;
+}
+
+uint64_t will_runtime_prepare_wait(will_runtime_t *r) {
+    if (!r || !r->net || r->stopping) return UINT64_MAX;
+    ++r->owner_stats.prepare_wait_calls;
+    r->due_hint_valid = false;
+    uint32_t progress = will_wcp_progress(r->net);
+    if (atomic_load(&r->dirty) || progress != r->transport_progress) return 0;
+    uint64_t next = UINT64_MAX;
+    for (unsigned i = 0; i < SERVICE_COUNT; ++i) {
+        ++r->owner_stats.deadline_scans[i];
+        uint64_t due=service_deadline(r, (enum service)i);
+        r->due_hint[i]=due;
+        if (due < next) next=due;
+    }
+    /* Recheck after scanning: producers publish dirty before notifying the
+     * owner. A later signal still wakes the radio, invalidating on update. */
+    if (atomic_load(&r->dirty) || will_wcp_progress(r->net)!=progress) return 0;
+    r->due_hint_progress=progress;
+    r->due_hint_valid=!r->scan_all_deadlines;
     return next;
 }

@@ -46,6 +46,9 @@ typedef struct {
     /* Admission for fresh APPLY. Cached results remain readable. */
     bool (*apply_ready)(void *, uint8_t peer);
     will_rpc_apply_service_t apply_service;
+    /* Optional side-effect-free immutable CODE sizing. Zero means use the
+     * ordinary provider path. The provider itself still validates and fills. */
+    size_t (*code_reply_size)(void *, uint8_t, uint64_t, uint32_t, const uint8_t *, size_t);
 } will_wcp_providers_t;
 /* Keep one outstanding request per owner. Retry identical inputs or query
  * the last request without execution. IDs increase and both boot epochs

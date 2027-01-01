@@ -82,7 +82,7 @@ will_status_t rc = will_offload_set_space(will_runtime_offload(rt), space, &load
 - 复用 WCP 的 `TASK_CREATE/TASK_RESULT` 和 `TASK_NOTIFY`，只把 dthread body 的版本升为 2；无新 WCP 帧类型。原 v1 的 14 B 请求头、32 B 回复及 10 B 通知均保持原格式。v2 被旧节点拒绝时不降级到裸指针或 v1 执行。
 - 每个 v2 请求绑定调用节点/本次启动 epoch、目标节点/启动 epoch、非零请求号。CREATE 采用 24 B 公共头，加 100 B 代码身份和实际参数字节；RPC 外层承载函数 ID/函数版本。结果头 32 B；按值加 N B，按引用加 12 B 引用和 N B 可选快照。所有整数小端，帧长度、保留位、状态和类型组合严格检查。
 - 同 boot、同请求及相同描述/参数的 CREATE 不重复执行；即使在 64 个请求号的窗口内乱序到达，也能识别。已经启动的 job 可按完整 key 查询；退休请求绝不重开。每个服务最多留 4 个未确认的结果/任务；达到上限向新任务返回 NO_SPACE。watermark 和非持久结果均有 boot 边界：运行时重启必须使用**新 boot epoch**。
-- NOTIFY 是经过来源、epoch、请求号和结果类型校验的可丢失提示。REAP 对已结束、未确认的任务反复返回**同一结果**，包括通知或第一次 REAP 回复丢失、其他任务已经回收的情况。收到结果后 FORGET 才释放接收记录，重试 FORGET 幂等。8 项通知监视缓存被挤出不影响 REAP。预先安排阻塞 join 不依靠单个通知成功。
+- NOTIFY 是经过来源、epoch、请求号和结果类型校验的可丢失提示。REAP 对已结束、未确认的任务反复返回**同一结果**，包括通知或第一次 REAP 回复丢失、其他任务已经回收的情况。收到结果后 FORGET 才释放接收记录，重试 FORGET 幂等。8 项通知监视缓存被挤出不影响 REAP。预先安排阻塞 join 不依靠单个通知成功。 经过认证并完整解码的 CREATE 终态可在调用侧缓存；普通 join 先用同一身份的 NOTIFY 作为有界等待事件，再通过 REAP 取得权威结果，提示丢失时按慢兜底查询。结果复制给应用后才提交独立的 best-effort FORGET，join 不等待该 RPC；应用需确认回收时显式调用可重复的 release。worker 终态发布后会唤醒 owner，原周期截止仍作兜底。
 - 明确区分远端 SUCCESS / CANCELLED / FAILED 与调用侧 UNKNOWN。CANCEL 是协作式请求，不抢占一个不检查 checkpoint 的线程，也不撤销已发生的副作用。超时不能证明远端没执行：保留 handle，重试相同事务；不自动重发到另一启动代次。单一应用任务拥有一个本地 handle；跨任务传递需调用方同步。已成功 join 后再次 join 使用本地结果，不再次执行。
 - `expected_worker_epoch=0` 在 owner 上解析首个已同步的存活实例；传入已知非零值可在节点离线时准备。create 在预算内由独立应用任务等待重连；超时**不会留下无限期的后台执行指令**。若 `job.handle.request != 0`，应用稍后 join 会重试同一 CREATE；若还没有分配 handle，则尚未发出 CREATE。原目标重启必须由应用决定是否发起新工作，不能自动重复可能有副作用的业务。
 - 此版本不提供掉电持久作业队列、无响应节点抢占、实时性能承诺或分布式虚拟内存写权限快递。云端交叉编译/主机模拟不能替代双板 RF 实测和硬件异常恢复验证。

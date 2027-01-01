@@ -23,10 +23,15 @@ enum {
     TXN_LAYOUT_BASE = 4,
     TXN_LAYOUT_PAGE_SIZE = 12
 };
+/* Local replay record only; snapshots and wire messages encode fields
+ * independently. Keep the complete sequence/version/request identity, and
+ * store the four in-memory states in one byte rather than an enum word. */
+_Static_assert(WILL_TXN_IDLE == 0 && WILL_TXN_PREPARING == 1 &&
+               WILL_TXN_COMMITTED == 2 && WILL_TXN_ABORTED == 3,
+               "Unexpected transaction replay state values");
 typedef struct {
     uint32_t sequence, version, request_id;
-    uint8_t requester;
-    will_txn_state_t state;
+    uint8_t requester, state;
 } txn_record_t;
 struct txn_slot {
     will_txn_t *txn;

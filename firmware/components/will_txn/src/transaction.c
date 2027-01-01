@@ -193,7 +193,18 @@ bool will_txn_enable_peer_pages(will_txn_t *t) {
     t->layout[1] = 6 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0); /* allocator anchors, not live owners */
     return true;
 }
-bool will_txn_peer_pages(const will_txn_t *t) { return t && t->layout[1] == (6 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0)); }
+bool will_txn_enable_transparent_peer_pages(will_txn_t *t) {
+    if(!will_txn_enable_peer_pages(t))return false;
+    t->layout[1]=7 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0);
+    return true;
+}
+bool will_txn_transparent_peer_pages(const will_txn_t *t) {
+    return t && t->layout[1]==(7 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0));
+}
+bool will_txn_peer_pages(const will_txn_t *t) {
+    return t && (t->layout[1]==(6 | (WILL_NODE_MASK_BYTES==2 ? 0x40 : 0)) ||
+                 will_txn_transparent_peer_pages(t));
+}
 bool will_txn_request_directory_sync(will_txn_t *t) {
     if (!t || !will_txn_peer_pages(t) || t->storage_failed || will_txn_has_pending(t)) return false;
     const will_member_view_t *v=will_txn_view(t);

@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 #include "willos/sched/scheduler.h"
 #include <stdlib.h>
+#include <stdatomic.h>
 
 struct will_sched_control {
     will_sched_t *scheduler;
@@ -21,6 +22,9 @@ struct will_sched_control {
 struct will_sched {
     SemaphoreHandle_t lock;
     will_local_thread_t next;
+    atomic_uint completion_epoch;
+    void (*wake)(void *);
+    void *wake_ctx;
     will_sched_control_t threads[WILL_SCHED_MAX_TASKS];
 #if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS &&                                 \
     CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER
@@ -94,12 +98,24 @@ will_sched_t *will_sched_create(void) {
     will_sched_t *scheduler = calloc(1, sizeof(*scheduler));
     if (!scheduler)
         return NULL;
+    atomic_init(&scheduler->completion_epoch, 0);
     scheduler->lock = xSemaphoreCreateMutex();
     if (!scheduler->lock) {
         free(scheduler);
         return NULL;
     }
     return scheduler;
+}
+
+void will_sched_set_wake(will_sched_t *s, void (*wake)(void *), void *ctx) {
+    if (!s) return;
+    xSemaphoreTake(s->lock, portMAX_DELAY);
+    s->wake = wake;
+    s->wake_ctx = ctx;
+    xSemaphoreGive(s->lock);
+}
+uint32_t will_sched_completion_epoch(const will_sched_t *s) {
+    return s ? atomic_load(&s->completion_epoch) : 0;
 }
 
 will_status_t will_sched_destroy(will_sched_t *scheduler) {
@@ -159,6 +175,8 @@ static void run(void *ctx) {
     control->state =
         control->cancel ? WILL_THREAD_CANCELLED : WILL_THREAD_COMPLETE;
     control->handle = NULL;
+    atomic_fetch_add(&scheduler->completion_epoch, 1);
+    if (scheduler->wake) scheduler->wake(scheduler->wake_ctx);
     xSemaphoreGive(scheduler->lock);
     vTaskDelete(NULL);
 }

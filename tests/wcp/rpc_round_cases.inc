@@ -23,6 +23,42 @@ static void round_request(size_t request, size_t response, unsigned timeout,
                                 rpc_done, result) == WILL_WCP_OK);
 }
 
+typedef struct { unsigned sized, filled, mode; size_t capacity; } direct_code_test_t;
+static size_t direct_code_size(void *ctx,uint8_t peer,uint64_t object,uint32_t version,
+    const uint8_t *input,size_t length) {
+    direct_code_test_t *t=ctx; ++t->sized;
+    assert(peer==1&&object==17&&version==3&&length==48&&input[0]==42);
+    return t->mode==1?0:4096;
+}
+static will_wcp_rpc_result_t direct_code_fill(void *ctx,will_wcp_type_t op,uint8_t peer,
+    uint64_t object,uint32_t version,const uint8_t *input,size_t length,uint8_t *out,
+    size_t capacity,size_t *written) {
+    direct_code_test_t *t=ctx; ++t->filled;t->capacity=capacity;
+    assert(op==WILL_WCP_CODE_REQ&&peer==1&&object==17&&version==3&&length==48&&input[0]==42);
+    if(t->mode==3) return WILL_WCP_RPC_DENIED;
+    assert(capacity>=4096);
+    memcpy(out,sample,4096);*written=t->mode==2?4095:4096;
+    return WILL_WCP_RPC_OK;
+}
+static void direct_code_cases(void) {
+    direct_code_test_t t={0};
+    will_wcp_providers_t providers={.code=direct_code_fill,.code_reply_size=direct_code_size,.ctx=&t};
+    will_wcp_rpc_destroy(nodes[2].rpc);
+    nodes[2].rpc=will_wcp_rpc_create(nodes[2].wcp,&providers);
+    assert(nodes[2].rpc);
+    for(unsigned mode=0;mode<4;++mode) {
+        rpc_result_t r={0};t.mode=mode;
+        uint8_t in[48]={42};
+        assert(will_wcp_rpc_request(nodes[1].rpc,2,WILL_WCP_CODE_REQ,17,3,in,sizeof(in),1000,rpc_done,&r)==WILL_WCP_OK);
+        advance(200);assert(r.calls==1);
+        assert(t.sized==mode+1&&t.filled==mode+1);
+        assert(mode==1?t.capacity>4096:t.capacity==4096);
+        assert(r.result==(mode==2?WILL_WCP_RPC_CORRUPT:mode==3?WILL_WCP_RPC_DENIED:WILL_WCP_RPC_OK));
+        assert(r.length==(mode<2?4096:0));
+    }
+    /* Context is borrowed only by the synchronous owner provider. */
+    will_wcp_rpc_destroy(nodes[2].rpc);nodes[2].rpc=NULL;
+}
 static void test_rpc_rounds(void) {
     wide = true;
     start_network(3);
@@ -109,4 +145,5 @@ static void test_rpc_rounds(void) {
     drop_forever = drop_src = 0;
     advance(1500);
     assert(result.calls == 1);
+    direct_code_cases();
 }

@@ -18,6 +18,16 @@ typedef struct {
     will_dthread_outcome_t result;
     struct will_offload *service;
 } remote_job_t;
+typedef struct {
+    will_request_id_t request;
+    will_epoch_t epoch;
+    uint8_t peer, kind;
+    bool notified;
+    uint64_t deadline;
+    will_offload_notice_done_t done;
+    void *ctx;
+} notice_t;
+
 struct will_offload {
     will_wcp_t *net;
     will_txn_t *txn;
@@ -31,12 +41,7 @@ struct will_offload {
         will_request_id_t last;
         uint64_t seen;
     } watermark[WILL_WCP_MAX_NODES + 1];
-    struct {
-        will_request_id_t request;
-        will_epoch_t epoch;
-        uint8_t peer, kind;
-        bool notified;
-    } notices[WILL_SCHED_MAX_TASKS];
+    notice_t notices[WILL_SCHED_MAX_TASKS];
     unsigned notice_cursor;
     will_request_id_t next;
     uint32_t storage;
@@ -45,6 +50,7 @@ struct will_offload {
     will_wcode_loader_config_t loader;
     atomic_bool using_space;
     uint64_t next_poll;
+    uint32_t completion_epoch;
     bool closing;
     remote_job_t *jobs; /* only serving nodes pay this bound */
 };
@@ -187,6 +193,39 @@ will_status_t will_offload_prepare(will_offload_t *s, uint8_t worker,
     return WILL_OK;
 }
 
+static void finish_notice(notice_t *n, will_status_t rc) {
+    will_offload_notice_done_t done = n->done;
+    void *ctx = n->ctx;
+    n->done = NULL; n->ctx = NULL; n->deadline = 0;
+    if (done) done(rc, ctx);
+}
+static notice_t *find_notice(will_offload_t *s, const will_dthread_handle_t *h) {
+    for (unsigned i = 0; i < WILL_SCHED_MAX_TASKS; ++i) {
+        notice_t *n = &s->notices[i];
+        if (n->request == h->request && n->epoch == h->worker_epoch &&
+            n->peer == h->worker) return n;
+    }
+    return NULL;
+}
+will_status_t will_offload_wait_notice(will_offload_t *s,
+    const will_dthread_handle_t *h, uint32_t timeout, will_offload_notice_done_t done,
+    void *ctx) {
+    if (!s || !h || !h->request || !timeout || !done ||
+        !will_member_bit(h->worker) || h->worker == h->caller ||
+        h->caller != will_wcp_local_id(s->net) ||
+        h->caller_epoch != will_wcp_epoch(s->net)) return WILL_ERR_INVALID;
+    if (s->closing) return WILL_ERR_CANCELLED;
+    notice_t *n = find_notice(s, h);
+    if (!n) return WILL_ERR_NOT_FOUND;
+    if (n->notified) { done(WILL_OK, ctx); return WILL_OK; }
+    if (n->done) return WILL_ERR_BUSY;
+    uint64_t now = will_wcp_now_ms(s->net);
+    if (UINT64_MAX - now < timeout) return WILL_ERR_INVALID;
+    n->deadline = now + timeout;
+    n->ctx = ctx; n->done = done;
+    return WILL_OK;
+}
+
 will_wcp_status_t will_offload_send(will_offload_t *s, will_wcp_rpc_t *rpc,
                                     const will_dthread_handle_t *h, unsigned op,
                                     uint32_t timeout, will_wcp_rpc_done_t done,
@@ -232,19 +271,20 @@ will_wcp_status_t will_offload_send(will_offload_t *s, will_wcp_rpc_t *rpc,
                 s->notices[i].epoch != h->worker_epoch ||
                 s->notices[i].peer != h->worker))
             ++i;
-        if (op == WILL_DTHREAD_FORGET && i < WILL_SCHED_MAX_TASKS)
-            s->notices[i].request = 0;
+        if (op == WILL_DTHREAD_FORGET && i < WILL_SCHED_MAX_TASKS) {
+            finish_notice(&s->notices[i], WILL_ERR_CANCELLED);
+            s->notices[i] = (notice_t){0};
+        }
         if (op == WILL_DTHREAD_CREATE && i == WILL_SCHED_MAX_TASKS) {
             for (i = 0; i < WILL_SCHED_MAX_TASKS && s->notices[i].request;
                  ++i) {
             }
             if (i == WILL_SCHED_MAX_TASKS)
                 i = s->notice_cursor++ % WILL_SCHED_MAX_TASKS;
-            s->notices[i].request = h->request;
-            s->notices[i].peer = h->worker;
-            s->notices[i].epoch = h->worker_epoch;
-            s->notices[i].kind = h->code.returns;
-            s->notices[i].notified = false;
+            finish_notice(&s->notices[i], WILL_ERR_NOT_FOUND);
+            s->notices[i] = (notice_t){.request = h->request,
+                .peer = h->worker, .epoch = h->worker_epoch,
+                .kind = h->code.returns};
         }
     }
     return rc;
@@ -271,6 +311,7 @@ bool will_offload_notify(will_offload_t *s, const will_wcp_message_t *m,
             return false;
         if (!s->notices[i].notified) {
             s->notices[i].notified = true;
+            finish_notice(&s->notices[i], WILL_OK);
             if (notify)
                 notify(ctx, m->peer, epoch, m->transaction, &r);
         }
@@ -320,8 +361,18 @@ static uint32_t worker(will_sched_control_t *control, void *ctx) {
 #ifdef CONFIG_WILL_CODE_FAULT
         if (s->registry.controlled_fault) {
             call_t call = {j, control};
+#if defined(CONFIG_WILL_CODE_TRAP) && defined(CONFIG_WILL_C61_MMU_16K)
+            will_dthread_identity_t identity;
+            if (!identify(s, j->fn, &identity))
+                j->execution = WILL_ERR_STALE;
+            else
+                j->execution = will_wcode_execute_scope(
+                    s->manifest, identity.id, identity.version, identity.abi,
+                    mapped_entry, &call);
+#else
             j->execution = will_wcode_controlled_call(
                 s->manifest, j->fn->id, j->fn->version, mapped_entry, &call);
+#endif
             return 0; /* never rerun via stub after a partial execution */
         }
 #endif
@@ -376,8 +427,24 @@ static void collect(will_offload_t *s, remote_job_t *j) {
 }
 
 void will_offload_poll(will_offload_t *s, uint64_t now) {
-    if (!s || !s->jobs || (!s->closing && now < s->next_poll))
+    if (!s) return;
+    /* Caller-only runtimes also own bounded notice waiters. Ignore hints
+     * from an earlier worker boot, even when the job's result is retained. */
+    const will_member_view_t *view = will_txn_view(s->txn);
+    for (unsigned i = 0; i < WILL_SCHED_MAX_TASKS; ++i) {
+        notice_t *n = &s->notices[i];
+        if (!n->request) continue;
+        if (s->closing || (view->epoch[n->peer] && view->epoch[n->peer] != n->epoch)) {
+            finish_notice(n, s->closing ? WILL_ERR_CANCELLED : WILL_ERR_STALE);
+            *n = (notice_t){0};
+        } else if (n->done && now >= n->deadline)
+            finish_notice(n, WILL_ERR_TIMEOUT);
+    }
+    if (!s->jobs) return;
+    uint32_t completion = will_sched_completion_epoch(s->scheduler);
+    if (!s->closing && now < s->next_poll && completion == s->completion_epoch)
         return;
+    s->completion_epoch = completion;
     s->next_poll = now + POLL_MS;
     const will_member_view_t *v = will_txn_view(s->txn);
     for (unsigned i = 0; i < JOB_LIMIT; ++i) {
@@ -405,12 +472,19 @@ void will_offload_poll(will_offload_t *s, uint64_t now) {
     }
 }
 uint64_t will_offload_deadline(const will_offload_t *s) {
-    if (s && s->jobs)
+    if (!s) return UINT64_MAX;
+    uint64_t due = UINT64_MAX;
+    for (unsigned i = 0; i < WILL_SCHED_MAX_TASKS; ++i)
+        if (s->notices[i].done && s->notices[i].deadline < due)
+            due = s->notices[i].deadline;
+    if (s->jobs)
         for (unsigned i = 0; i < JOB_LIMIT; ++i)
             if (s->jobs[i].peer &&
-                (!s->jobs[i].collected || !s->jobs[i].notified))
-                return s->next_poll;
-    return UINT64_MAX;
+                (!s->jobs[i].collected || !s->jobs[i].notified)) {
+                if (s->next_poll < due) due = s->next_poll;
+                break;
+            }
+    return due;
 }
 will_status_t will_offload_close(will_offload_t *s) {
     if (!s)

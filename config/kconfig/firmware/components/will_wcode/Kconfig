@@ -61,3 +61,29 @@ config WILL_WCODE_ASYNC_DMA
         operations fail within a bound. Applications must avoid concurrent
         OTA, direct Flash and uncoordinated SDK persistence, or keep this
         experiment disabled. Existing CPU copying remains the default.
+
+config WILL_WCODE_FOOTER_CACHE
+    bool "Use dedicated Footer v3 64-slot code cache when app pack supports it"
+    depends on IDF_TARGET_ESP32C61 && WILL_C61_MMU_16K && WILL_CODE_TRAP && !WILL_WCODE_ASYNC_DMA
+    default y
+    help
+        Requires explicit trusted --footer-production manifest wrapper and
+        dedicated 1MiB will_code_footer partition; old app packs or a missing
+        dedicated partition select the legacy index cache, never reinterpret
+        legacy storage. A detected old index in the Footer partition also
+        selects the old index path without writing the Footer region.
+        Other format/media/guard failures fail closed. Footer uses synchronous
+        pulls and its own verified page/marker IO, not DMA/background preerase.
+        Do not deploy a new partition table over existing data without backup
+        and explicit provisioning.
+
+config WILL_WCODE_FOOTER_LAZY_SCAN
+    bool "Verify erased-tail Footer slot candidates on demand"
+    depends on WILL_WCODE_FOOTER_CACHE
+    default y
+    help
+        Read all slot tails at open. Any non-erased tail follows full trusted
+        page verification exactly as in the eager scan. An erased tail is
+        only an unchecked candidate: before installation the complete slot
+        is read to prove blank, maintaining the verified shadow spare.
+        No unchecked candidate may be mapped, erased, or counted as free.

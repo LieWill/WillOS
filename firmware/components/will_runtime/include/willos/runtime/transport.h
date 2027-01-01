@@ -13,4 +13,9 @@ will_wcp_rpc_t *will_runtime_rpc(const will_runtime_t *);
 /* Absolute monotonic deadline. Zero means runnable now and UINT64_MAX means
  * that there is no scheduled service work. */
 uint64_t will_runtime_deadline_ms(const will_runtime_t *);
+/* Owner only, immediately before the radio wait/advance/update sequence.
+ * The deadline snapshot is single-use. No direct application/service mutation
+ * may occur between prepare_wait and update; transport progress or a worker
+ * wake invalidates it. Generic callers can retain the uncached query above. */
+uint64_t will_runtime_prepare_wait(will_runtime_t *);
 #endif

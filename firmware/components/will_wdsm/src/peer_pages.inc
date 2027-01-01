@@ -2,6 +2,9 @@
  * the network owner task. WCP authenticates both unicast and broadcast.
  * The allocation directory names an immutable home, never a grant to recreate
  * bytes. Only a committed allocation or a matching received token publishes. */
+_Static_assert((unsigned)PEER_H==(unsigned)WILL_WCP_P2P_KEY_BYTES &&
+               (unsigned)WILL_POOL_PAGE_BYTES==(unsigned)WILL_WCP_P2P_PAGE_BYTES,
+               "P2P custody wire geometry");
 static uint64_t p_after(uint64_t now, uint64_t delta) {
     return UINT64_MAX - now < delta ? UINT64_MAX : now + delta;
 }
@@ -223,23 +226,49 @@ static void p_lease_poll(will_wdsm_memory_t *m,uint64_t now) {
         ++p->stats.beacons;
     else p->probe_due=p_after(now,PEER_RETRY_MS);
 }
-static void p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
+/* WCP completion OK means the remote WDSM handler accepted the transfer.
+ * This is NOT a TAKEN receipt: the old extent stays frozen until the exact
+ * custody receipt arrives. Record delivery so duplicate ACQUIRE messages
+ * cannot cause another full snapshot while that receipt is uncertain. */
+static void p_data_done(will_wcp_status_t status,void *ctx) {
+    peer_send_t *s=ctx;
+    if (status==WILL_WCP_OK) s->delivered=true;
+}
+static void p_data_submitted(will_wdsm_memory_t *m,peer_send_t *s) {
+    ++m->peer->stats.data_tx;
+    if (s->attempts<4) ++s->attempts;
+    s->query_issued=s->reacquire_seen=false;
+}
+static bool p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
     const peer_key_t *k=&s->key;
+    if (will_wcp_ticket_pending(m->net,s->ticket)) {
+        s->retry=p_after(now,PEER_RETRY_MS); return false;
+    }
+    s->ticket=0;
     s->retry=p_after(now,(uint64_t)PEER_RETRY_MS<<s->attempts);
-    if (!p_online(m) || !p_session(m,k->target,k->target_epoch)) return;
-    if (s->attempts) {
+    if (!p_online(m) || !p_session(m,k->target,k->target_epoch)) return false;
+    /* A terminal WCP result (including timeout) is not authority to thaw
+     * or immediately retransmit. Query first. Only an uncertain transfer
+     * followed by an exact renewed ACQUIRE permits another full submission.
+     * A late ACQUIRE alone is not proof of nonpublication, so allow at most
+     * one resubmission per query cycle; the existing target dedup still
+     * validates custody independently. A delivered page needs only receipts. */
+    if (s->attempts && (s->delivered || !s->query_issued || !s->reacquire_seen)) {
         uint8_t query[PEER_H]; p_body(query,k);
-        if (p_send(m,k->target,WILL_WCP_P2P_TAKEN_QUERY,k->id,query,sizeof(query),NULL,0)==WILL_WCP_OK)
+        will_wcp_options_t opt={WILL_WCP_P0,true,k->id};
+        if (will_wcp_send(m->net,k->target,WILL_WCP_P2P_TAKEN_QUERY,query,sizeof(query),&opt,NULL,NULL,&s->ticket)==WILL_WCP_OK) {
             ++m->peer->stats.queries;
-        if (s->attempts<4) ++s->attempts;
-        return;
+            s->query_issued=true;
+            if (s->attempts<4) ++s->attempts;
+        } else s->retry=p_after(now,10);
+        return false;
     }
     object_t *o=&m->managed->objects[k->page];
-    if (o->state!=FROZEN || !matches(o,k->gen,k->serial,k->bytes)) return;
+    if (o->state!=FROZEN || !matches(o,k->gen,k->serial,k->bytes)) return false;
     if(will_page_pool_single_page(&m->managed->pool,k->page)){
         will_wcp_reservation_t h={0}; uint8_t *buf=NULL;
         will_wcp_options_t opt={WILL_WCP_P1,true,k->id};
-        if(k->page!=0||k->bytes!=WILL_POOL_PAGE_BYTES)return;
+        if(k->bytes!=WILL_POOL_PAGE_BYTES||(!range_guarded(m)&&k->page!=0))return false;
 #ifdef CONFIG_WILL_TEST_DUAL_GUARD
         static bool reserve_skip,submit_skip;
         if(will_pair_guard_get_mode()==5&&!reserve_skip) {
@@ -247,17 +276,17 @@ static void p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
             will_pair_guard_sample(&g,&r,&c,&rw);
             if(rw)abort();
             ESP_LOGI("wdsm","PAIR INJECT reserved_busy deny=1 frozen=1");
-            s->retry=p_after(now,10);return;
+            s->retry=p_after(now,10);return false;
         }
 #endif
         will_wcp_status_t rc=will_wcp_tx_reserve(m->net,k->target,WILL_WCP_P2P_TRANSFER,
                             PEER_H+4+k->bytes,&opt,0,&h,&buf);
-        if(rc!=WILL_WCP_OK){s->retry=p_after(now,10);return;}
+        if(rc!=WILL_WCP_OK){s->retry=p_after(now,10);return false;}
         if(!will_page_pool_snapshot_into(&m->managed->pool,k->page,buf+PEER_H+4)){
-            will_wcp_tx_release(h);return; /* still frozen */
+            will_wcp_tx_release(h);return false; /* still frozen */
         }
         uint32_t c=checksum(buf+PEER_H+4,k->bytes);
-        if(s->crc_ready&&s->crc!=c){will_wcp_tx_release(h);return;} /* never send changed contents */
+        if(s->crc_ready&&s->crc!=c){will_wcp_tx_release(h);return false;} /* never send changed contents */
 #ifdef CONFIG_WILL_TEST_DUAL_GUARD
         if(will_pair_guard_get_mode()==5&&s->crc_ready){
             unsigned g,r,cycles;bool rw;will_pair_guard_sample(&g,&r,&cycles,&rw);if(rw)abort();
@@ -270,23 +299,27 @@ static void p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
             submit_skip=true;unsigned g,r,cycles;bool rw;
             will_pair_guard_sample(&g,&r,&cycles,&rw);if(rw)abort();
             ESP_LOGI("wdsm","PAIR INJECT submit_rejected deny=1 frozen=1 crc=%08lx",(unsigned long)c);
-            will_wcp_tx_release(h);s->retry=p_after(now,10);return;
+            will_wcp_tx_release(h);s->retry=p_after(now,10);return false;
         }
 #endif
-        if(will_wcp_tx_submit(h,NULL,NULL,NULL)==WILL_WCP_OK){
-            ++m->peer->stats.data_tx;if(s->attempts<4)++s->attempts;
+        if(will_wcp_tx_submit(h,p_data_done,s,&s->ticket)==WILL_WCP_OK){
+            p_data_submitted(m,s);
+            return true;
         }else{will_wcp_tx_release(h);s->retry=p_after(now,10);}
-        return;
+        return false;
     }
     uint8_t b[PEER_H+4]; p_body(b,k); will_write_le(b+PEER_H,s->crc,4);
     /* WCP copies into its own reserved TX buffer synchronously. The service
      * alias remains immutable while this transfer is outstanding. */
     const uint8_t *frozen=will_page_pool_frozen_data(&m->managed->pool,k->page);
-    if (!frozen || frozen!=o->ram.data) return;
-    if (p_send(m,k->target,WILL_WCP_P2P_TRANSFER,k->id,b,sizeof(b),frozen,k->bytes)==WILL_WCP_OK) {
-        ++m->peer->stats.data_tx;
-        if (s->attempts<4) ++s->attempts;
+    if (!frozen || frozen!=o->ram.data) return false;
+    will_wcp_options_t opt={WILL_WCP_P1,true,k->id};
+    if (will_wcp_send_prefixed(m->net,k->target,WILL_WCP_P2P_TRANSFER,b,sizeof(b),frozen,k->bytes,
+                              &opt,p_data_done,s,&s->ticket)==WILL_WCP_OK) {
+        p_data_submitted(m,s);
+        return true;
     } else s->retry=p_after(now,10);
+    return false;
 }
 static void p_ack_done(will_wcp_status_t st,void *ctx) {
     peer_ack_t *a=ctx;
@@ -325,6 +358,7 @@ static void p_notify(peer_wait_t *w,will_status_t rc) {
 }
 static void p_drop(will_wdsm_memory_t *m,peer_wait_t *w,will_status_t rc) {
     peer_wait_t old=*w; *w=(peer_wait_t){0};
+    will_wcp_cancel(m->net,old.ticket);
     if (old.stage) will_page_pool_release(&m->managed->pool,old.key.page,old.stage);
     p_notify(&old,rc);
 }
@@ -412,7 +446,8 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
                 w->key.target_epoch!=k.target_epoch || k.serial!=w->key.serial ||
                 serial<=k.serial || serial<r->serial || o->ram.data) continue;
             if (++w->redirects>2*WILL_WCP_MAX_NODES) { p_drop(m,w,WILL_ERR_BUSY); return true; }
-            p_record(p,k.page,k.gen,k.source,serial); w->sent=false; w->key.source=k.source;
+            p_record(p,k.page,k.gen,k.source,serial); will_wcp_cancel(m->net,w->ticket); w->ticket=0;
+            w->sent=false; w->key.source=k.source;
             w->key.serial=serial; w->key.source_epoch=0;
             w->seek_due=p_after(now,3*PEER_RETRY_MS); w->retry=now; ++p->stats.redirects;
             ownership_wake(m); return true;
@@ -427,9 +462,16 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             peer_send_t *s=p->sends+i;
             if (!s->key.id || !p_same(&s->key,&k)) continue;
             if (o->state!=FROZEN || !matches(o,k.gen,k.serial,k.bytes)) return false;
+            /* Finish only the exact matching TRANSFER or QUERY while its
+             * send slot is still live; WCP's completion runs synchronously.
+             * Unexpected live ticket: fail closed and keep the slot frozen.
+             * A naturally completed ticket does not gate custody. */
+            if (will_wcp_ticket_pending(m->net,s->ticket) &&
+                !will_wcp_retire_taken(m->net,s->ticket,msg)) return false;
             release_extent(m->managed,k.page,&o->ram); *o=(object_t){0};
             if (r->serial<=k.serial) { p_record(p,k.page,k.gen,k.target,k.serial+1); }
-            p_hmerge(m,&k,true); *s=(peer_send_t){0};
+            p_hmerge(m,&k,true);
+            *s=(peer_send_t){0};
             ++p->stats.taken; ++m->managed->stats.migration_count;
             ownership_wake(m); break;
         }
@@ -463,10 +505,20 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             will_page_pool_publish(&m->managed->pool,k.page);
             p_record(p,k.page,k.gen,m->local,k.serial+1); p_hmerge(m,&k,true);
             *a=(peer_ack_t){.key=k}; peer_wait_t done=*w; *w=(peer_wait_t){0};
+            if (!will_wcp_confirm(m->net,done.ticket)) will_wcp_cancel(m->net,done.ticket);
             ++p->stats.published; ++m->managed->stats.migration_batches;
             m->managed->stats.migration_bytes+=k.bytes;
             /* Receipt and ownership are installed atomically before calling the
              * application. ACK never gates the callback and survives onward moves. */
+            /* An optional early TAKEN uses the existing receipt. Only a
+             * successful actual transport submission suppresses the fresh
+             * explicit ACK; BUSY/error leaves that ACK in the ordinary path.
+             * Replay duplicates still receive explicit ACK, and loss of a
+             * TAKEN is recovered by the retained receipt and query. */
+            if (will_wcp_taken_ack_enabled(net,k.source)) {
+                p_ack(m,a,now);
+                if (a->announced) will_wcp_taken_submitted(net);
+            }
             p_notify(&done,now<done.deadline?WILL_OK:WILL_ERR_TIMEOUT);
             ownership_wake(m);
             return true;
@@ -485,7 +537,8 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
             if (++w->redirects>2*WILL_WCP_MAX_NODES) { p_drop(m,w,WILL_ERR_BUSY); return true; }
             if (ver<r->serial || will_peer_serial_order(k.serial,ver)!=1) return false;
             p_record(p,k.page,k.gen,node,ver); w->seek_due=p_after(now,3*PEER_RETRY_MS);
-            w->sent=false; w->key.source=node; w->key.serial=ver;
+            if (!will_wcp_confirm(m->net,w->ticket)) will_wcp_cancel(m->net,w->ticket);
+            w->ticket=0; w->sent=false; w->key.source=node; w->key.serial=ver;
             w->key.source_epoch=0; w->retry=now; ++p->stats.redirects; ownership_wake(m);
             return true;
         }
@@ -497,14 +550,26 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
         peer_send_t *q=p->sends+i;
         if (q->key.id && q->key.page==k.page) {
             if (!p_same(&q->key,&k)) return false;
-            if (now>=q->retry || q->attempts>=2) { q->attempts=0; p_data(m,q,now); }
+            if (q->attempts && !q->delivered && q->query_issued && !q->reacquire_seen) {
+                /* The requester may still need the bytes. Coalesce any
+                 * further duplicate ACQUIRE while the query ticket drains. */
+                q->reacquire_seen=true;
+                q->retry=now;
+                ownership_wake(m);
+            }
+            if (!will_wcp_ticket_pending(net,q->ticket) && now>=q->retry) {
+                if (p_data(m,q,now) && will_wcp_peer_p2p_ack(net,k.target))
+                    will_wcp_response_queued(net);
+            }
             return true;
         }
-        if (!q->key.id) s=q;
+        if (!q->key.id && i<(p->pipeline?PEER_SLOTS:PEER_LEGACY_SLOTS)) s=q;
     }
     if (r->serial>k.serial) {
         uint8_t b[PEER_H+5]; p_body(b,&k); b[PEER_H]=r->node; will_write_le(b+PEER_H+1,r->serial,4);
-        return p_send(m,k.target,WILL_WCP_P2P_REDIRECT,k.id,b,sizeof(b),NULL,0)==WILL_WCP_OK;
+        bool queued=p_send(m,k.target,WILL_WCP_P2P_REDIRECT,k.id,b,sizeof(b),NULL,0)==WILL_WCP_OK;
+        if (queued && will_wcp_peer_p2p_ack(net,k.target)) will_wcp_response_queued(net);
+        return queued;
     }
     /* A new ACQUIRE by the old source for this same page requires
      * reserving its local extent, proving the old copy was released. */
@@ -518,7 +583,7 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
         !matches(o,k.gen,k.serial,k.bytes) || move_by_page(m->managed,k.page) ||
         (m->managed->pinned && m->managed->pin_page==k.page) ||
         will_gaddr_local_pending(m->directory,k.page)) return false;
-#ifdef CONFIG_WILL_TEST_DUAL_GUARD
+#if defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
     /* No source snapshot while a local guarded application scope is active. */
     if(will_fault_pinned(m,k.page)) return false;
 #endif
@@ -535,7 +600,8 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
         if (!frozen || frozen!=o->ram.data) abort();
         *s=(peer_send_t){.key=k,.crc=checksum(frozen,k.bytes),.crc_ready=true};
     }
-    p_data(m,s,now); ownership_wake(m); return true;
+    if (p_data(m,s,now) && will_wcp_peer_p2p_ack(net,k.target)) will_wcp_response_queued(net);
+    ownership_wake(m); return true;
 }
 
 static void p_seek(will_wdsm_memory_t *m,peer_wait_t *w,peer_hint_t *r,uint64_t now) {
@@ -560,6 +626,25 @@ static void p_seek(will_wdsm_memory_t *m,peer_wait_t *w,peer_hint_t *r,uint64_t 
         break;
     }
 }
+/* Reserve precisely the destination extent and one receipt, never a second
+ * 4 KiB staging allocation. Early callers only pre-stage an already accepted
+ * acquisition. No authority is published and no network request is issued here. */
+static bool p_stage(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now,bool drain) {
+    if (w->stage) return true;
+    unsigned used=0;
+    for (unsigned i=0;i<PEER_RECEIPTS;++i) used+=!!m->peer->acks[i].key.id;
+    for (unsigned i=0;i<PEER_SLOTS;++i) used+=!!m->peer->waits[i].stage;
+    if (used>=PEER_RECEIPTS) {
+        if (drain) for (unsigned i=0;i<PEER_RECEIPTS;++i) {
+            peer_ack_t *a=m->peer->acks+i;
+            if (a->announced && !a->ticket) {p_ack(m,a,now);break;}
+        }
+        return false;
+    }
+    if (move_by_page(m->managed,w->key.page)) return false;
+    w->stage=will_page_pool_reserve_full(&m->managed->pool,w->key.page);
+    return w->stage!=NULL;
+}
 static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
     if (!w->key.id) return;
     if (m->peer->quarantine[w->key.page/32] & (UINT32_C(1)<<(w->key.page%32))) {
@@ -580,6 +665,10 @@ static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
     if (!r->node || !r->bytes) return;
     if (!w->sent && r->serial==UINT32_MAX) {p_drop(m,w,WILL_ERR_NO_SPACE);return;}
     p_seek(m,w,r,now);
+    /* Location recovery is independent of a stalled ACQUIRE transport;
+     * do not serialize alternate-owner probes behind the failed route. */
+    if (will_wcp_ticket_pending(m->net,w->ticket)) return;
+    w->ticket=0;
     if (r->node>WILL_WCP_MAX_NODES) { k->serial=r->serial; return; }
     if (!w->sent) {
         k->source=r->node; k->serial=r->serial; k->bytes=r->bytes;
@@ -601,25 +690,10 @@ static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
         if (!w->sent) p_drop(m,w,WILL_ERR_UNSUPPORTED);
         return;
     }
-    if (!w->stage) {
-        /* Reserve receipt capacity before asking another owner to freeze.
-         * Every staged wait consumes one of the remaining receipt slots. */
-        unsigned used=0;
-        for (unsigned i=0;i<PEER_RECEIPTS;++i) used+=!!m->peer->acks[i].key.id;
-        for (unsigned i=0;i<PEER_SLOTS;++i) used+=!!m->peer->waits[i].stage;
-        if (used>=PEER_RECEIPTS) {
-            for (unsigned i=0;i<PEER_RECEIPTS;++i) {
-                peer_ack_t *a=m->peer->acks+i;
-                if (a->announced && !a->ticket) {p_ack(m,a,now);break;}
-            }
-            return;
-        }
-        if (move_by_page(m->managed,k->page)) return;
-        w->stage=will_page_pool_reserve(&m->managed->pool,k->page);
-        if (!w->stage) return;
-    }
+    if (!p_stage(m,w,now,true)) return;
     uint8_t b[PEER_H]; p_body(b,k);
-    if (p_send(m,k->source,WILL_WCP_P2P_ACQUIRE,k->id,b,sizeof(b),NULL,0)==WILL_WCP_OK) {
+    will_wcp_options_t opt={WILL_WCP_P0,true,k->id};
+    if (will_wcp_send(m->net,k->source,WILL_WCP_P2P_ACQUIRE,b,sizeof(b),&opt,NULL,NULL,&w->ticket)==WILL_WCP_OK) {
         w->sent=true; ++m->peer->stats.acquired;
     } else w->retry=p_after(now,10);
 }
@@ -641,12 +715,19 @@ static will_status_t p_acquire(will_wdsm_memory_t *m,will_mem_ref_t ref,uint16_t
     for (unsigned i=0;i<PEER_SLOTS;++i) {
         peer_wait_t *w=m->peer->waits+i;
         if (w->key.id && w->key.page==page) return WILL_ERR_BUSY;
-        if (!w->key.id) free_slot=w;
+        if (!w->key.id && i<(m->peer->pipeline?PEER_SLOTS:PEER_LEGACY_SLOTS)) free_slot=w;
     }
     if (!free_slot || m->managed->stopping) return WILL_ERR_BUSY;
     uint32_t id=p_id(m->peer); if (!id) return WILL_ERR_NO_SPACE;
     *free_slot=(peer_wait_t){.key={.page=page,.gen=ref.generation,.id=id,.target=m->local,
         .target_epoch=will_wcp_epoch(m->net)},.deadline=now+ms,.seek_due=p_after(now,3*PEER_RETRY_MS),.done=done,.ctx=ctx};
+    /* Prepare a requested page while previous transfers drain. The usual
+     * send path still rechecks route, generation, session, size, and lease. */
+    if (m->peer->pipeline && r->gen==ref.generation && r->node && r->node!=m->local &&
+        r->node<=WILL_WCP_MAX_NODES && r->bytes==WILL_POOL_PAGE_BYTES && p_online(m) &&
+        !m->managed->objects[page].ram.data &&
+        p_session(m,r->node,will_txn_view(m->txn)->epoch[r->node]) &&
+        p_stage(m,free_slot,now,false)) ++m->peer->stats.pipeline_early_stages;
     ownership_wake(m); return WILL_OK;
 }
 static void p_retire_poll(will_wdsm_memory_t *,uint64_t);
@@ -663,8 +744,31 @@ static void p_poll(will_wdsm_memory_t *m,uint64_t now) {
             else if (now>=a->retry) p_ack(m,a,now);
         }
     }
-    for (unsigned i=0;i<PEER_SLOTS;++i) {
+    /* A newly free WCP payload slot can admit one already-frozen page
+     * before its ordinary 10 ms BUSY backoff. Only an observed exhausted
+     * large-payload quota followed by returned credit permits promotion;
+     * P0 retains the fourth WCP payload and all regular send fairness. */
+    bool unsent=false, promote=false;
+    if (p->pipeline) {
+        for (unsigned i=0;i<PEER_SLOTS;++i)
+            unsent|=p->sends[i].key.id && !p->sends[i].attempts;
+        will_wcp_pressure_t q;
+        if (unsent && will_wcp_pressure_sample(m->net,&q) && q.running) {
+            promote=p->pipeline_waiting_credit && q.large_free>1 &&
+                    q.lane_depth[WILL_WCP_P1]<8 && q.tx_free;
+            p->pipeline_waiting_credit=q.large_free<=1;
+        } else p->pipeline_waiting_credit=false;
+    }
+    unsigned start=p->pipeline?p->pipeline_cursor:0;
+    if (p->pipeline) p->pipeline_cursor=(uint8_t)((start+1)%PEER_SLOTS);
+    for (unsigned j=0;j<PEER_SLOTS;++j) {
+        unsigned i=(start+j)%PEER_SLOTS;
         peer_send_t *s=p->sends+i;
+        if (s->key.id && !s->attempts && now<s->retry && promote) {
+            promote=false;
+            s->retry=now;
+            ++p->stats.pipeline_credit_promotions;
+        }
         if (s->key.id && now>=s->retry) { ++p->stats.frozen_retries; p_data(m,s,now); }
         p_wait_poll(m,p->waits+i,now);
     }
@@ -676,10 +780,12 @@ static uint64_t p_due(const will_wdsm_memory_t *m) {
         (p->keep_ticket?UINT64_MAX:p->keep_due);
     if (!due) due=UINT64_MAX;
     if(p->hints_needed && p->hint_deadline<due)due=p->hint_deadline;
-    for (unsigned i=0;i<PEER_SLOTS;++i) {
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i) {
         const peer_retire_t *f=p->retires+i;
         if (f->key.id && f->retry<due) due=f->retry;
         if (f->done && f->deadline<due) due=f->deadline;
+    }
+    for (unsigned i=0;i<PEER_SLOTS;++i) {
         const peer_wait_t *w=p->waits+i; const peer_send_t *s=p->sends+i;
         if (w->key.id && w->retry<due) due=w->retry;
         if (w->done && w->deadline<due) due=w->deadline;
@@ -690,6 +796,18 @@ static uint64_t p_due(const will_wdsm_memory_t *m) {
         if (a->key.id && !a->ticket && a->retry<due) due=a->retry;
     }
     return due;
+}
+bool will_mem_peer_pipeline(will_wdsm_memory_t *m,bool enabled) {
+    if (!m || !m->peer || m->managed->stopping) return false;
+    peer_pages_t *p=m->peer;
+    for (unsigned i=0;i<PEER_SLOTS;++i)
+        if (p->waits[i].key.id || p->sends[i].key.id) return false;
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i)
+        if (p->retires[i].key.id) return false;
+    p->pipeline=enabled;
+    p->pipeline_waiting_credit=false;
+    p->pipeline_cursor=0;
+    return true;
 }
 bool will_wdsm_peer_stats(const will_wdsm_memory_t *m,will_wdsm_peer_stats_t *out) {
     if (!m || !m->peer || !out) return false;
@@ -737,11 +855,13 @@ static void p_stop(will_wdsm_memory_t *m) {
     will_gaddr_route_hook(m->directory,NULL,NULL);
     for (unsigned i=0;i<sizeof(p_types)/sizeof(p_types[0]);++i)
         will_wcp_register(m->net,p_types[i],NULL,NULL);
-    for (unsigned i=0;i<PEER_SLOTS;++i)
+    for (unsigned i=0;i<PEER_SLOTS;++i) {
         if (m->peer->waits[i].key.id) p_drop(m,m->peer->waits+i,WILL_ERR_CANCELLED);
+        will_wcp_cancel(m->net,m->peer->sends[i].ticket);
+    }
     for (unsigned i=0;i<PEER_RECEIPTS;++i)
         will_wcp_cancel(m->net,m->peer->acks[i].ticket);
-    for (unsigned i=0;i<PEER_SLOTS;++i) {
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i) {
         peer_retire_t *f=m->peer->retires+i;
         if (f->done) f->done(WILL_ERR_CANCELLED,f->key.page,f->ctx);
     }
@@ -752,7 +872,7 @@ static void p_stop(will_wdsm_memory_t *m) {
  * carrier can irrevocably retire it; the current owner requests the
  * normal all-member durable FREE. Repeating an intent never creates a token. */
 static peer_retire_t *p_free_retire(will_wdsm_memory_t *m) {
-    for (unsigned i=0;i<PEER_SLOTS;++i)
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i)
         if (!m->peer->retires[i].key.id) return m->peer->retires+i;
     return NULL;
 }
@@ -780,7 +900,7 @@ static void p_retire_decided(will_status_t status,will_page_id_t pg,void *ctx) {
     (void)status; (void)pg; (void)ctx; /* poll observes the committed generation */
 }
 static void p_retire_poll(will_wdsm_memory_t *m,uint64_t now) {
-    for (unsigned i=0;i<PEER_SLOTS;++i) {
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i) {
         peer_retire_t *f=m->peer->retires+i; peer_key_t *k=&f->key;
         if (!k->id) continue;
         will_page_entry_t e={0};
@@ -804,7 +924,7 @@ static void p_retire_poll(will_wdsm_memory_t *m,uint64_t now) {
     }
 }
 will_status_t will_mem_peer_lock(will_wdsm_memory_t *m,will_mem_ref_t ref,bool locked) {
-    if(fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
+    if(!range_guarded(m)&&fixture_ref(m,ref))return WILL_ERR_UNSUPPORTED;
     will_page_id_t pg; uint32_t off;
     if (!m || !m->peer || !ref.generation || !will_gaddr_locate(m->directory,ref.address,&pg,&off) || off)
         return WILL_ERR_INVALID;
@@ -813,6 +933,9 @@ will_status_t will_mem_peer_lock(will_wdsm_memory_t *m,will_mem_ref_t ref,bool l
     peer_hint_t route=p_hint(m,pg), *r=&route; object_t *o=&m->managed->objects[pg];
     if (r->gen!=ref.generation || r->node!=m->local || o->state!=VALID ||
         !matches(o,r->gen,r->serial,r->bytes)) return WILL_ERR_REJECTED;
+    #if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+    if(will_fault_pinned(m,pg))return WILL_ERR_BUSY;
+#endif
     if (p_retiring(m,pg) || move_by_page(m->managed,pg) ||
         (m->managed->pinned && m->managed->pin_page==pg) ||
         will_gaddr_local_pending(m->directory,pg))

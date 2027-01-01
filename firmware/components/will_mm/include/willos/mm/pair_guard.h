@@ -16,3 +16,17 @@ void will_pair_fault_sample(unsigned *loads,unsigned *stores,unsigned *restores,
 
 bool will_pair_guard_mode(unsigned);
 unsigned will_pair_guard_get_mode(void);
+
+/* Mode6 reserves the complete application range before the ordinary pool is opened. */
+uintptr_t will_pair_guard_prepare_range(void);
+bool will_pair_guard_range_prepared(void);
+bool will_pair_guard_cancel_prepare(void);
+bool will_pair_guard_range(const will_page_pool_t *);
+bool will_pair_guard_end_scope(will_page_pool_t *);
+
+/* Read-only diagnostics: nr grants, per-slot first/count, hardware readback. */
+bool will_pair_guard_range_sample(unsigned first[3],unsigned count[3],bool *wide_deny);
+
+bool will_pair_guard_copy_live(will_page_pool_t *,unsigned page,uint32_t offset,void *private_buffer,size_t n,bool write);
+
+bool will_pair_guard_private_buffer(const will_page_pool_t *,const void *,size_t);

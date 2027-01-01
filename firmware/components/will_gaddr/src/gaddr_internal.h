@@ -34,6 +34,7 @@ struct will_gaddr_space {
     will_gaddr_t base;
     uint32_t page_size;
     will_node_id_t local;
+    uint8_t page_shift; /* Validated power-of-two geometry, cached at creation. */
     uint64_t now, queue_wait;
     uint8_t cursor;
     bool was_leader;

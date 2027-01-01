@@ -17,6 +17,8 @@ enum {
     WINDOW = 4,
     ATTEMPTS = 4,
     PIGGY_CAP = 0x8000,
+    P2P_ACK_CAP = 0x4000,
+    P2P_TAKEN_CAP = 0x2000,
     PIGGY_MAX = 26,
     PIGGY_HOLD_MS = 2
 };
@@ -28,8 +30,36 @@ typedef struct {
 typedef struct {
     uint16_t srtt8, variance4, rto;
 } multi_rto_t;
+/* Public deployment configuration is only consumed at create. Retain
+ * the runtime policy and transport by value, not a second peer/LMK table. */
 typedef struct {
-    will_wcp_peer_t config;
+    uint64_t epoch;
+    will_wcp_transport_t transport;
+    will_time_sync_policy_t time_sync_policy;
+    uint16_t frame_limit, heartbeat_ms, retry_ms, slot_ms;
+    uint16_t control_guard_ms, compact_feedback_grace_ms;
+    uint8_t local_id, time_reference, slot_count;
+    bool secure, timeslots, multi_rto, piggyback, clock_consumer, p2p_taken_ack;
+} net_config_t;
+static inline net_config_t net_config_from_public(const will_wcp_config_t *c) {
+    return (net_config_t){.epoch = c->epoch, .transport = c->transport,
+        .time_sync_policy = c->time_sync_policy, .frame_limit = c->frame_limit,
+        .heartbeat_ms = c->heartbeat_ms, .retry_ms = c->retry_ms, .slot_ms = c->slot_ms,
+        .control_guard_ms = c->control_guard_ms,
+        .compact_feedback_grace_ms = c->compact_feedback_grace_ms,
+        .local_id = c->local_id, .time_reference = c->time_reference,
+        .slot_count = c->slot_count, .secure = c->secure, .timeslots = c->timeslots,
+        .multi_rto = c->multi_rto, .piggyback = c->piggyback,
+        .clock_consumer = c->clock_consumer, .p2p_taken_ack = c->p2p_taken_ack};
+}
+typedef struct { uint8_t id, mac[6]; } net_peer_identity_t;
+static inline net_peer_identity_t net_peer_identity(const will_wcp_peer_t *p) {
+    net_peer_identity_t identity = {.id = p->id};
+    memcpy(identity.mac, p->mac, sizeof(identity.mac));
+    return identity;
+}
+typedef struct {
+    net_peer_identity_t config;
     will_wcp_node_status_t status;
     uint8_t key[32];
     uint32_t srtt8, variance4;
@@ -43,7 +73,7 @@ typedef struct {
     replay_t replay[3];
     uint32_t broadcast_rx, liveness_rx[4];
     uint64_t last_rx;
-    bool has_last_rx;
+    bool has_last_rx, p2p_ack, p2p_taken_ack;
 } peer_t;
 typedef struct {
     uint8_t dst, type, priority, count;
@@ -91,7 +121,7 @@ typedef struct {
 
 struct will_wcp {
     uint32_t progress;
-    will_wcp_config_t config;
+    net_config_t config;
     will_wcp_stats_t stats;
     will_wcp_trace_t *trace;
     peer_t peers[WILL_WCP_MAX_NODES + 1];
@@ -130,7 +160,7 @@ struct will_wcp {
     size_t frame_limit, large, control_cursor;
     uint32_t broadcast_sequence;
     bool page_mode;
-    bool implicit_ack, adaptive, running, stopping, started_before;
+    bool implicit_ack, taken_submitted, taken_ack_enabled, adaptive, running, stopping, started_before;
 };
 
 /* The ESP-NOW owner dispatches RX before advancing the transport's
@@ -162,6 +192,7 @@ static inline uint64_t full(unsigned count) {
 
 void net_expire_tx(will_wcp_t *w);
 void net_refresh_tx(will_wcp_t *w);
+void net_flush_budget(will_wcp_t *w,unsigned quota);
 bool net_credit_gate(const will_wcp_t *w, unsigned group);
 bool net_credit_defer(will_wcp_t *w, unsigned group);
 void net_credit_arm(will_wcp_t *w,uint8_t lane,uint8_t type);

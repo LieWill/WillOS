@@ -207,6 +207,15 @@ static void *off_app(void *ctx) {
                    again.terminal == out.terminal &&
                    !will_pthread_release(r, &t, 500));
         }
+    } else if (!strcmp(off_case, "notify_event") || !strcmp(off_case, "notify_loss")) {
+        assert(!will_pthread_create(r, &t, 2, 1, off_echo, bytes, 4, 1000));
+        assert(!will_pthread_join(r, &t, &out, 1500));
+        assert(out.terminal == WILL_DTHREAD_SUCCESS && out.value.count == 4 &&
+               !memcmp(out.value.bytes, bytes, 4) && off_calls == 1);
+        /* The background cleanup never writes the caller's handle. Explicit
+         * release remains idempotent even if the posted FORGET already ran. */
+        assert(t.joined && !t.released);
+        assert(!will_pthread_release(r, &t, 500) && t.released);
     } else if (!strcmp(off_case, "timeout") || !strcmp(off_case, "cancel")) {
         assert(!will_pthread_create(r, &t, 2, 1, off_echo, bytes, 4, 1000));
         if (!strcmp(off_case, "timeout")) {
@@ -559,8 +568,11 @@ static void test_offload(const char *scenario) {
     else if (!strcmp(scenario, "replay") || !strcmp(scenario, "wire"))
         off_replay(!strcmp(scenario, "wire"));
     else {
+        bool notice_test = !strcmp(scenario, "notify_event") || !strcmp(scenario, "notify_loss");
         bool delayed =
-            !strcmp(scenario, "timeout") || !strcmp(scenario, "cancel");
+            !strcmp(scenario, "timeout") || !strcmp(scenario, "cancel") || notice_test;
+        if (!strcmp(scenario, "notify_loss"))
+            drop_forever = WILL_WCP_TASK_NOTIFY;
         if (!strcmp(scenario, "offline")) {
             isolated = 2;
             advance(1300);
@@ -579,6 +591,7 @@ static void test_offload(const char *scenario) {
                 isolated = 0;
                 delayed = false;
             }
+            if (notice_test && turns >= 220) delayed = false;
             unsigned starts =
                 sched_fake_started(will_runtime_scheduler(remote));
             if (!delayed && starts > dispatched) {
@@ -597,6 +610,11 @@ static void test_offload(const char *scenario) {
         assert(!pthread_join(app, NULL));
         if (live)
             assert(!pthread_join(worker, NULL));
+        if (notice_test) {
+            assert(off_calls == 1);
+            assert(off_notified == (!strcmp(scenario, "notify_event") ? 1u : 0u));
+            drop_forever = 0;
+        }
         if (!strcmp(scenario, "reference")) {
             assert(will_mem_write(will_runtime_memory(r), off_ref, 0, "x", 1) !=
                    WILL_OK);

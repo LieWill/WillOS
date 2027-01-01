@@ -30,6 +30,7 @@ will_gaddr_space_t *will_gaddr_create(will_wcp_t *net, will_txn_t *txn,
     space->was_leader = space->local == view->leader.leader_id;
     space->base = base;
     space->page_size = page_size;
+    space->page_shift = (uint8_t)__builtin_ctz(page_size);
     if (!gaddr_register(space)) {
         free(space);
         return NULL;
@@ -70,11 +71,11 @@ bool will_gaddr_locate(const will_gaddr_space_t *space, will_gaddr_t address,
     if (!space || !page || !offset || address < space->base)
         return false;
     uint64_t relative = address - space->base;
-    uint64_t index = relative / space->page_size;
+    uint64_t index = relative >> space->page_shift;
     if (index >= WILL_TXN_RESOURCES)
         return false;
     *page = (will_page_id_t)index;
-    *offset = (uint32_t)(relative % space->page_size);
+    *offset = (uint32_t)(relative & ((uint64_t)space->page_size - 1));
     return true;
 }
 

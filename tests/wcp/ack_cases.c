@@ -37,7 +37,7 @@ static will_wcp_t *endpoint(link_t *link, uint8_t id) {
     will_wcp_t *w = calloc(1, sizeof(*w));
     assert(w);
     uint8_t other = 3 - id;
-    w->config = (will_wcp_config_t){.local_id = id, .epoch = 1, .secure = true,
+    w->config = (net_config_t){.local_id = id, .epoch = 1, .secure = true,
         .retry_ms = 100, .transport = {.send = capture, .hmac = sign_frame, .ctx = link,
                                      .can_send = can_capture}};
     w->running = true;
@@ -386,6 +386,7 @@ static void piggy_negotiate(bool both){
     assert(x->peers[2].status.online&&y->peers[1].status.online);
     assert(x->peers[2].status.frame_limit==1470&&y->peers[1].status.frame_limit==1470);
     assert(x->peers[2].status.piggyback==both&&y->peers[1].status.piggyback==both);
+    assert(will_wcp_peer_p2p_ack(x,2)&&will_wcp_peer_p2p_ack(y,1));
     net_lose_peer(x,&x->peers[2]);assert(!x->peers[2].status.piggyback);
     free(x);free(y);
 }
@@ -425,8 +426,172 @@ static void piggy_multi_peer(void){
     assert(will_wcp_inspect(b.frames[1].bytes,b.frames[1].n,&h,&hd)&&h.type==WILL_WCP_CANCEL&&h.dst==3);
     free(r);free(s);
 }
+typedef struct { bool redirect, wrong_key, suppress; uint32_t ticket; } p2p_reply_t;
+static bool p2p_response(will_wcp_t *w,const will_wcp_message_t *msg,void *ctx) {
+    p2p_reply_t *r=ctx;
+    uint8_t body[4132]={0};
+    assert(msg->length==32 && msg->type==WILL_WCP_P2P_ACQUIRE);
+    memcpy(body,msg->data,32);
+    if(r->wrong_key) body[12]^=1;
+    will_wcp_options_t opt={r->redirect?WILL_WCP_P0:WILL_WCP_P1,true,msg->transaction};
+    if(will_wcp_send(w,msg->peer,r->redirect?WILL_WCP_P2P_REDIRECT:WILL_WCP_P2P_TRANSFER,
+        body,r->redirect?37:sizeof(body),&opt,NULL,NULL,&r->ticket)==WILL_WCP_OK &&
+        r->suppress && will_wcp_peer_p2p_ack(w,msg->peer)) will_wcp_response_queued(w);
+    return true;
+}
+static void p2p_ack_case(bool negotiated,bool redirect,bool wrong_key,bool force_ack,bool busy) {
+    link_t a={0},b={0};
+    will_wcp_t *requester=endpoint(&a,1),*source=endpoint(&b,2);
+    requester->peers[2].p2p_ack=source->peers[1].p2p_ack=negotiated;
+    p2p_reply_t reply={.redirect=redirect,.wrong_key=wrong_key,.suppress=!force_ack};
+    assert(will_wcp_register(source,WILL_WCP_P2P_ACQUIRE,p2p_response,&reply));
+    assert(will_wcp_register(requester,WILL_WCP_P2P_TRANSFER,accept_echo,&a));
+    assert(will_wcp_register(requester,WILL_WCP_P2P_REDIRECT,accept_echo,&a));
+    if(busy) for(unsigned i=1;i<=8;++i) {
+        uint8_t data=0; will_wcp_options_t opt={WILL_WCP_P1,true,100+i};
+        assert(will_wcp_send(source,1,WILL_WCP_ECHO,&data,1,&opt,NULL,NULL,NULL)==WILL_WCP_OK);
+    }
+    uint8_t key[32]={1,2,1};
+    will_wcp_options_t options={WILL_WCP_P0,true,42}; uint32_t ticket;
+    assert(will_wcp_send(requester,2,WILL_WCP_P2P_ACQUIRE,key,sizeof(key),&options,
+                         complete_ack,&a,&ticket)==WILL_WCP_OK);
+    assert(will_wcp_ticket_pending(requester,ticket));
+    will_wcp_flush(requester); assert(a.count==1);
+    deliver_frame(&a,0,source); will_wcp_flush(source);
+    unsigned acks=0,first=32; will_wcp_header_t h;size_t hd;
+    for(unsigned i=0;i<b.count;++i) {
+        assert(will_wcp_inspect(b.frames[i].bytes,b.frames[i].n,&h,&hd));
+        if(h.type==WILL_WCP_ACK) ++acks;
+        if((h.type==WILL_WCP_P2P_TRANSFER||h.type==WILL_WCP_P2P_REDIRECT)&&!h.fragment) first=i;
+    }
+    assert(acks==(!negotiated||force_ack||busy));
+    assert(source->stats.p2p_implicit_ack_tx==(unsigned)(negotiated&&!force_ack&&!busy));
+    assert(!requester->stats.p2p_implicit_ack_tx&&!source->stats.p2p_implicit_ack_rx);
+    assert((first==32)==busy);
+    if(!busy) {
+        deliver_frame(&b,first,requester);
+        bool implicit=negotiated&&!wrong_key;
+        assert(a.completed==implicit);
+        assert(will_wcp_ticket_pending(requester,ticket)==!implicit);
+        assert(requester->stats.p2p_implicit_ack_rx==(unsigned)implicit);
+        deliver_frame(&b,first,requester); /* identical reply replay */
+        assert(requester->stats.p2p_implicit_ack_rx==(unsigned)implicit);
+        if(!redirect) assert(!a.received); /* only WCP delivery, no business result on first fragment */
+    }
+    deliver_frame(&a,0,source); /* identical ACQUIRE replay uses ordinary ACK */
+    assert(source->stats.p2p_implicit_ack_tx==(unsigned)(negotiated&&!force_ack&&!busy));
+    if(will_wcp_ticket_pending(requester,ticket)) {
+        for(unsigned i=0;i<TX_SLOTS;++i) if(requester->tx[i].ticket==ticket)
+            requester->tx[i].done=NULL;
+        assert(will_wcp_cancel(requester,ticket));
+    }
+    free(requester);free(source);
+}
+typedef struct { unsigned ok, cancelled; } taken_completion_t;
+static void taken_completion(will_wcp_status_t status, void *ctx) {
+    taken_completion_t *c=ctx;
+    if(status==WILL_WCP_OK) ++c->ok;
+    else if(status==WILL_WCP_CANCELLED) ++c->cancelled;
+    else assert(false);
+}
+static void p2p_taken_ticket(void) {
+    link_t a={0}; will_wcp_t *source=endpoint(&a,2);
+    source->config.p2p_taken_ack=true;
+    source->peers[1].p2p_ack=source->peers[1].p2p_taken_ack=true;
+    uint8_t body[WILL_WCP_P2P_TRANSFER_BYTES]={1,2,1};
+    const will_wcp_options_t opt={WILL_WCP_P1,true,42};
+    uint32_t ticket=0; taken_completion_t c={0};
+    assert(will_wcp_send(source,1,WILL_WCP_P2P_TRANSFER,body,sizeof(body),
+         &opt,taken_completion,&c,&ticket)==WILL_WCP_OK);
+    will_wcp_message_t receipt={.peer=1,.type=WILL_WCP_P2P_TAKEN,
+        .transaction=42,.data=body,.length=WILL_WCP_P2P_KEY_BYTES};
+    will_wcp_message_t wrong=receipt; wrong.transaction++;
+    assert(!will_wcp_retire_taken(source,ticket,&wrong));
+    wrong=receipt; wrong.peer=2; assert(!will_wcp_retire_taken(source,ticket,&wrong));
+    wrong=receipt; wrong.length--; assert(!will_wcp_retire_taken(source,ticket,&wrong));
+    wrong=receipt; wrong.type=WILL_WCP_P2P_TAKEN_QUERY;
+    assert(!will_wcp_retire_taken(source,ticket,&wrong));
+    uint8_t bad[WILL_WCP_P2P_KEY_BYTES]; memcpy(bad,body,sizeof bad); bad[16]^=1;
+    wrong=receipt; wrong.data=bad;
+    assert(!will_wcp_retire_taken(source,ticket,&wrong));
+    assert(!will_wcp_retire_taken(source,ticket+1,&receipt));
+    /* Wrong type live ticket, identical transaction and body, stays pending. */
+    uint32_t other=0;
+    assert(will_wcp_send(source,1,WILL_WCP_ECHO,body,sizeof body,&opt,
+        taken_completion,&c,&other)==WILL_WCP_OK);
+    assert(!will_wcp_retire_taken(source,other,&receipt));
+    assert(will_wcp_ticket_pending(source,other));
+    assert(will_wcp_cancel(source,other)); assert(c.cancelled==1);
+    /* Valid older receipt can cancel a matching queued or partially sent
+     * repeat, never signal transport OK or increment terminal ACK count. */
+    assert(will_wcp_retire_taken(source,ticket,&receipt));
+    assert(c.cancelled==2 && c.ok==0 && !source->stats.p2p_taken_ack_rx);
+    assert(!will_wcp_ticket_pending(source,ticket));
+    assert(will_wcp_send(source,1,WILL_WCP_P2P_TRANSFER,body,sizeof(body),
+        &opt,taken_completion,&c,&ticket)==WILL_WCP_OK);
+    a.max_frames=1; will_wcp_flush(source); assert(a.count==1);
+    assert(will_wcp_retire_taken(source,ticket,&receipt));
+    assert(c.cancelled==3 && c.ok==0 && !source->stats.p2p_taken_ack_rx);
+    assert(!will_wcp_ticket_pending(source,ticket));
+    /* A query is distinct from a data delivery acknowledgement. */
+    const will_wcp_options_t query_opt={WILL_WCP_P0,true,42};
+    assert(will_wcp_send(source,1,WILL_WCP_P2P_TAKEN_QUERY,body,receipt.length,
+        &query_opt,taken_completion,&c,&ticket)==WILL_WCP_OK);
+    a.max_frames=0; will_wcp_flush(source);
+    assert(will_wcp_retire_taken(source,ticket,&receipt));
+    assert(c.ok==1 && !source->stats.p2p_taken_ack_rx);
+    /* A fully sent matching transfer retires exactly once and counts only
+     * when feature was negotiated (legacy business receipts still work). */
+    assert(will_wcp_send(source,1,WILL_WCP_P2P_TRANSFER,body,sizeof(body),
+        &opt,taken_completion,&c,&ticket)==WILL_WCP_OK);
+    will_wcp_flush(source);
+    assert(will_wcp_retire_taken(source,ticket,&receipt));
+    assert(c.ok==2 && source->stats.p2p_taken_ack_rx==1);
+    assert(!will_wcp_retire_taken(source,ticket,&receipt));
+    source->peers[1].p2p_taken_ack=false;
+    assert(will_wcp_send(source,1,WILL_WCP_P2P_TRANSFER,body,sizeof(body),
+        &opt,taken_completion,&c,&ticket)==WILL_WCP_OK);
+    will_wcp_flush(source);
+    assert(will_wcp_retire_taken(source,ticket,&receipt));
+    assert(c.ok==3 && source->stats.p2p_taken_ack_rx==1);
+    free(source);
+}
+static void p2p_capability_legacy(void) {
+    link_t a={0},b={0};
+    will_wcp_t *old=endpoint(&a,1),*modern=endpoint(&b,2);
+    old->peers[2].status.online=modern->peers[1].status.online=false;
+    /* Exact old offer, lacking the new bit. A modern responder must not
+     * echo the bit to an old peer that rejects frame limits above 1470. */
+    assert(net_control(old,2,WILL_WCP_JOIN,0,0x57430000u|1470,NULL,0));
+    old->peers[2].challenge=old->control_sequence;
+    will_wcp_flush(old); deliver_frame(&a,0,modern); will_wcp_flush(modern);
+    will_wcp_header_t h;size_t hd;
+    assert(will_wcp_inspect(b.frames[0].bytes,b.frames[0].n,&h,&hd));
+    assert(h.type==WILL_WCP_JOIN_REPLY && h.length==2);
+    assert(will_wcp_read_le(b.frames[0].bytes+hd,2)==1470);
+    deliver_frame(&b,0,old); assert(!will_wcp_peer_p2p_ack(old,2));
+    /* Simulate an old responder to the modern offer: its reply has only
+     * frame_limit. A modern client must keep explicit ACK behavior. */
+    b.count=a.count=0;
+    net_probe(modern,0,1000);will_wcp_flush(modern);
+    assert(will_wcp_inspect(b.frames[0].bytes,b.frames[0].n,&h,&hd));
+    assert(h.type==WILL_WCP_JOIN && (h.transaction&P2P_ACK_CAP));
+    uint8_t limit[2];will_wcp_write_le(limit,1470,2);
+    assert(net_control(old,2,WILL_WCP_JOIN_REPLY,1,h.sequence,limit,2));
+    will_wcp_flush(old);deliver_frame(&a,0,modern);
+    assert(modern->peers[1].status.online&&!will_wcp_peer_p2p_ack(modern,1));
+    free(old);free(modern);
+}
 void test_piggyback(void) {
     piggy_negotiate(true);piggy_negotiate(false);
+    p2p_capability_legacy();p2p_taken_ticket();
+    p2p_ack_case(true,false,false,false,false);
+    p2p_ack_case(true,true,false,false,false);
+    p2p_ack_case(false,false,false,false,false);
+    p2p_ack_case(true,false,true,false,false);
+    p2p_ack_case(true,true,true,false,false);
+    p2p_ack_case(true,false,false,true,false);
+    p2p_ack_case(true,false,false,false,true);
     piggy_delayed_clock(false);piggy_delayed_clock(true);
     piggy_exchange(false);piggy_exchange(true);
     piggy_fallback(false,false);piggy_fallback(true,false);piggy_fallback(false,true);

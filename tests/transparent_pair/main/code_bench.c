@@ -132,6 +132,27 @@ static bool nested(will_runtime_t *rt,will_mem_ref_t ref,uint32_t *value){
         (int)outer,(int)n.inner,l1-l0,s1-s0,r1-r0,(unsigned long)pc,(unsigned long)n.value);
  return outer==WILL_OK&&n.inner==WILL_OK&&n.value==1047552&&l1-l0==1&&s1-s0==0&&r1-r0==1;
 }
+/* A separate, untimed check; the code window is already open but no
+ * remotely mapped instruction runs. A reverse data entry must fail without
+ * executing its body and without unwinding/pin invalidating the code scope. */
+typedef struct {will_wdsm_memory_t *mem;will_mem_ref_t ref;bool body_ran;} reverse_t;
+static void forbidden_data_body(void *p,uint32_t n,void *ctx) {
+    (void)p;(void)n;((reverse_t*)ctx)->body_ran=true;
+}
+static will_status_t reverse_code_body(uintptr_t pc,void *ctx) {
+    (void)pc;reverse_t *r=ctx;
+    if(!will_wcode_execution_active_here())return WILL_ERR_IO;
+    will_status_t rc=will_vmem_run(r->mem,r->ref,1000,forbidden_data_body,r);
+    return rc==WILL_ERR_BUSY&&!r->body_ran&&will_wcode_execution_active_here()?
+        WILL_OK:WILL_ERR_IO;
+}
+static bool reverse_order_is_blocked(will_runtime_t *rt,will_mem_ref_t ref) {
+    reverse_t r={.mem=will_runtime_memory(rt),.ref=ref};
+    will_status_t rc=will_wcode_controlled_call(&will_pages,150,1,reverse_code_body,&r);
+    bool ok=rc==WILL_OK&&!r.body_ran&&will_wcode_scope_idle();
+    printf("KCODE REVERSE_SCOPE blocked=%u status=%d\n",ok,(int)rc);
+    return ok;
+}
 static bool report(const char *phase,unsigned mode,unsigned trial,uint64_t us,uint32_t value,
     const sample_t *before,const sample_t *after,will_code_stats_t *out,will_code_footer_storage_stats_t *storage){
  will_code_stats_t s=will_wcode_fault_stats();will_code_footer_storage_stats_t st={0};
@@ -180,6 +201,7 @@ static bool execute(will_runtime_t *rt,unsigned mode,unsigned trial,const will_m
  t=esp_timer_get_time();
  bool good=ref?nested(rt,*ref,&v):pure(1,&v);dt=esp_timer_get_time()-t;heaprow(good?"POSTCOLD":"COLD_FAIL",mode,trial);
  if(!good||!take(rt,&after)||!report(ref?"NEST_COLD":"COLD",mode,trial,dt,v,&before,&after,&s,&st))return false;
+ if(ref&&!reverse_order_is_blocked(rt,*ref))return false;
  if(s.faults!=2||s.downloads!=2||s.bytes!=CODE_BYTES||pull_calls!=8||pull_bytes!=CODE_BYTES||pull_errors||
     st.program_calls!=8||st.program_bytes!=(mode?32768u:42872u)||
     st.erase_sectors!=(mode?0u:12u)||st.erase_calls!=(mode?0u:4u))return false;

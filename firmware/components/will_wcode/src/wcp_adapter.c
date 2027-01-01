@@ -13,8 +13,8 @@ typedef struct {
     atomic_uint phase;
     const will_code_page_t *page;
     void *dest;
-    unsigned offset, length;
-    bool query_batch, plan_enabled, dispatch;
+    unsigned offset, length, total;
+    bool query_batch, plan_enabled, dispatch, whole;
     will_code_pull_plan_t plan;
     will_status_t status;
     TaskHandle_t owner;
@@ -133,6 +133,36 @@ void will_wcode_wcp_bind_rpc(will_wcode_wcp_t *service, will_wcp_rpc_t *rpc) {
     service->rpc = rpc;
 }
 
+/* Resolve an immutable, verified page slice. This performs the same identity,
+ * range and membership checks for sizing and filling; no observer/copy during
+ * sizing, and no borrowed pointer escapes the owner-task provider call. */
+static will_wcp_rpc_result_t page_slice(will_wcode_wcp_t *service, uint8_t peer,
+    uint64_t object, uint32_t version, const uint8_t *in, size_t size,
+    const will_code_page_t **page, const uint8_t **bytes, size_t *amount_out) {
+    if (!service || !peer_ready(service,peer) || !in || size != 48 || object > UINT32_MAX)
+        return WILL_WCP_RPC_DENIED;
+    uint32_t base=will_wcp_read_le(in,4), start=will_wcp_read_le(in+4,4);
+    unsigned amount=will_wcp_read_le(in+8,4);
+    const will_code_page_t *p=will_wcode_lookup(service->config.pages,base);
+    if (!p || base!=p->unit.logical_address || object!=p->unit.id || version!=p->unit.version ||
+        p->unit.abi!=will_wcp_read_le(in+12,4) || memcmp(in+16,p->unit.sha256,32) ||
+        !amount || start>=p->unit.byte_size || amount>p->unit.byte_size-start)
+        return WILL_WCP_RPC_DENIED;
+    for (size_t i=0;i<service->config.image_count;++i) {
+        const will_wcode_blob_t *im=service->config.images+i;
+        if (im->id==object && im->size==p->unit.byte_size && im->bytes) {
+            *page=p; *bytes=im->bytes+start; *amount_out=amount;
+            return WILL_WCP_RPC_OK;
+        }
+    }
+    return WILL_WCP_RPC_MISSING;
+}
+size_t will_wcode_wcp_reply_size(void *ctx, uint8_t peer, uint64_t object, uint32_t version,
+    const uint8_t *in, size_t size) {
+    const will_code_page_t *page; const uint8_t *bytes; size_t amount=0;
+    return page_slice(ctx,peer,object,version,in,size,&page,&bytes,&amount)==WILL_WCP_RPC_OK ? amount : 0;
+}
+
 will_wcp_rpc_result_t will_wcode_wcp_provide(void *ctx, will_wcp_type_t op, uint8_t peer,
                                    uint64_t object, uint32_t version,
                                    const uint8_t *input, size_t size,
@@ -143,30 +173,16 @@ will_wcp_rpc_result_t will_wcode_wcp_provide(void *ctx, will_wcp_type_t op, uint
         object > UINT32_MAX || (size != 4 && size != 48))
         return WILL_WCP_RPC_DENIED;
     if (size == 48) {
-        uint32_t base = will_wcp_read_le(input, 4),
-                 start = will_wcp_read_le(input + 4, 4);
-        unsigned amount = will_wcp_read_le(input + 8, 4);
-        const will_code_page_t *p = will_wcode_lookup(service->config.pages, base);
-        if (!p || base != p->unit.logical_address || object != p->unit.id ||
-            version != p->unit.version ||
-            p->unit.abi != will_wcp_read_le(input + 12, 4) ||
-            memcmp(input + 16, p->unit.sha256, 32) || !amount ||
-            amount > capacity || start >= p->unit.byte_size ||
-            amount > p->unit.byte_size - start)
-            return WILL_WCP_RPC_DENIED;
-        for (size_t i = 0; i < service->config.image_count; i++) {
-            const will_wcode_blob_t *im = service->config.images + i;
-            if (im->id == object && im->size == p->unit.byte_size &&
-                im->bytes) {
-                memcpy(out, im->bytes + start, amount);
-                *length = amount;
-                if (service->config.observed)
-                    service->config.observed(service->config.observer_ctx, peer,
-                                              p, start, amount);
-                return WILL_WCP_RPC_OK;
-            }
-        }
-        return WILL_WCP_RPC_MISSING;
+        const will_code_page_t *page; const uint8_t *bytes; size_t amount=0;
+        /* Preserve DENIED for insufficient output capacity even if image absent. */
+        if (will_wcp_read_le(input+8,4)>capacity) return WILL_WCP_RPC_DENIED;
+        will_wcp_rpc_result_t result=page_slice(service,peer,object,version,input,size,&page,&bytes,&amount);
+        if (result != WILL_WCP_RPC_OK) return result;
+        memcpy(out,bytes,amount); *length=amount;
+        if (service->config.observed)
+            service->config.observed(service->config.observer_ctx,peer,page,
+                                      will_wcp_read_le(input+4,4),amount);
+        return WILL_WCP_RPC_OK;
     }
     const will_code_unit_t *unit = will_wcode_unit(service->config.catalog, object);
     if (!unit || unit->version != version)
@@ -275,6 +291,19 @@ static void page_reply(will_wcp_rpc_result_t rc, const uint8_t *data,
     if (rc == WILL_WCP_RPC_OK && len == q->length) {
         memcpy(q->dest, data, len);
         status = WILL_OK;
+        if(q->whole) {
+            q->offset+=(unsigned)len;
+            if(q->offset<q->total) {
+                q->dest=(uint8_t *)q->dest+len;
+                q->length=0;
+                /* Next RPC is submitted by the owner poll, never from the
+                 * transport receive callback. Only the final chunk wakes
+                 * the loader, and its buffer remains borrowed until finish. */
+                q->phase=QUEUED;
+                if(r->config.wake)r->config.wake(r->config.ctx);
+                return;
+            }
+        }
     }
     page_done(q, status);
 }
@@ -288,6 +317,14 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *r) {
         q->plan = will_wcode_wcp_page_plan(r, q->page, q->plan_enabled);
         page_done(q, WILL_OK);
         return;
+    }
+    if(q->whole) {
+        if(!q->offset&&!q->plan.batch)q->plan=will_wcode_wcp_page_plan(r,q->page,true);
+        q->length=will_wcode_plan_length(&q->plan,q->total,q->offset);
+        if(!q->length||q->length>q->total-q->offset) {
+            page_done(q,WILL_ERR_OFFLINE);
+            return;
+        }
     }
     const bool dispatch = q->dispatch;
     will_wcp_status_t rc = will_wcode_wcp_page_request(
@@ -306,10 +343,11 @@ void will_wcode_wcp_poll(will_wcode_wcp_t *r) {
 
 static will_status_t page_begin(void *ctx, const will_code_page_t *p,
                                 unsigned offset, void *out, unsigned n,
-                                bool dispatch) {
+                                bool dispatch,bool whole,unsigned fixed_batch) {
     will_wcode_wcp_t *r = ctx;
     if (!r || !p || !out || offset >= p->unit.byte_size || !n ||
-        n > p->unit.byte_size - offset || xPortInIsrContext() ||
+        n > p->unit.byte_size - offset || (whole&&(offset||n!=p->unit.byte_size||
+           n>WILL_CODE_SIZE||dispatch)) || (fixed_batch&&(!whole||fixed_batch>8192||fixed_batch%4)) || xPortInIsrContext() ||
         xTaskGetCurrentTaskHandle() == r->request.owner)
         return WILL_ERR_INVALID;
     if (r->closing)
@@ -325,6 +363,7 @@ static will_status_t page_begin(void *ctx, const will_code_page_t *p,
     q->client = xTaskGetCurrentTaskHandle();
     q->query_batch = false;
     q->dispatch = dispatch;
+    q->whole=whole;
     const will_code_page_t *local =
         will_wcode_lookup(r->config.pages, p->unit.logical_address);
     if (local && local->unit.logical_address == p->unit.logical_address &&
@@ -344,7 +383,9 @@ static will_status_t page_begin(void *ctx, const will_code_page_t *p,
     q->page = p;
     q->dest = out;
     q->offset = offset;
-    q->length = n;
+    q->length = whole?0:n;
+    q->total = n;
+    q->plan=(will_code_pull_plan_t){.batch=fixed_batch};
     q->phase = QUEUED;
     if (r->config.wake)
         r->config.wake(r->config.ctx);
@@ -360,7 +401,7 @@ static will_status_t page_begin(void *ctx, const will_code_page_t *p,
 
 will_status_t will_wcode_wcp_page_begin(void *ctx, const will_code_page_t *p,
                                        unsigned offset, void *out, unsigned n) {
-    return page_begin(ctx, p, offset, out, n, true);
+    return page_begin(ctx, p, offset, out, n, true,false,0);
 }
 
 will_status_t will_wcode_wcp_page_finish(void *ctx) {
@@ -382,8 +423,18 @@ will_status_t will_wcode_wcp_page_finish(void *ctx) {
 
 will_status_t will_wcode_wcp_page_pull(void *ctx, const will_code_page_t *p,
                                      unsigned offset, void *out, unsigned n) {
-    will_status_t result = page_begin(ctx, p, offset, out, n, false);
+    will_status_t result = page_begin(ctx, p, offset, out, n, false,false,0);
     return result == WILL_OK ? will_wcode_wcp_page_finish(ctx) : result;
+}
+
+will_status_t will_wcode_wcp_page_pull_whole(void *ctx,const will_code_page_t *p,
+                                           void *out,unsigned n) {
+    return will_wcode_wcp_page_pull_whole_batched(ctx,p,out,n,0);
+}
+will_status_t will_wcode_wcp_page_pull_whole_batched(void *ctx,const will_code_page_t *p,
+                                                   void *out,unsigned n,unsigned batch) {
+    will_status_t result=page_begin(ctx,p,0,out,n,false,true,batch);
+    return result==WILL_OK?will_wcode_wcp_page_finish(ctx):result;
 }
 
 unsigned will_wcode_wcp_page_batch_blocking(void *ctx,
@@ -408,6 +459,7 @@ will_code_pull_plan_t will_wcode_wcp_page_plan_blocking(void *ctx,
     q->page = p;
     q->query_batch = true;
     q->dispatch = false;
+    q->whole=false;
     q->plan_enabled = enable;
     q->plan = none;
     q->phase = QUEUED;

@@ -105,6 +105,14 @@ will_wcp_status_t will_offload_send(will_offload_t *, will_wcp_rpc_t *,
                                     void *);
 bool will_dthread_decode_outcome(const will_dthread_handle_t *, const uint8_t *,
                                  size_t, will_dthread_outcome_t *);
+/* Wait for the correlated authenticated completion hint, not its value.
+ * Owner only. WILL_OK means the callback is retained or called immediately.
+ * It is completed once on notification, bounded timeout, eviction or close.
+ * REAP remains the authoritative result. */
+typedef void (*will_offload_notice_done_t)(will_status_t, void *);
+will_status_t will_offload_wait_notice(will_offload_t *,
+    const will_dthread_handle_t *, uint32_t timeout_ms,
+    will_offload_notice_done_t, void *);
 bool will_offload_notify(will_offload_t *, const will_wcp_message_t *,
                          will_epoch_t peer_epoch, will_dthread_completion_v2_t,
                          void *);

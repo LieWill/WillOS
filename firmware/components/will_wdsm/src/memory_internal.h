@@ -26,12 +26,19 @@ void ownership_wake(will_wdsm_memory_t *);
 bool ownership_start(will_wdsm_memory_t *);
 void ownership_poll(will_wdsm_memory_t *);
 void ownership_stop(will_wdsm_memory_t *);
-#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
 void will_fault_start(will_wdsm_memory_t *);
 void will_fault_poll(will_wdsm_memory_t *);
 bool will_fault_ready(const will_wdsm_memory_t *);
 bool ownership_pinned(const will_wdsm_memory_t *, unsigned);
 bool will_fault_pinned(will_wdsm_memory_t *,unsigned);
 void will_fault_stop(will_wdsm_memory_t *);
+#if defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+bool will_guard_range(const will_wdsm_memory_t *);
+bool will_guard_end_scope(will_wdsm_memory_t *);
+will_status_t will_guard_scope_validate(will_wdsm_memory_t *,will_mem_ref_t,will_page_id_t *,uint32_t *,bool *);
+bool will_guard_scope_pregrant(will_wdsm_memory_t *,const will_page_id_t *,unsigned count);
+bool will_fault_resolution_allowed(const will_wdsm_memory_t *,will_mem_ref_t,uintptr_t);
+#endif
 #endif
 #endif

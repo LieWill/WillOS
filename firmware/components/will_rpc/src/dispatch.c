@@ -151,6 +151,49 @@ static bool dispatch(will_wcp_t *wcp, const will_wcp_message_t *msg,
     if (!will_wcp_node_status(wcp, msg->peer, &node))
         return false;
     size_t header = node.compact ? 1 : RESPONSE_HEADER;
+    /* A read-only, exactly sized code chunk can fill the transport's own
+     * reservation. Never reserve before validating the immutable identity.
+     * Generic/legacy/ad-hoc providers and APPLY keep the original path. */
+    if (msg->type == WILL_WCP_CODE_REQ && provider && rpc->providers.code_reply_size) {
+        uint64_t object=will_wcp_read_le(msg->data,8);
+        uint32_t version=will_wcp_read_le(msg->data+8,4);
+        const uint8_t *in=msg->data+REQUEST_HEADER;
+        size_t in_len=msg->length-REQUEST_HEADER;
+        size_t amount=rpc->providers.code_reply_size(rpc->providers.ctx,msg->peer,object,version,in,in_len);
+        will_wcp_peer_limits_t caps;
+        if (amount && amount<=sizeof(rpc->buffer)-header &&
+            will_wcp_peer_limits(wcp,msg->peer,&caps)) {
+            will_wcp_options_t opt={header+amount<=caps.single_payload?WILL_WCP_P1:WILL_WCP_P2,
+                                     true,msg->transaction};
+            will_wcp_reservation_t reservation; uint8_t *out;
+            if (will_wcp_tx_reserve(wcp,msg->peer,response,header+amount,&opt,0,&reservation,&out)==WILL_WCP_OK) {
+                size_t produced=0;
+                will_wcp_rpc_result_t r=provider(rpc->providers.ctx,msg->type,msg->peer,object,version,
+                                               in,in_len,out+header,amount,&produced);
+                if (r==WILL_WCP_RPC_OK && produced==amount) {
+                    out[0]=r;
+                    if (!node.compact) will_wcp_write_le(out+1,rpc_checksum(out+header,amount),4);
+                    if (will_wcp_tx_submit(reservation,NULL,NULL,NULL)==WILL_WCP_OK) {
+                        if (node.compact && will_wcp_secure(wcp)) will_wcp_response_queued(wcp);
+                    } else will_wcp_tx_release(reservation);
+                    /* The provider ran once; a publication failure retains
+                     * the old accepted/request-business-timeout contract. */
+                    return true;
+                }
+                will_wcp_tx_release(reservation);
+                /* An inconsistent sizing result must not publish a partially
+                 * filled reserved message. The fallback is a status reply. */
+                if ((unsigned)r>WILL_WCP_RPC_CORRUPT || r==WILL_WCP_RPC_OK || produced>amount)
+                    r=WILL_WCP_RPC_CORRUPT;
+                uint8_t error[RESPONSE_HEADER]={r};
+                if (!node.compact) will_wcp_write_le(error+1,rpc_checksum(error+header,0),4);
+                opt.priority=WILL_WCP_P1;
+                if (will_wcp_send(wcp,msg->peer,response,error,header,&opt,NULL,NULL,NULL)==WILL_WCP_OK &&
+                    node.compact && will_wcp_secure(wcp)) will_wcp_response_queued(wcp);
+                return true;
+            }
+        }
+    }
     size_t length = 0;
     will_wcp_rpc_result_t result = WILL_WCP_RPC_MISSING;
     if (msg->type == WILL_WCP_APPLY)

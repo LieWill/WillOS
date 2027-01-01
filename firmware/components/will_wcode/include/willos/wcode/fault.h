@@ -2,6 +2,13 @@
 #include "willos/wcode/stub.h"
 #ifdef CONFIG_WILL_CODE_FAULT
 bool will_wcode_faultable(void);
+/* Scope-order interlock for the C61 WDSM data-fault scope. Claim the
+ * prospective scope before checking the other; only data-outer/code-inner
+ * on the same worker is supported. This is not an authorization to access
+ * arbitrary page addresses. */
+bool will_wcode_execution_active_here(void);
+bool will_wcode_scope_idle(void);
+bool will_wcode_data_fault_allowed_here(void);
 /* One exact registered entry in the active loader manifest. The body and any
  * fault wait run in the worker, not the ISR. No replay after entering body. */
 will_status_t will_wcode_controlled_call(const will_code_manifest_t *,
@@ -39,6 +46,25 @@ will_status_t will_wcode_run(uint32_t id, uint32_t version, uintptr_t arg0,
 will_code_stats_t will_wcode_fault_stats(void);
 #endif
 #ifdef CONFIG_WILL_CODE_TRAP
+/* Transparent hardware instruction paging, for a single controlled task.
+ * The immutable, active manifest plus exact function id, version and ABI
+ * authorize a borrowed entry PC. body runs INSIDE the scope; it may cast
+ * that entry to its declared ABI and call it repeatedly, directly, with
+ * no per-call pager. The PC must not escape via memory, another task,
+ * a returned pointer, interrupts or callbacks surviving body. Application
+ * code and its reachable call tree must obey the packer's control-flow-only
+ * cross-page contract. A concurrent scope returns BUSY, never replaces a
+ * live execution/return page. A fault failure is returned without replay.
+ * The manifest is borrowed and immutable for the loader's lifetime.
+ * No arbitrary-address or persistent raw-pointer API is provided. */
+will_status_t will_wcode_execute_scope(const will_code_manifest_t *,
+    uint32_t id, uint32_t version, uint32_t abi, will_wcode_stub_body_t body,
+    void *ctx);
+/* Diagnostic snapshot on the current ACTIVE worker only. Never part of
+ * a direct call path: sample outside a timed sequence. hardware_faults is
+ * the actual guard exceptions handled in this scope, not acquire hits. */
+bool will_wcode_scope_snapshot(will_code_stats_t *paging,
+                                unsigned *hardware_faults);
 /* Explicit isolated Footer loader. The loader itself resolves and binds a
  * dedicated will_code_footer data partition and 16KiB aligned region;
  * one partition object serves reads, writes, erases and executable mappings.
@@ -53,6 +79,13 @@ will_status_t will_wcode_start_footer_partition(const will_code_manifest_t *,
 will_status_t will_wcode_start_index_partition(const will_code_manifest_t *,
     const will_wcode_loader_config_t *,const char *partition_label,
     unsigned offset,unsigned slots);
+/* Explicit production Footer wrapper/partition. Dedicated real 1MiB/64
+ * slots, no arbitrary map addresses. Test build may authorize one named
+ * isolated scratch region. */
+will_status_t will_wcode_start_footer_lru_partition(const will_code_footer_manifest_t *,
+    const will_wcode_loader_config_t *,const char *partition_label);
+will_status_t will_wcode_footer_evict_cached_page(uint32_t id);
+will_status_t will_wcode_footer_reclaim_prior(const will_code_footer_manifest_t *,unsigned slot);
 typedef struct {unsigned program_calls,program_bytes,erase_calls,erase_sectors;
     uint64_t program_us,erase_us,read_us,max_io_us;
 } will_code_footer_storage_stats_t;

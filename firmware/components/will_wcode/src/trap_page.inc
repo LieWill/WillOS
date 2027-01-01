@@ -11,24 +11,30 @@ static uint32_t real_pa[VIRTUAL_PAGES];
 static bool zero_page_locked(const esp_partition_t *part,bool allow_init) {
     static const uint8_t zeros[512];
     uint8_t buf[sizeof zeros];
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        unsigned off = 0;
-        for (; off < WILL_CODE_SIZE; off += sizeof buf) {
-            if (esp_partition_read(part, off, buf, sizeof buf) != ESP_OK)
-                return false;
-            if (memcmp(buf, zeros, sizeof buf))
-                break;
-        }
-        if (off == WILL_CODE_SIZE)
-            return true;
-        if (!allow_init || pass ||
-            esp_partition_erase_range(part, 0, WILL_CODE_SIZE) != ESP_OK)
+    bool all_zero = true, all_erased = true;
+    /* Inspect the whole dedicated guard before deciding to initialize. An
+     * interrupted initialization or non-guard contents are never erased. */
+    for (unsigned off = 0; off < WILL_CODE_SIZE; off += sizeof buf) {
+        if (esp_partition_read(part, off, buf, sizeof buf) != ESP_OK)
             return false;
-        for (off = 0; off < WILL_CODE_SIZE; off += sizeof zeros)
-            if (esp_partition_write(part, off, zeros, sizeof zeros) != ESP_OK)
-                return false;
+        for (unsigned i = 0; i < sizeof buf; ++i) {
+            all_zero &= buf[i] == 0;
+            all_erased &= buf[i] == 0xff;
+        }
     }
-    return false;
+    if (all_zero)
+        return true;
+    if (!allow_init || !all_erased || part->readonly || part->erase_size != 4096)
+        return false;
+    /* NOR is already erased: only program 1->0, no erase cycle. */
+    for (unsigned off = 0; off < WILL_CODE_SIZE; off += sizeof zeros)
+        if (esp_partition_write(part, off, zeros, sizeof zeros) != ESP_OK)
+            return false;
+    for (unsigned off = 0; off < WILL_CODE_SIZE; off += sizeof buf)
+        if (esp_partition_read(part, off, buf, sizeof buf) != ESP_OK ||
+            memcmp(buf, zeros, sizeof buf))
+            return false;
+    return true;
 }
 static bool zero_page(const esp_partition_t *part,bool allow_init) {
     if (!will_port_flash_gate_enter()) return false;

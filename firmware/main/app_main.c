@@ -4,10 +4,19 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "willos/mm/local.h"
+#if CONFIG_WILL_WDSM_TRANSPARENT_PAGES
+#include "willos/mm/pair_guard.h"
+static uintptr_t transparent_va;
+#endif
 #include "willos/port/port.h"
 #include "willos/runtime/transport.h"
 
 static const char *TAG = "will_runtime";
+#if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
+static bool code_scope_allowed(void *ctx) {
+    return will_runtime_application_task(ctx);
+}
+#endif
 
 /* Deployment code can override these hooks from another main source file. */
 __attribute__((weak)) void
@@ -179,6 +188,16 @@ static void run_wcp(void) {
     ESP_LOGI(TAG, "WCP credit_event=%s multi_rto=%s priority=control+4:2:1",
         runtime_config.network.credit_wait ? "on" : "off",
         runtime_config.network.multi_rto ? "on" : "off");
+#if CONFIG_WILL_WDSM_TRANSPARENT_PAGES
+    if(!transparent_va || !runtime_config.peer_pages || runtime_config.fixed_window ||
+       !runtime_config.network.secure || runtime_config.page_size!=4096 ||
+       (runtime_config.base && runtime_config.base!=transparent_va)) {
+        ESP_LOGE(TAG, "Transparent WDSM hook/layout conflict; no backend downgrade");
+        return;
+    }
+    runtime_config.base=transparent_va;
+    runtime_config.transparent_peer_pages=true;
+#endif
 #if CONFIG_WILL_PSRAM_WINDOW
     runtime_config.base = CONFIG_WILL_PSRAM_BASE;
     runtime_config.fixed_window = true;
@@ -186,6 +205,9 @@ static void run_wcp(void) {
     will_runtime_t *runtime = will_runtime_open(&runtime_config);
     if (!runtime) {
         ESP_LOGE(TAG, "Cluster service initialization failed");
+#if CONFIG_WILL_WDSM_TRANSPARENT_PAGES
+        ESP_LOGE(TAG, "Transparent layout incompatible or unavailable; retain directory/NVS, disable WILL_WDSM_TRANSPARENT_PAGES on all members to use the prior profile/old store");
+#endif
         return;
     }
 #if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
@@ -196,6 +218,9 @@ static void run_wcp(void) {
         const will_wcode_loader_config_t loader = {
             .pull = will_runtime_page_pull,
             .planner = will_runtime_page_pull_plan,
+            .footer_manifest = runtime_config.footer_manifest,
+            .whole_pull = will_runtime_page_pull_whole,
+            .scope_allowed = code_scope_allowed,
             .ctx = runtime,
             .io = {.write_quantum = 1024, .bounce_bytes = 1024},
         };
@@ -218,7 +243,7 @@ static void run_wcp(void) {
     ESP_LOGI(TAG, "SYNCHRONIZING");
     while (will_wcp_espnow_until(will_runtime_transport(runtime), cluster_tick,
                                  &loop, will_cluster_deadline(
-                                     loop.periodic, will_runtime_deadline_ms(runtime))))
+                                     loop.periodic, will_runtime_prepare_wait(runtime))))
         ;
     will_status_t closed;
     do {
@@ -245,6 +270,10 @@ static void wcp_task(void *ctx) {
     if (!esp_ptr_internal(&ctx))
         abort();
     run_wcp();
+#if CONFIG_WILL_WDSM_TRANSPARENT_PAGES
+    if(!will_pair_guard_cancel_prepare())
+        ESP_LOGE(TAG,"Transparent backing remains fenced; restart required");
+#endif
     vTaskDelete(NULL);
 }
 #endif
@@ -268,8 +297,28 @@ void app_main(void) {
              (unsigned long)info.flash_bytes, info.internal_heap_bytes,
              info.psram_heap_bytes);
 #if CONFIG_WILL_WCP_ENABLE
-    if (xTaskCreate(wcp_task, "wcp", 8192, NULL, 5, NULL) != pdPASS)
+#if CONFIG_WILL_WDSM_TRANSPARENT_PAGES
+    const uintptr_t expected=CONFIG_WILL_WDSM_TRANSPARENT_BASE;
+    if(!expected || expected%(1024u*1024u)){
+        ESP_LOGE(TAG,"Invalid transparent WDSM common VA");
+        return;
+    }
+    transparent_va=will_pair_guard_prepare_range();
+    if(!transparent_va || transparent_va!=expected){
+        ESP_LOGE(TAG,"Transparent WDSM common VA mismatch: reserved=0x%08lx expected=0x%08lx; no fallback, directory untouched",
+                 (unsigned long)transparent_va,(unsigned long)expected);
+        if(!will_pair_guard_cancel_prepare())abort();
+        return;
+    }
+    ESP_LOGI(TAG,"Transparent WDSM ready VA=0x%08lx bytes=1048576 pages=256",
+             (unsigned long)transparent_va);
+#endif
+    if (xTaskCreate(wcp_task, "wcp", 8192, NULL, 5, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Cannot create WCP task");
+#if CONFIG_WILL_WDSM_TRANSPARENT_PAGES
+        if(!will_pair_guard_cancel_prepare())abort();
+#endif
+    }
 #else
     will_runtime_t *runtime = will_runtime_open(NULL);
     if (!runtime) {

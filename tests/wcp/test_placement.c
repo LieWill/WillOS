@@ -43,6 +43,14 @@ int main(void) {
     assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
         hints, 3, &selected) == WILL_OK && selected == 2);
     hints[1].observed_ms = 44;
+    /* Ambiguous or missing metadata must not short-circuit the resource
+     * pass: a later admissible node can still be the resource-only winner. */
+    hints[2] = hints[0];
+    assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
+        hints, 3, &selected) == WILL_OK && selected == 2);
+    hints[2].id = 3;
+    assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
+        hints, 1, &selected) == WILL_OK && selected == 2);
     hints[0].movement_us = UINT64_MAX;
     assert(will_sched_choose_locality(candidates, 3, &need, 46, 6, epochs, 2,
         hints, 3, &selected) == WILL_OK && selected == 2);

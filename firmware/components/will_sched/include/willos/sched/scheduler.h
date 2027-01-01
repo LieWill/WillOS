@@ -66,6 +66,11 @@ will_status_t will_sched_choose_locality(const will_sched_candidate_t *, unsigne
  * exclusive owner. A borrowed thread argument stays valid until terminal
  * status. Pause and cancel take effect at the next checkpoint. */
 will_sched_t *will_sched_create(void);
+/* Register before spawning. Wake must be nonblocking and must not query
+ * the scheduler: it follows terminal publication under the scheduler lock.
+ * The epoch permits services to bypass only their periodic completion gate. */
+void will_sched_set_wake(will_sched_t *, void (*wake)(void *), void *ctx);
+uint32_t will_sched_completion_epoch(const will_sched_t *);
 will_status_t will_sched_destroy(will_sched_t *);
 will_status_t will_sched_sample(will_sched_t *, uint32_t service_storage_free,
                                 will_sched_resources_t *out);

@@ -4,6 +4,9 @@ There is no flash programmer, partition initialization or automatic write retry.
 The owner must independently verify identity, backup, guard and authorized blank
 cache slots before explicitly arming a code cohort. Output is local and redacted.
 """
+
+if not __debug__:
+    raise SystemExit("Hardware fixture requires assertions: do not use python -O or PYTHONOPTIMIZE.")
 from pathlib import Path
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor

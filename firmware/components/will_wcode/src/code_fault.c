@@ -1,11 +1,13 @@
 #include "esp_attr.h"
 #include "esp_timer.h"
+#include "esp_memory_utils.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "riscv/csr.h"
 #include "riscv/rvruntime-frames.h"
 #include "sdkconfig.h"
 #include "willos/wcode/fault.h"
+#include "loader_policy.h"
 #include "willos/wcode/mapping.h"
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -14,6 +16,7 @@
 
 #include "esp_idf_version.h"
 #ifdef CONFIG_WILL_CODE_TRAP
+#include "hal/mmu_ll.h"
 enum { WILL_CODE_VIRTUAL_PAGES = 32, WILL_CODE_TRAP_PA = WILL_CODE_SIZE == 16384 ? 0x2ec000 : 0x2f0000 };
 #endif
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
@@ -56,6 +59,7 @@ enum { LIMIT = WILL_CODE_SLOTS - 1 < WILL_CODE_VIRTUAL_PAGES ? WILL_CODE_SLOTS -
 static uintptr_t previous_entry;
 static uint32_t working[64], observed;
 static bool replaceable;
+static unsigned scope_guard_faults;
 #ifdef CONFIG_WILL_CODE_TRAP_PROBE
 static uintptr_t expected_probe;
 #endif
@@ -70,19 +74,49 @@ static atomic_bool ready;
 static bool deferred_unmap;
 #endif
 static TaskHandle_t worker;
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+extern bool will_data_scope_accepts_code_here(void);
+#endif
+bool IRAM_ATTR will_wcode_execution_active_here(void) {
+    unsigned state=phase;
+    return (state==ACTIVE || state==LOAD || state==RETRY) &&
+           worker==xTaskGetCurrentTaskHandle();
+}
+bool will_wcode_scope_idle(void) { return phase==IDLE; }
+bool IRAM_ATTR will_wcode_data_fault_allowed_here(void) {
+    unsigned state=phase;
+    return !((state==LOAD || state==RETRY) && worker==xTaskGetCurrentTaskHandle());
+}
+static bool data_scope_allows_code(void) {
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+    return will_data_scope_accepts_code_here();
+#else
+    return true;
+#endif
+}
 static RvExcFrame saved;
 static jmp_buf unwind;
 static will_status_t error;
 static uintptr_t held[LIMIT];
 static unsigned count;
+static void release_execution_pins(void) {
+    while (count)
+        if (will_wcode_release_page(space,held[--count])!=WILL_OK)
+            abort(); /* returning with an inconsistent mapping is unsafe */
+}
 #ifdef CONFIG_WILL_CODE_TRAP
 #include "trap_page.inc"
 static struct {
     will_port_store_t store;
     unsigned offset,bytes;
-    bool allow_erase,index_format;
+    bool allow_erase,index_format,lru,read_only;
     will_code_footer_storage_stats_t stats;
 } footer_store;
+#ifdef WILL_SCOPE_COLD_BENCH
+/* Test-only hard mutating budget, never reset by a second open. */
+static unsigned scope_cold_program_attempted;
+static bool scope_cold_opened;
+#endif
 static bool footer_span(unsigned a,size_t n) {
     return footer_store.store.partition && n && a<footer_store.bytes && n<=footer_store.bytes-a;
 }
@@ -97,7 +131,18 @@ static bool footer_partition_read(void *ctx,unsigned a,void *dst,size_t n) {
 }
 static bool footer_partition_write(void *ctx,unsigned a,const void *src,size_t n) {
     (void)ctx;
-    if(!footer_span(a,n)||a%4||n%4)return false;
+    if(footer_store.read_only||!footer_span(a,n)||a%4||n%4)return false;
+#ifdef WILL_SCOPE_COLD_BENCH
+#ifndef WILL_SCOPE_COLD_REQUESTER
+    return false;
+#else
+    if (!scope_cold_opened || footer_store.store.partition->address!=0x600000u ||
+        footer_store.store.partition->size!=0x100000u || footer_store.offset!=0 ||
+        a>=0x8000u || n>0x8000u-a || scope_cold_program_attempted>32768u ||
+        n>32768u-scope_cold_program_attempted) return false;
+    scope_cold_program_attempted+=(unsigned)n;
+#endif
+#endif
     while(n) {
         size_t chunk=n>8192?8192:n;
         footer_store.stats.program_calls++;footer_store.stats.program_bytes+=(unsigned)chunk;
@@ -113,9 +158,12 @@ static bool footer_partition_write(void *ctx,unsigned a,const void *src,size_t n
 static bool footer_partition_erase(void *ctx,unsigned a,size_t n) {
     (void)ctx;
     footer_store.stats.erase_calls++;
+#ifdef WILL_SCOPE_COLD_BENCH
+    return false; /* No erase is authorized on either board. */
+#endif
     bool shape=footer_store.index_format&&a<WILL_CODE_INDEX_BYTES ?
         (a%8192u==0&&n==8192u) : (a%WILL_CODE_SIZE==0&&n==WILL_CODE_SIZE);
-    if(!footer_store.allow_erase||!footer_span(a,n)||!shape)return false;
+    if(footer_store.read_only||!footer_store.allow_erase||!footer_span(a,n)||!shape)return false;
     footer_store.stats.erase_sectors+=(unsigned)n/4096;
     uint64_t start=esp_timer_get_time();
     bool ok=will_port_store_erase(&footer_store.store,footer_store.offset+a,n)==ESP_OK;
@@ -195,7 +243,15 @@ will_code_stats_t will_wcode_fault_stats(void) {
     return stats;
 }
 static will_status_t start_loader(const will_code_manifest_t *m,
-                                  const will_wcode_loader_config_t *config) {
+                                  const will_wcode_loader_config_t *config,bool allow_guard_init) {
+#ifdef WILL_SCOPE_COLD_BENCH
+    (void)m;(void)config;(void)allow_guard_init;
+    return WILL_ERR_INVALID; /* No legacy/default cache, no guard initialization. */
+#endif
+
+#ifndef CONFIG_WILL_CODE_TRAP
+    (void)allow_guard_init;
+#endif
     if (space)
         return WILL_ERR_BUSY;
     will_code_backend_t b;
@@ -222,7 +278,7 @@ static will_status_t start_loader(const will_code_manifest_t *m,
         space = NULL;
     }
 #ifdef CONFIG_WILL_CODE_TRAP
-    if (!space || !init_aliases(true)) {
+    if (!space || !init_aliases(allow_guard_init)) {
         if (space)
             will_wcode_close(space);
         space = NULL;
@@ -244,51 +300,106 @@ static will_status_t start_loader(const will_code_manifest_t *m,
     ready = true;
     return WILL_OK;
 }
+#ifdef CONFIG_WILL_CODE_TRAP
+static will_status_t start_bound_partition(const will_code_manifest_t *,
+    const will_wcode_loader_config_t *,const char *,unsigned,unsigned,bool,bool,
+    const will_code_footer_manifest_t *,bool);
+#endif
+static will_status_t configured_index(const will_code_manifest_t *m,
+                                      const will_wcode_loader_config_t *c) {
+    unsigned idle=IDLE;
+    if(!atomic_compare_exchange_strong(&phase,&idle,CLAIMED))return WILL_ERR_BUSY;
+    will_status_t rc=start_loader(m,c,true);
+    phase=IDLE;return rc;
+}
+#if defined(CONFIG_WILL_WCODE_FOOTER_CACHE) && defined(CONFIG_WILL_CODE_TRAP)
+static will_status_t configured_footer(const will_code_manifest_t *m,
+                                        const will_wcode_loader_config_t *c) {
+    /* Policy verified the wrapper before looking up its dedicated partition.
+     * Open independently authenticates the borrowed manifest boundary. */
+    will_wcode_loader_config_t selected=*c;
+    selected.io=(will_code_write_options_t){0};
+    selected.async_pull=(will_code_pull_async_t){0};
+#ifdef CONFIG_WILL_WCODE_FOOTER_LAZY_SCAN
+    selected.footer_lazy_blank_scan=true;
+#endif
+    return start_bound_partition(m,&selected,"will_code_footer",0,
+        WILL_CODE_FOOTER_SLOTS,true,false,c->footer_manifest,true);
+}
+#endif
 will_status_t will_wcode_start_configured(const will_code_manifest_t *m,
                                           const will_wcode_loader_config_t *c) {
-    if (!c || (!!c->async_pull.begin != !!c->async_pull.finish) ||
+    if (!c || c->footer_read_only || (!!c->async_pull.begin != !!c->async_pull.finish) ||
         ((c->io.write_quantum | c->io.bounce_bytes) & 3u) ||
         c->io.write_quantum > 8192 || c->io.bounce_bytes > 1024)
         return WILL_ERR_INVALID;
-    unsigned idle = IDLE;
-    if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
-        return WILL_ERR_BUSY;
-    will_status_t rc = start_loader(m, c);
-    phase = IDLE;
+#if defined(CONFIG_WILL_WCODE_FOOTER_CACHE) && defined(CONFIG_WILL_CODE_TRAP)
+    will_code_choice_t choice;
+    will_status_t rc=will_wcode_choose_loader(m,c,configured_footer,configured_index,&choice);
+    if(choice==WILL_CODE_CHOICE_FOOTER)puts("WCODE Footer v3 dedicated cache active");
+    else if(choice!=WILL_CODE_CHOICE_NONE)
+        printf("WCODE footer fallback=index reason=%s\n",
+            choice==WILL_CODE_CHOICE_LEGACY?"legacy manifest":
+            choice==WILL_CODE_CHOICE_MISSING?"partition missing":"old index magic");
     return rc;
+#else
+    return configured_index(m,c);
+#endif
 }
 #ifdef CONFIG_WILL_CODE_TRAP
 static will_status_t start_bound_partition(const will_code_manifest_t *m,
         const will_wcode_loader_config_t *c,const char *label,unsigned offset,
-        unsigned slots,bool allow_erase,bool index_format) {
-    if(WILL_CODE_SIZE!=16384 || !label || !c || !slots || slots>WILL_CODE_SLOTS ||
+        unsigned slots,bool allow_erase,bool index_format,const will_code_footer_manifest_t *footer_manifest,
+        bool allow_guard_init) {
+    if(WILL_CODE_SIZE!=16384 || !label || !c || !slots ||
+        slots>(footer_manifest?WILL_CODE_FOOTER_SLOTS:WILL_CODE_SLOTS) ||
+        (footer_manifest&&(index_format||footer_manifest->manifest!=m)) ||
         offset%WILL_CODE_SIZE || c->async_pull.begin || c->async_pull.finish || c->io.preerase ||
+        (c->footer_read_only&&(!footer_manifest||c->pull||c->whole_pull||allow_guard_init)) ||
         (!index_format&&(c->io.write_quantum||c->io.bounce_bytes)) ||
         (index_format&&(slots<2||(c->io.write_quantum&3u)||c->io.write_quantum>8192||
                         (c->io.bounce_bytes&3u)||c->io.bounce_bytes>1024)))return WILL_ERR_INVALID;
-    bool allowed=!index_format&&!strcmp(label,"will_code_footer");
+    bool allowed=footer_manifest&&!index_format&&!strcmp(label,"will_code_footer")&&
+       offset==0&&slots==WILL_CODE_FOOTER_SLOTS&&allow_erase;
 #ifdef WILL_FOOTER_SCRATCH_FIXTURE
     /* This exceptional range is compiled only into the approved experiment,
      * not normal firmware. No writes outside it and no erase. */
-    allowed=allowed||(!index_format&&!strcmp(label,"will_code16")&&offset==0x40000&&slots==4&&!allow_erase);
+    allowed=allowed||(!footer_manifest&&!index_format&&!strcmp(label,"will_code16")&&offset==0x40000&&slots==4&&!allow_erase);
 #endif
 #ifdef WILL_KERNEL_CODE_BENCH
     /* Four disjoint, explicitly reviewed blank scratch extents. No access
      * to existing production central index or previously tested slots. */
     if(!strcmp(label,"will_code16")) {
-        allowed=allowed||(index_format&&allow_erase&&slots==3&&
+        allowed=allowed||(!footer_manifest&&index_format&&allow_erase&&slots==3&&
               (offset==0x50000||offset==0x74000))||
-            (!index_format&&!allow_erase&&slots==2&&(offset==0x6c000||offset==0x90000));
+            (!footer_manifest&&!index_format&&!allow_erase&&slots==2&&(offset==0x6c000||offset==0x90000));
     }
 #endif
-    if(!allowed)return WILL_ERR_INVALID;
+#ifdef WILL_P2_FOOTER_BENCH
+    allowed=allowed||(!footer_manifest&&index_format&&allow_erase&&
+            !strcmp(label,"will_p2_index")&&offset==0&&slots==WILL_CODE_SLOTS)||
+        (footer_manifest&&!index_format&&allow_erase&&!strcmp(label,"will_p2_footer")&&
+            offset==0&&slots==WILL_CODE_FOOTER_SLOTS);
+#endif
+#ifdef WILL_SCOPE_COLD_BENCH
+#ifndef WILL_SCOPE_COLD_REQUESTER
+    return WILL_ERR_INVALID; /* Provider serves only image blobs in App. */
+#else
+    if(scope_cold_opened||!footer_manifest||index_format||offset||
+       slots!=WILL_CODE_FOOTER_SLOTS||allow_guard_init||
+       strcmp(label,"will_scope_cold"))return WILL_ERR_INVALID;
+    allowed=true;allow_erase=false;
+#endif
+#endif
+    if(!allowed||(allow_guard_init&&(!footer_manifest||strcmp(label,"will_code_footer"))))return WILL_ERR_INVALID;
     unsigned idle=IDLE;
     if(!atomic_compare_exchange_strong(&phase,&idle,CLAIMED))return WILL_ERR_BUSY;
     will_status_t rc=WILL_ERR_BUSY;
     if(!space) {
         will_port_store_t bound={0};
-        rc=WILL_ERR_INVALID;
-        if(will_port_store_open(label,&bound)==ESP_OK) {
+        esp_err_t opened=will_port_store_open(label,&bound);
+        rc=opened==ESP_ERR_NOT_FOUND?WILL_ERR_NOT_FOUND:WILL_ERR_IO;
+        if(opened==ESP_OK) {
             const esp_partition_t *p=bound.partition;
             unsigned bytes=slots*WILL_CODE_SIZE+(index_format?WILL_CODE_INDEX_BYTES:0);
             bool exact=true;
@@ -296,20 +407,40 @@ static will_status_t start_bound_partition(const will_code_manifest_t *m,
             if(!strcmp(label,"will_code16"))
                 exact=p&&p->address==0x400000&&p->size==0x100000;
 #endif
+            if(footer_manifest)exact=exact&&p&&p->size==1048576;
+#ifdef WILL_SCOPE_COLD_BENCH
+            exact=exact&&p&&p->address==0x600000u&&p->size==0x100000u;
+#endif
+#ifdef WILL_P2_FOOTER_BENCH
+            if(!strcmp(label,"will_p2_index"))exact=p&&p->address==0x600000&&p->size==1048576;
+            if(!strcmp(label,"will_p2_footer"))exact=p&&p->address==0x700000&&p->size==1048576;
+#endif
             if(exact&&p&&!p->encrypted&&!p->readonly&&p->erase_size==4096&&
                 p->address%WILL_CODE_SIZE==0&&offset<=p->size&&bytes<=p->size-offset&&
                 p->address<=UINT32_MAX-offset&&p->address+offset<=UINT32_MAX-bytes) {
                 unsigned base=p->address+offset;
                 if(!(base<=WILL_CODE_TRAP_PA&&WILL_CODE_TRAP_PA-base<bytes)) {
+#ifdef WILL_SCOPE_COLD_BENCH
+                    scope_cold_opened=true;
+#endif
                     memset(&footer_store,0,sizeof footer_store);
                     footer_store.store=bound;footer_store.offset=offset;
-                    footer_store.bytes=bytes;footer_store.allow_erase=allow_erase;footer_store.index_format=index_format;
+                    footer_store.bytes=bytes;footer_store.allow_erase=allow_erase;footer_store.index_format=index_format;footer_store.lru=footer_manifest!=NULL;footer_store.read_only=c->footer_read_only;
                     will_code_backend_t backend={.ctx=&footer_store,.read=footer_partition_read,
                         .write=footer_partition_write,.erase=footer_partition_erase,
                         .map_rx=map_footer_rx,.unmap=unmap,.mappings=LIMIT};
-                    space=index_format?will_wcode_open_index_region(m,backend,slots):
-                                       will_wcode_open_footer(m,backend,slots);rc=WILL_ERR_IO;
-                    if(space&&will_wcode_configure_io(space,&c->io)==WILL_OK&&init_aliases(false)) {
+                    rc=WILL_ERR_IO;
+#if defined(WILL_FOOTER_SCRATCH_FIXTURE)||defined(WILL_KERNEL_CODE_BENCH)||defined(WILL_P2_FOOTER_BENCH)
+                    if(!footer_manifest)
+                        space=index_format?will_wcode_open_index_region(m,backend,slots):
+                                           will_wcode_open_footer(m,backend,slots);
+                    else
+#endif
+                    space=c->footer_lazy_blank_scan?
+                        will_wcode_open_footer_lru_lazy(footer_manifest,backend,slots,&rc):
+                        will_wcode_open_footer_lru(footer_manifest,backend,slots,&rc);
+                    if(space){rc=WILL_ERR_IO;}
+                    if(space&&will_wcode_configure_io(space,&c->io)==WILL_OK&&init_aliases(allow_guard_init)) {
                         directory=m;loader=*c;background_us=0;source=c->ctx;ready=true;rc=WILL_OK;
                     } else {
                         if(space){will_wcode_close(space);space=NULL;}
@@ -324,11 +455,39 @@ static will_status_t start_bound_partition(const will_code_manifest_t *m,
 will_status_t will_wcode_start_footer_partition(const will_code_manifest_t *m,
         const will_wcode_loader_config_t *c,const char *label,unsigned offset,
         unsigned slots,bool allow_erase) {
-    return start_bound_partition(m,c,label,offset,slots,allow_erase,false);
+#if defined(WILL_FOOTER_SCRATCH_FIXTURE)||defined(WILL_KERNEL_CODE_BENCH)
+    return start_bound_partition(m,c,label,offset,slots,allow_erase,false,NULL,false);
+#else
+    /* ABI retained; production never authorized this old scratch API. */
+    (void)m;(void)c;(void)label;(void)offset;(void)slots;(void)allow_erase;
+    return WILL_ERR_INVALID;
+#endif
 }
 will_status_t will_wcode_start_index_partition(const will_code_manifest_t *m,
         const will_wcode_loader_config_t *c,const char *label,unsigned offset,unsigned slots) {
-    return start_bound_partition(m,c,label,offset,slots,true,true);
+#if defined(WILL_KERNEL_CODE_BENCH)||defined(WILL_P2_FOOTER_BENCH)
+    return start_bound_partition(m,c,label,offset,slots,true,true,NULL,false);
+#else
+    (void)m;(void)c;(void)label;(void)offset;(void)slots;
+    return WILL_ERR_INVALID;
+#endif
+}
+will_status_t will_wcode_start_footer_lru_partition(const will_code_footer_manifest_t *f,
+        const will_wcode_loader_config_t *c,const char *label) {
+    if(!f||!c||!will_wcode_footer_manifest_valid(f))return WILL_ERR_INVALID;
+    return start_bound_partition(f->manifest,c,label,0,WILL_CODE_FOOTER_SLOTS,true,false,f,false);
+}
+will_status_t will_wcode_footer_evict_cached_page(uint32_t id) {
+    unsigned idle=IDLE;
+    if(!atomic_compare_exchange_strong(&phase,&idle,CLAIMED))return WILL_ERR_BUSY;
+    will_status_t rc=space&&footer_store.lru&&!footer_store.read_only?will_wcode_evict_page(space,id):WILL_ERR_UNSUPPORTED;
+    phase=IDLE;return rc;
+}
+will_status_t will_wcode_footer_reclaim_prior(const will_code_footer_manifest_t *prior,unsigned slot) {
+    unsigned idle=IDLE;
+    if(!atomic_compare_exchange_strong(&phase,&idle,CLAIMED))return WILL_ERR_BUSY;
+    will_status_t rc=space&&footer_store.lru&&!footer_store.read_only?will_wcode_footer_reclaim_old(space,prior,slot):WILL_ERR_UNSUPPORTED;
+    phase=IDLE;return rc;
 }
 bool will_wcode_footer_storage_stats(will_code_footer_storage_stats_t *out) {
     if(!out)return false;
@@ -430,6 +589,10 @@ void __attribute__((used, noinline)) will_code_wait(void) {
         longjmp(unwind, 1);
     }
 #endif
+#ifdef CONFIG_WILL_CODE_TRAP
+    /* Task context only, one increment for a real guard exception. */
+    ++scope_guard_faults;
+#endif
     if (count == LIMIT) {
         error = WILL_ERR_NO_SPACE;
         longjmp(unwind, 1);
@@ -461,14 +624,19 @@ static void IRAM_ATTR __attribute__((naked)) resume_gate(void) {
                  "will_code_return\nwill_code_return: ecall\nunimp\n");
 }
 extern void __real_xt_unhandled_exception(void *);
-#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
 extern void will_data_exception(void *);
 void will_code_abandon_nested(void) {
     if (phase != ACTIVE || worker != xTaskGetCurrentTaskHandle())
         return;
-    while (count)
-        will_wcode_release_page(space, held[--count]);
+    /* Data scope is the registered outer frame. We are no longer executing
+     * any remote-page PC: the local data-fault trampoline will unwind past
+     * the inner code invocation. No new code scope before releasing pins. */
+    phase = CLAIMED;
+    release_execution_pins();
+#ifdef CONFIG_WILL_CODE_TRAP
     previous_entry = 0;
+#endif
     worker = NULL;
     phase = IDLE;
 }
@@ -500,7 +668,7 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
             return;
         }
     }
-#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD)
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
     will_data_exception(ptr);
 #else
     __real_xt_unhandled_exception(ptr);
@@ -509,17 +677,30 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
 static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
                              uintptr_t b, uintptr_t c, uint32_t *out,
                              const will_code_manifest_t *expected,
+                             uint32_t expected_abi,
                              will_wcode_stub_body_t body, void *ctx) {
-    if ((!out && !body) || xPortInIsrContext() || !xPortCanYield())
-        return WILL_ERR_INVALID;
     unsigned idle = IDLE;
+    if ((!out && !body) || xPortInIsrContext() || !xPortCanYield() ||
+        !esp_ptr_internal(&idle))
+        return WILL_ERR_INVALID;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
+    if (!data_scope_allows_code()) {
+        phase=IDLE;
+        return WILL_ERR_BUSY;
+    }
     uintptr_t pc;
     will_status_t rc = !ready ? WILL_ERR_OFFLINE
                        : expected && expected != directory
                            ? WILL_ERR_STALE
                            : will_wcode_resolve(directory, id, v, &pc);
+    if (!rc && loader.scope_allowed && !loader.scope_allowed(loader.ctx))
+        rc = WILL_ERR_INVALID;
+    if (!rc && expected_abi) {
+        const will_code_page_t *entry = will_wcode_lookup(directory, pc);
+        if (!entry || entry->unit.abi != expected_abi)
+            rc = WILL_ERR_STALE;
+    }
     if (rc) {
         phase = IDLE;
         return rc;
@@ -548,6 +729,7 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
     while (index < directory->functions && directory->entries[index].id != id)
         ++index;
     replaceable = dynamic;
+    scope_guard_faults = 0;
     observed = UINT32_C(1) << ((pc - WILL_CODE_BASE) / WILL_CODE_SIZE);
     will_wcode_prefer(space, working[index]);
     if (!dynamic && directory->count > LIMIT && previous_entry != pc &&
@@ -569,8 +751,7 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
             *out = ((uint32_t (*)(uintptr_t, uintptr_t, uintptr_t))pc)(a, b, c);
     }
     phase = CLAIMED;
-    while (count)
-        will_wcode_release_page(space, held[--count]);
+    release_execution_pins();
 #ifdef CONFIG_WILL_CODE_TRAP
     if (!error)
         working[index] |= observed;
@@ -600,7 +781,7 @@ static will_status_t execute(bool dynamic, uint32_t id, uint32_t v, uintptr_t a,
 
 will_status_t will_wcode_run(uint32_t id, uint32_t v, uintptr_t a, uintptr_t b,
                              uintptr_t c, uint32_t *out) {
-    return execute(false, id, v, a, b, c, out, NULL, NULL, NULL);
+    return execute(false, id, v, a, b, c, out, NULL, 0, NULL, NULL);
 }
 will_status_t will_wcode_controlled_call(const will_code_manifest_t *m,
                                          uint32_t id, uint32_t version,
@@ -608,23 +789,47 @@ will_status_t will_wcode_controlled_call(const will_code_manifest_t *m,
                                          void *ctx) {
     if (!m || !body)
         return WILL_ERR_INVALID;
-    return execute(false, id, version, 0, 0, 0, NULL, m, body, ctx);
+    return execute(false, id, version, 0, 0, 0, NULL, m, 0, body, ctx);
 }
 #ifdef CONFIG_WILL_CODE_TRAP
+will_status_t will_wcode_execute_scope(const will_code_manifest_t *m,
+        uint32_t id, uint32_t version, uint32_t abi,
+        will_wcode_stub_body_t body, void *ctx) {
+    if (!m || !body || !abi)
+        return WILL_ERR_INVALID;
+    if (xPortInIsrContext() || !xPortCanYield())
+        return WILL_ERR_INVALID;
+    if (WILL_CODE_SIZE != 16384 || mmu_ll_get_page_size(0) != MMU_PAGE_16KB)
+        return WILL_ERR_UNSUPPORTED;
+    return execute(false, id, version, 0, 0, 0, NULL, m, abi, body, ctx);
+}
+bool will_wcode_scope_snapshot(will_code_stats_t *paging,
+                              unsigned *hardware_faults) {
+    if (!paging || !hardware_faults || xPortInIsrContext() ||
+        phase != ACTIVE || worker != xTaskGetCurrentTaskHandle())
+        return false;
+    *paging = will_wcode_stats(space);
+    *hardware_faults = scope_guard_faults;
+    return true;
+}
 will_status_t will_wcode_run_replaceable(uint32_t id, uint32_t v, uintptr_t a,
                                          uintptr_t b, uintptr_t c,
                                          uint32_t *out) {
-    return execute(true, id, v, a, b, c, out, NULL, NULL, NULL);
+    return execute(true, id, v, a, b, c, out, NULL, 0, NULL, NULL);
 }
 #endif
 #ifdef CONFIG_WILL_CODE_TRAP_PROBE
 will_status_t will_wcode_probe_trap(uintptr_t pc) {
     unsigned idle = IDLE;
     if (!ready || (pc & 1) || pc - WILL_CODE_BASE >= 32 * WILL_CODE_SIZE ||
-        xPortInIsrContext() || !xPortCanYield())
+        xPortInIsrContext() || !xPortCanYield() || !esp_ptr_internal(&idle))
         return WILL_ERR_INVALID;
     if (!atomic_compare_exchange_strong(&phase, &idle, CLAIMED))
         return WILL_ERR_BUSY;
+    if (!data_scope_allows_code()) {
+        phase=IDLE;
+        return WILL_ERR_BUSY;
+    }
 #if WILL_WCODE_DMA_ENABLED
     will_status_t drained = will_wcode_dma_quiesce(space);
     if (drained) {

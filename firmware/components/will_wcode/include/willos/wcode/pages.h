@@ -37,6 +37,17 @@ typedef struct {
     unsigned count, functions;
 } will_code_manifest_t;
 will_status_t will_wcode_manifest_validate(const will_code_manifest_t *);
+enum { WILL_CODE_MANIFEST_FOOTER_V3=3, WILL_CODE_FOOTER_SLOTS=64 };
+/* Separate opt-in manifest wrapper preserves old manifest ABI/initializers.
+ * The canonical SHA covers ordered page identities (including padded SHA and
+ * build ID) and entries, not the Catalog's effective-byte SHA domain. */
+typedef struct {
+    const will_code_manifest_t *manifest;
+    uint32_t format;
+    uint8_t sha256[32];
+} will_code_footer_manifest_t;
+bool will_wcode_manifest_footer_digest(const will_code_manifest_t *,uint8_t out[32]);
+bool will_wcode_footer_manifest_valid(const will_code_footer_manifest_t *);
 /* Hash the image's wire bytes followed by zeroes through the end of the page. */
 bool will_wcode_page_matches_digest(const will_code_page_t *, const void *,
                                     size_t);
@@ -95,6 +106,9 @@ typedef struct {
      * subset (its physical backend write calls). */
     uint64_t footer_scan_us, footer_read_us;
     unsigned footer_slots, footer_quarantined, footer_conflict_count;
+    unsigned footer_scanned_slots, footer_free_slots, footer_live_slots,
+        footer_retired_slots, footer_duplicate_slots, footer_pending_slots;
+    uint64_t footer_reclaims, footer_lru_evictions;
 } will_code_stats_t;
 typedef struct {
     unsigned write_quantum; /* Zero: existing write grouping; 4-byte aligned. */
@@ -130,6 +144,15 @@ typedef struct {
     will_code_plan_t planner;
     will_code_write_options_t io;
     void *ctx;
+    const will_code_footer_manifest_t *footer_manifest; /* optional production pack */
+    bool footer_lazy_blank_scan; /* unverified FF tails remain unavailable */
+    bool footer_read_only; /* explicitly bound Footer, no pull/program/erase */
+    /* Optional owner-driven whole-page transfer. It owns destination until
+     * return, even on error, and resolves live chunk limits on the owner. */
+    will_status_t (*whole_pull)(void *, const will_code_page_t *, void *, unsigned);
+    /* Optional loader scope admission (once per scope, never per call).
+     * Network-backed runtime installs its application-task/owner guard. */
+    bool (*scope_allowed)(void *ctx);
 } will_wcode_loader_config_t;
 /* Resolve the network plan only on a verified miss. */
 will_status_t will_wcode_acquire_lazy(will_code_space_t *, uintptr_t,
@@ -151,6 +174,25 @@ will_code_space_t *will_wcode_open_index_region(const will_code_manifest_t *,
  * DMA or async-only pull in this format. */
 will_code_space_t *will_wcode_open_footer(const will_code_manifest_t *,
                                          will_code_backend_t,unsigned slots);
+/* Production policy: 64 physical slots for a dedicated 1MiB backend (smaller
+ * slots allowed in host models). Read-only scan, one shadow spare, LRU
+ * unpinned retirement only after new install verifies, known safe duplicate
+ * and retired reclamation. Old index magic -> STALE, incompatible manifest
+ * -> INVALID; unknown/foreign/torn bytes never automatically erased. */
+will_code_space_t *will_wcode_open_footer_lru(const will_code_footer_manifest_t *,
+    will_code_backend_t,unsigned slots,will_status_t *error);
+/* Metadata-first scan: only tail-all-FF candidates defer full blank proof.
+ * Nonblank tails retain the full eager verification, and candidates cannot
+ * be mapped, allocated, reclaimed or used as spare until verified. */
+will_code_space_t *will_wcode_open_footer_lru_lazy(const will_code_footer_manifest_t *,
+    will_code_backend_t,unsigned slots,will_status_t *error);
+/* Explicit owner-authorized old-generation maintenance: the prior trusted
+ * manifest must verify the exact physical slot; committed prior content is
+ * reclaimable only after a strictly newer current page at the same VA is
+ * committed and verified; already durably retired prior content is safe.
+ * Unknown/torn bytes are never erased by this API. */
+will_status_t will_wcode_footer_reclaim_old(will_code_space_t *,
+    const will_code_footer_manifest_t *prior,unsigned slot);
 /* Register a dedicated, immutable, full-page local executable image.
  * Single loader owns all calls; image must remain in trusted immutable App
  * Flash until eviction/close, and no concurrent OTA/Flash modification.

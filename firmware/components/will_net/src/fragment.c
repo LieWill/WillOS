@@ -55,14 +55,22 @@ static void deliver(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
                               .transaction = h->transaction,
                               .data = data,
                               .length = length};
-    w->implicit_ack = false;
+    w->implicit_ack = w->taken_submitted = false;
     if (w->trace) ++w->trace->rx_complete_messages;
     bool accepted = w->handlers[h->type].fn &&
                     w->handlers[h->type].fn(w, &msg, w->handlers[h->type].ctx);
     if (h->flags & WILL_WCP_RELIABLE) {
         net_record(&p->replay[h->flags & 3], h->sequence, accepted);
-        if (accepted && w->implicit_ack && h->count == 1)
+        if (accepted && w->implicit_ack && h->count == 1) {
+            if (h->type==WILL_WCP_P2P_ACQUIRE && will_wcp_peer_p2p_ack(w,h->src))
+                ++w->stats.p2p_implicit_ack_tx;
             return;
+        }
+        if (accepted && h->type==WILL_WCP_P2P_TRANSFER && h->count>1 &&
+            w->taken_submitted && will_wcp_taken_ack_enabled(w,h->src)) {
+            ++w->stats.p2p_taken_ack_tx;
+            return;
+        }
         respond(w, h, accepted ? WILL_WCP_ACK : WILL_WCP_NACK, 0,
                 accepted && h->type == WILL_WCP_CODE_DATA);
     }
@@ -79,18 +87,24 @@ static will_wcp_type_t request_for(will_wcp_type_t reply) {
     case WILL_WCP_TASK_RESULT: return WILL_WCP_TASK_CREATE;
     case WILL_WCP_APPLY_RESULT: return WILL_WCP_APPLY;
     case WILL_WCP_MEM_FETCH_RESULT: return WILL_WCP_MEM_FETCH;
+    case WILL_WCP_P2P_TRANSFER: case WILL_WCP_P2P_REDIRECT: return WILL_WCP_P2P_ACQUIRE;
     default: return 0;
     }
 }
 
 static void confirm_reply_fragment(will_wcp_t *w, peer_t *p,
-                                   const will_wcp_header_t *h) {
+                                   const will_wcp_header_t *h, const uint8_t *data) {
     if (!w->config.secure || !p->status.compact || !h->transaction ||
         h->fragment || !(h->flags & WILL_WCP_RELIABLE))
         return;
     will_wcp_type_t type = request_for(h->type);
     if (!type || !w->handlers[h->type].fn)
         return;
+    bool p2p = type == WILL_WCP_P2P_ACQUIRE;
+    if (p2p && (!will_wcp_peer_p2p_ack(w,h->src) || h->length < WILL_WCP_P2P_KEY_BYTES ||
+        (h->type == WILL_WCP_P2P_REDIRECT && (h->count != 1 || h->length != WILL_WCP_P2P_REDIRECT_BYTES)) ||
+        (h->type == WILL_WCP_P2P_TRANSFER && (h->count < 2 || !h->stride ||
+            h->length != h->stride || h->count != (WILL_WCP_P2P_TRANSFER_BYTES+h->stride-1u)/h->stride)))) return;
     tx_t *match = NULL;
     for (unsigned i = 0; i < TX_SLOTS; ++i) {
         tx_t *tx = &w->tx[i];
@@ -98,12 +112,15 @@ static void confirm_reply_fragment(will_wcp_t *w, peer_t *p,
             tx->transaction != h->transaction || !tx->reliable ||
             tx->reserved || tx->count != 1 || tx->sent != 1 || !tx->sequence)
             continue;
+        if (p2p && (tx->length != WILL_WCP_P2P_KEY_BYTES ||
+                    memcmp(tx->data,data,WILL_WCP_P2P_KEY_BYTES))) continue;
         if (match)
             return; /* ambiguous application transaction ID */
         match = tx;
     }
     if (match) {
         ++w->stats.fragment_acks;
+        if (p2p) ++w->stats.p2p_implicit_ack_rx;
         net_finish(w, match, WILL_WCP_OK);
     }
 }
@@ -168,6 +185,8 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
     if (h->count == 1) {
         if (h->flags & WILL_WCP_RELIABLE)
             p->status.seen_ms = w->now;
+        if (compact && h->type == WILL_WCP_P2P_REDIRECT)
+            confirm_reply_fragment(w,p,h,data);
         deliver(w, p, h, data, h->length);
         return;
     }
@@ -230,7 +249,7 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
     if (h->fragment + 1 == h->count)
         a->length = offset + h->length;
     if (fresh && compact)
-        confirm_reply_fragment(w, p, h);
+        confirm_reply_fragment(w, p, h, data);
     if (a->received == full(h->count)) {
         deliver(w, p, h, a->data, a->length);
         net_release(w, a);

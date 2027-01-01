@@ -59,6 +59,28 @@ menu "WillOS WCP"
         help
             Use a separately provisioned cluster and allocator store. Alloc/free
             still use all-member transactions. No timeout reclaims an offline page.
+    config WILL_WDSM_TRANSPARENT_PAGES
+        bool "C61 controlled 256-page transparent peer memory"
+        depends on WILL_WDSM_PEER_PAGES && IDF_TARGET_ESP32C61 && WILL_C61_MMU_16K && WILL_CODE_TRAP
+        depends on SPIRAM && SPIRAM_USE_CAPS_ALLOC && !SECURE_ENABLE_TEE
+        depends on !WILL_PSRAM_WINDOW && !WILL_PMA_WINDOW
+        default y
+        help
+            Reserve one naturally aligned 1 MiB PSRAM region before starting
+            the whole cluster. All members must use the same expected VA and
+            transparent layout, and must use separately provisioned durable
+            allocator storage. Existing layout records are not erased or
+            migrated by this option. Disable and rebuild every member to
+            retain the previous ordinary peer-page profile. One controlled
+            application worker; this is not general task isolation.
+    config WILL_WDSM_TRANSPARENT_BASE
+        hex "Required common 1 MiB transparent memory VA"
+        depends on WILL_WDSM_TRANSPARENT_PAGES
+        default 0x42100000
+        help
+            Each member must receive exactly this naturally aligned address
+            from the normal PSRAM allocator. Startup fails on mismatch, with
+            no alias or automatic downgrade to a different layout.
     config WILL_MEMBER_QUORUM
         bool "Allow service with a synchronized majority including the leader"
         depends on WILL_CLUSTER_ENABLE

@@ -1,0 +1,7 @@
+if(NOT DEFINED P2_CODE_PACK AND DEFINED ENV{P2_CODE_PACK})
+ set(P2_CODE_PACK "$ENV{P2_CODE_PACK}")
+endif()
+if(NOT DEFINED P2_CODE_PACK)
+ message(FATAL_ERROR "Use exact existing two-page P2 pack")
+endif()
+idf_component_register(SRCS "bench.c" "${P2_CODE_PACK}/pages.c" INCLUDE_DIRS "." REQUIRES will_wcode esp_timer esp_hw_support esp_partition esp_mm)

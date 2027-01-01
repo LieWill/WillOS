@@ -1,3 +1,4 @@
+#include "willos/short_trace.h"
 #include "net_internal.h"
 
 static bool slot_open(const will_wcp_t *w) {
@@ -202,6 +203,7 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
         }
         const uint32_t base_rto = tx->multi_active ? net_multi_rto(p,tx->count)
             : p->rto ? p->rto : w->config.retry_ms;
+        if (tx->attempts[fragment] && status==WILL_WCP_OK) { WST(WST_RETRY,tx->type,tx->transaction,(tx->fast & bit(fragment))?1:0); }
         if (w->trace && tx->attempts[fragment] && status == WILL_WCP_OK)
             net_trace_retry(w,tx,(unsigned)fragment,retry_stamp);
         if (w->trace && status == WILL_WCP_OK && tx->count > 1) {
@@ -333,12 +335,13 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
     return NET_SEND_NONE;
 }
 
-void will_wcp_flush(will_wcp_t *w) {
+void will_wcp_flush(will_wcp_t *w) {net_flush_budget(w,8);}
+void net_flush_budget(will_wcp_t *w,unsigned quota) {
     if (!w || !w->running || (!w->control_count && !w->stats.queue_depth[0] &&
                              !w->stats.queue_depth[1] && !w->stats.queue_depth[2]))
         return;
     const will_wcp_transport_t *transport = &w->config.transport;
-    for (unsigned i = 0; i < 8; ++i) {
+    for (unsigned i = 0; i < quota; ++i) {
         net_refresh_tx(w);
         /* Do not refill data while a refused control turn is draining.
          * A data-only gate never holds back control traffic. */

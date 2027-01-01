@@ -241,6 +241,34 @@ int main(void) {
                warm + 1, (unsigned long long)stats.erases,
                (unsigned long long)stats.evictions, result == WILL_OK);
     }
+    /* Keep ten hot pages, then promote one more. A repeated already-hot
+     * hit must still refresh age, so page 1 (not page 0) is demoted.
+     * The subsequently installed cold pages are younger; the cap can
+     * be observed by which page is evicted when the cache fills. */
+    memset(flash,255,sizeof flash);
+    s=will_wcode_open(&m,io); assert(s);
+    for(unsigned i=0;i<10;i++)
+        for(unsigned visit=0;visit<2;visit++) {
+            assert(will_wcode_acquire_page(s,B+i*P,pull,NULL,4096)==WILL_OK);
+            assert(will_wcode_release_page(s,B+i*P)==WILL_OK);
+        }
+    for(unsigned j=0;j<20;j++) {
+        assert(will_wcode_acquire_page(s,B,NULL,NULL,4096)==WILL_OK);
+        assert(will_wcode_release_page(s,B)==WILL_OK);
+    }
+    for(unsigned i=10;i<15;i++)
+        for(unsigned visit=0;visit<(i==10?2u:1u);visit++) {
+            assert(will_wcode_acquire_page(s,B+i*P,pull,NULL,4096)==WILL_OK);
+            assert(will_wcode_release_page(s,B+i*P)==WILL_OK);
+        }
+    assert(will_wcode_stats(s).evictions==1);
+    assert(will_wcode_acquire_page(s,B+P,NULL,NULL,4096)==WILL_ERR_OFFLINE);
+    for(unsigned i=0;i<15;i++) if(i!=1) {
+        assert(will_wcode_acquire_page(s,B+i*P,NULL,NULL,4096)==WILL_OK);
+        assert(will_wcode_release_page(s,B+i*P)==WILL_OK);
+    }
+    assert(will_wcode_close(s)==WILL_OK);
+    puts("PASS ten hot pages, repeated hit refreshes age, promotion demotes oldest and evicts it before younger cold pages");
     /* A warm direct call bypasses the exception handler. Protect every
      * mapped return address until the execution scope has ended. */
     memset(flash, 255, sizeof flash);

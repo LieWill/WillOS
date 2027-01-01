@@ -42,6 +42,8 @@ typedef struct {
 static node_t nodes[WILL_WCP_MAX_NODES+1];
 static will_wcp_selftest_t board_tests[WILL_WCP_MAX_NODES+1];
 static bool board_mode, wide, mixed;
+static uint16_t taken_cap_mask;
+static bool taken_first_busy;
 static bool nine_no_timeslots;
 static unsigned max_fragments, max_bytes, rpc_frames, busy_reports;
 static unsigned preflight_node, preflight_type;
@@ -73,6 +75,9 @@ static int missing_fragment = -1;
 static uint8_t batch_prefix[20];
 static uint32_t batch_id;
 static bool hide_commit, capture_batch;
+static bool capture_peer_acquire;
+static uint8_t acquire_body[32];
+static uint32_t acquire_transaction;
 bool __real_will_mmu_sync(will_mmu_window_t *, unsigned);
 bool __real_will_mmu_access(will_mmu_window_t *, unsigned, bool);
 
@@ -128,6 +133,9 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
     will_wcp_header_t h;
     size_t header;
     assert(will_wcp_inspect(data, length, &h, &header));
+    if (taken_first_busy && h.type==WILL_WCP_P2P_TAKEN && !h.dst) {
+        taken_first_busy=false; return WILL_WCP_BUSY;
+    }
 #ifdef CONFIG_WILL_CLUSTER_NINE
     if (nine_drop(&h,data,length)) return WILL_WCP_OK;
 #endif
@@ -145,6 +153,11 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
         air_type_bytes[h.type] += length;
     }
     if (pressure_multi_drop && h.type==WILL_WCP_ECHO && h.count>1 && h.fragment==1) { --pressure_multi_drop; return WILL_WCP_OK; }
+    if (capture_peer_acquire && h.type==WILL_WCP_P2P_ACQUIRE && h.src==3 && h.dst==2 &&
+        h.length==sizeof(acquire_body) && !acquire_transaction) {
+        memcpy(acquire_body,data+header,sizeof(acquire_body));
+        acquire_transaction=h.transaction;
+    }
     if (h.type == WILL_WCP_MOVE_PREPARED) ++combined_frames;
     if (h.type == WILL_WCP_MOVE_DATA) {
         data_frames++;
@@ -336,6 +349,7 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
                            .epoch = epoch,
                            .secure = true,
                            .credit_wait = initial_credit_wait,
+                           .p2p_taken_ack=(taken_cap_mask & (1u << id))!=0,
                            .heartbeat_ms = serial_model ? 1000 : 120,
                            .retry_ms = wide ? 0 : 45,
                            .time_reference = 1,
@@ -2402,7 +2416,21 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "peer_small_page")) test_peer_small_page();
     else if (!strcmp(argv[1], "peer_pages_fast") || !strcmp(argv[1],"peer_pages_serial"))
         test_peer_fast(!strcmp(argv[1],"peer_pages_serial"));
+    else if (!strcmp(argv[1],"peer_taken_clean")) test_peer_taken(0);
+    else if (!strcmp(argv[1],"peer_taken_disabled")) test_peer_taken(1);
+    else if (!strcmp(argv[1],"peer_taken_unilateral")) test_peer_taken(2);
+    else if (!strcmp(argv[1],"peer_taken_busy")) test_peer_taken(3);
+    else if (!strcmp(argv[1],"peer_taken_loss")) {
+        taken_cap_mask=UINT16_MAX; test_peer_lost_ack();
+    }
+    else if (!strcmp(argv[1],"peer_taken_reboot")) {
+        taken_cap_mask=UINT16_MAX; test_peer_reboot();
+    }
+    else if (!strcmp(argv[1],"peer_taken_crc")) {
+        taken_cap_mask=UINT16_MAX; test_peer_crc_timeout();
+    }
     else if (!strcmp(argv[1],"peer_pages_ack")) test_peer_lost_ack();
+    else if (!strcmp(argv[1],"peer_pages_query_retry")) test_peer_query_retry();
     else if (!strcmp(argv[1],"peer_pages_offline")) test_peer_offline();
     else if (!strcmp(argv[1],"peer_pages_runtime")) test_peer_runtime();
     else if (!strcmp(argv[1],"peer_pages_free")) test_peer_free_away();
@@ -2412,6 +2440,11 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1],"peer_pages_reorder")) test_peer_crc_timeout();
     else if (!strcmp(argv[1],"peer_pages_bench") || !strcmp(argv[1],"legacy_pages_bench"))
         test_peer_bench(!strcmp(argv[1],"peer_pages_bench"));
+    else if (!strcmp(argv[1],"peer_pipeline_1")) test_peer_pipeline(false,1,false);
+    else if (!strcmp(argv[1],"peer_pipeline_2")) test_peer_pipeline(false,2,false);
+    else if (!strcmp(argv[1],"peer_pipeline_4")) test_peer_pipeline(false,4,false);
+    else if (!strcmp(argv[1],"peer_pipeline_4_on")) test_peer_pipeline(true,4,false);
+    else if (!strcmp(argv[1],"peer_pipeline_fault")) test_peer_pipeline(true,4,true);
     else if (!strcmp(argv[1], "first_alloc"))
         test_pma_transport();
     else if (!strcmp(argv[1], "radio_drain"))
@@ -2519,6 +2552,8 @@ int main(int argc, char **argv) {
         test_txn_store();
     else if (!strcmp(argv[1], "txn_store_fault"))
         test_txn_store_fault();
+    else if (!strcmp(argv[1], "txn_transparent_layout"))
+        test_txn_transparent_layout();
     else if (!strcmp(argv[1], "txn_store_bootstrap"))
         test_txn_store_bootstrap();
     else if (!strcmp(argv[1], "directory256"))

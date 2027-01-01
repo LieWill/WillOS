@@ -38,6 +38,7 @@ will_wcode_wcp_t *will_wcode_wcp_create(will_wcp_t *, const will_wcode_wcp_confi
 void will_wcode_wcp_bind_rpc(will_wcode_wcp_t *, will_wcp_rpc_t *);
 will_status_t will_wcode_wcp_stop(will_wcode_wcp_t *);
 void will_wcode_wcp_destroy(will_wcode_wcp_t *);
+size_t will_wcode_wcp_reply_size(void *, uint8_t, uint64_t, uint32_t, const uint8_t *, size_t);
 will_wcp_rpc_result_t will_wcode_wcp_provide(void *, will_wcp_type_t, uint8_t,
     uint64_t, uint32_t, const uint8_t *, size_t, uint8_t *, size_t, size_t *);
 will_wcp_status_t will_wcode_wcp_get(will_wcode_wcp_t *, will_code_unit_id_t,
@@ -58,6 +59,12 @@ will_status_t will_wcode_wcp_page_pull(void *, const will_code_page_t *,
  * ownership until the same task calls finish exactly once, including abort
  * paths. Begin waits for an owner submission and flush opportunity, not for
  * completion. Finish drains cancellation/timeout before returning. */
+/* Owner plans and chains bounded requests; caller sleeps once and may
+ * release destination only after this returns (including cancellation). */
+will_status_t will_wcode_wcp_page_pull_whole(void *, const will_code_page_t *,
+                                           void *, unsigned length);
+will_status_t will_wcode_wcp_page_pull_whole_batched(void *, const will_code_page_t *,
+                                                   void *, unsigned length,unsigned batch);
 will_status_t will_wcode_wcp_page_begin(void *, const will_code_page_t *,
                                       unsigned offset, void *, unsigned length);
 will_status_t will_wcode_wcp_page_finish(void *);

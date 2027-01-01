@@ -72,16 +72,55 @@ static void test_peer_fast(bool serial) {
     advance(500); assert(r.calls==1&&r.status==WILL_OK);
     for (unsigned i=1;i<=size;++i) assert(will_mem_write(nodes[i].memory,ref,0,&c,1)!=WILL_OK);
 }
+static void test_peer_taken(unsigned mode) {
+    taken_cap_mask=mode==2 ? (1u<<3) : UINT16_MAX;
+    peer_nodes(); will_mem_ref_t ref=peer_object();
+    assert(will_wcp_peer_taken_ack(nodes[2].wcp,3)==(mode!=2));
+    assert(will_wcp_peer_taken_ack(nodes[3].wcp,2)==(mode!=2));
+    if(mode==1) will_wcp_set_taken_ack(nodes[3].wcp,false);
+    if(mode==3) taken_first_busy=true;
+    will_wcp_stats_t src0,target0,src1,target1;
+    will_wcp_stats(nodes[2].wcp,&src0); will_wcp_stats(nodes[3].wcp,&target0);
+    wdsm_result_t r={0};
+    assert(will_mem_acquire(nodes[3].memory,ref,900,wdsm_done,&r)==WILL_OK);
+    advance(400); assert(r.calls==1 && r.status==WILL_OK); check_owner_bytes(3,ref);
+    will_wdsm_peer_stats_t s;
+    assert(will_wdsm_peer_stats(nodes[2].memory,&s)&&!s.frozen);
+    uint8_t b=0; assert(will_mem_write(nodes[2].memory,ref,0,&b,1)!=WILL_OK);
+    will_wcp_stats(nodes[2].wcp,&src1); will_wcp_stats(nodes[3].wcp,&target1);
+    assert(!taken_first_busy);
+    assert(target1.p2p_taken_ack_tx-target0.p2p_taken_ack_tx==(mode==0));
+    if(mode==0) assert(src1.p2p_taken_ack_rx-src0.p2p_taken_ack_rx==1);
+    assert(src1.p2p_implicit_ack_tx-src0.p2p_implicit_ack_tx==1);
+    assert(target1.p2p_implicit_ack_rx-target0.p2p_implicit_ack_rx==1);
+    printf("P2P terminal receipt mode=%u suppress=%llu confirm=%llu\n",mode,
+        (unsigned long long)(target1.p2p_taken_ack_tx-target0.p2p_taken_ack_tx),
+        (unsigned long long)(src1.p2p_taken_ack_rx-src0.p2p_taken_ack_rx));
+}
 static void test_peer_lost_ack(void) {
     peer_nodes(); will_mem_ref_t ref=peer_object(); wdsm_result_t a={0},b={0};
     drop_src=3; drop_forever=WILL_WCP_P2P_TAKEN;
     duplicate_type=WILL_WCP_P2P_TRANSFER;
+    capture_peer_acquire=true;
     assert(will_mem_acquire(nodes[3].memory,ref,700,wdsm_done,&a)==WILL_OK);
     advance(240); assert(a.calls==1 && a.status==WILL_OK); check_owner_bytes(3,ref);
     uint8_t c=0; will_wdsm_peer_stats_t s;
     assert(will_wdsm_peer_stats(nodes[2].memory,&s)&&s.frozen==1);
     assert(will_mem_read(nodes[2].memory,ref,0,&c,1)!=WILL_OK);
     assert(will_mem_write(nodes[2].memory,ref,0,&c,1)!=WILL_OK);
+    /* Model normal late application-level retry of the original ACQUIRE,
+     * with a new WCP sequence but the exact same peer transaction and
+     * request bytes. No extra TRANSFER is needed once WCP accepted the
+     * original page, even though its separate TAKEN remains lost. */
+    assert(acquire_transaction);
+    const will_wcp_options_t again={WILL_WCP_P0,true,acquire_transaction};
+    for (unsigned i=0;i<3;++i) {
+        assert(will_wcp_send(nodes[3].wcp,2,WILL_WCP_P2P_ACQUIRE,acquire_body,
+            sizeof(acquire_body),&again,NULL,NULL,NULL)==WILL_WCP_OK);
+        advance(150);
+    }
+    assert(will_wdsm_peer_stats(nodes[2].memory,&s) && s.frozen==1 &&
+        s.queries>0 && s.data_tx==1);
     /* Give a fourth node the current owner's hint from a previous directory
      * observation only through the actual forwarding protocol (after ACK). */
     isolated=2; advance(1200);
@@ -92,7 +131,40 @@ static void test_peer_lost_ack(void) {
     check_owner_bytes(3,ref);
     isolated=drop_forever=drop_src=0; advance(1300);
     assert(will_wdsm_peer_stats(nodes[2].memory,&s)&&!s.frozen);
+    assert(s.data_tx==1 && s.queries>0); /* receipt recovery never recopy */
     check_owner_bytes(3,ref);
+    printf("P2P lost TAKEN: page_submissions=%llu, queries=%u\n",
+        (unsigned long long)s.data_tx,s.queries);
+}
+static void test_peer_query_retry(void) {
+    peer_nodes(); will_mem_ref_t ref=peer_object(); wdsm_result_t a={0};
+    will_wdsm_peer_stats_t s={0};
+    /* Lose all original WCP data fragments until the first source business
+     * status query. Requester's ordinary ACQUIRE retries must not trigger
+     * a second full snapshot before that query is issued. */
+    drop_src=2; drop_forever=WILL_WCP_P2P_TRANSFER;
+    assert(will_mem_acquire(nodes[3].memory,ref,12000,wdsm_done,&a)==WILL_OK);
+    for (unsigned i=0;i<6000&&!s.queries;++i) {
+        advance(1);
+        assert(will_wdsm_peer_stats(nodes[2].memory,&s));
+        assert(s.data_tx<=1);
+    }
+    assert(!a.calls && s.frozen==1 && s.data_tx==1 && s.queries==1);
+    uint8_t b=0;
+    assert(will_mem_read(nodes[2].memory,ref,0,&b,1)!=WILL_OK);
+    assert(will_mem_write(nodes[2].memory,ref,0,&b,1)!=WILL_OK);
+    assert(will_mem_read(nodes[3].memory,ref,0,&b,1)!=WILL_OK);
+    drop_src=drop_forever=0;
+    /* A matching live wait responds to query with a renewed ACQUIRE, and
+     * only then may an uncertain source submit the same frozen bytes. */
+    for (unsigned i=0;i<6000&&!a.calls;++i) advance(1);
+    assert(a.calls==1 && a.status==WILL_OK); check_owner_bytes(3,ref);
+    advance(1000);
+    assert(will_mem_write(nodes[2].memory,ref,0,&b,1)!=WILL_OK);
+    assert(will_wdsm_peer_stats(nodes[2].memory,&s)&&!s.frozen);
+    assert(s.data_tx==2 && s.queries>=1 && s.taken==1);
+    printf("P2P failed delivery: page_submissions=%llu, queries=%u, finalized=%llu\n",
+        (unsigned long long)s.data_tx,s.queries,(unsigned long long)s.taken);
 }
 static void test_peer_offline(void) {
     peer_nodes(); will_mem_ref_t ref=peer_object(); uint8_t c=33,d=0;
@@ -226,6 +298,85 @@ static void test_peer_bench(bool peer) {
 
 
 #include "willos/runtime/access.h"
+/* Same-peer transfers on a single serialized synthetic medium, not RF.
+ * Compare width 1/2/4 and optional fourth descriptor with identical pages.
+ * Distinct per-page payload proves callback/ref pairing in both directions. */
+typedef struct { wdsm_result_t result; uint64_t completed; } pipeline_result_t;
+static void pipeline_done(will_status_t status,will_page_id_t page,void *ctx) {
+    pipeline_result_t *r=ctx; wdsm_done(status,page,&r->result); r->completed=now;
+}
+static void test_peer_pipeline(bool candidate,unsigned width,bool fault) {
+    peer_nodes();
+    will_mem_ref_t refs[4]; uint8_t bytes[4096],got[4096];
+    for (unsigned i=0;i<4;++i) {
+        refs[i]=peer_object();
+        for(unsigned k=0;k<sizeof bytes;++k)bytes[k]=(uint8_t)(i*31+k*13);
+        assert(will_mem_write(nodes[2].memory,refs[i],0,bytes,sizeof bytes)==WILL_OK);
+    }
+    assert(will_mem_peer_pipeline(nodes[2].memory,candidate));
+    assert(will_mem_peer_pipeline(nodes[3].memory,candidate));
+    serial_model=true;
+    uint64_t start=now,frames=air_frames;
+    if (fault) {
+        assert(will_mem_peer_lock(nodes[2].memory,refs[0],true)==WILL_OK);
+        drop_src=3; drop_forever=WILL_WCP_P2P_TAKEN;
+    }
+    pipeline_result_t r[4]={0};
+    unsigned next=0,complete=0,peak=0;
+    for(unsigned tick=0;tick<3000;++tick) {
+        unsigned active=next-complete;
+        while(next<4 && active<width) {
+            will_status_t st=will_mem_acquire(nodes[3].memory,refs[next],2400,pipeline_done,r+next);
+            if (st==WILL_ERR_BUSY) break;
+            assert(st==WILL_OK);
+            ++next;++active;
+        }
+        if (active>peak)peak=active;
+        if (tick==0) {
+            pipeline_result_t dupe={0};
+            assert(next==(width==4&&!candidate?3:width));
+            assert(will_mem_acquire(nodes[3].memory,refs[0],2400,pipeline_done,&dupe)==WILL_ERR_BUSY);
+            will_mem_ref_t stale=refs[0]; ++stale.generation;
+            assert(will_mem_acquire(nodes[3].memory,stale,2400,pipeline_done,&dupe)==WILL_ERR_STALE);
+            assert(!will_mem_peer_pipeline(nodes[3].memory,!candidate));
+        }
+        if (fault && tick==250) {
+            will_wdsm_peer_stats_t s; uint8_t c=17;
+            assert(will_wdsm_peer_stats(nodes[2].memory,&s) && s.frozen>=1);
+            assert(!r[0].result.calls);
+            for(unsigned i=0;i<4;++i)assert(will_mem_write(nodes[2].memory,refs[i],0,&c,1)!=WILL_OK);
+            drop_src=drop_forever=0;
+            assert(will_mem_peer_lock(nodes[2].memory,refs[0],false)==WILL_OK);
+        }
+        advance(1);
+        complete=0;
+        for(unsigned i=0;i<4;++i) {
+            assert(r[i].result.calls<=1);
+            complete+=r[i].result.calls;
+        }
+        if(complete==4)break;
+    }
+    assert(complete==4);
+    for(unsigned i=0;i<4;++i){
+        assert(r[i].result.status==WILL_OK);
+        assert(will_mem_read(nodes[3].memory,refs[i],0,got,sizeof got)==WILL_OK);
+        for(unsigned k=0;k<sizeof got;++k)assert(got[k]==(uint8_t)(i*31+k*13));
+        uint8_t c=0;
+        assert(will_mem_write(nodes[2].memory,refs[i],0,&c,1)!=WILL_OK);
+    }
+    will_wdsm_peer_stats_t target,source;
+    assert(will_wdsm_peer_stats(nodes[3].memory,&target));
+    assert(will_wdsm_peer_stats(nodes[2].memory,&source));
+    printf("peer_pipeline,candidate=%u,width=%u,fault=%u,peak=%u,elapsed=%llu,frames=%llu,early_stage=%u,credit_promote=%u\n",
+        candidate,width,fault,peak,(unsigned long long)(now-start),(unsigned long long)(air_frames-frames),
+        target.pipeline_early_stages,source.pipeline_credit_promotions);
+    if(candidate)assert(target.pipeline_early_stages==4);
+    else assert(!target.pipeline_early_stages && !source.pipeline_credit_promotions);
+    advance(1800);
+    assert(will_wdsm_peer_stats(nodes[2].memory,&source)&&!source.frozen);
+    assert(will_wdsm_peer_stats(nodes[3].memory,&target)&&!target.waiting);
+    assert(will_mem_peer_pipeline(nodes[3].memory,!candidate));
+}
 static void test_peer_runtime(void) {
     master=1; size=4; wide=true;
     will_wdsm_memory_t *mem[5]={0};

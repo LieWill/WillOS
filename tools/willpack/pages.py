@@ -1,6 +1,7 @@
 """Link named RV32 groups into deterministic, immutable XIP pages."""
 import argparse
 import hashlib
+import struct
 import json
 from pathlib import Path
 import subprocess
@@ -14,8 +15,9 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
+def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False, footer_production=False):
     require(page_size in (16384, 65536), "unsupported MMU page size")
+    footer = footer or footer_production
     require(not footer or page_size == 16384, "Footer only supports 16KiB hardware pages")
     BASE, PAGE = (0x42780000, 16384) if page_size == 16384 else (0x43E00000, 65536)
     dest.mkdir(parents=True, exist_ok=True)
@@ -115,6 +117,7 @@ def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
         symbols = {r[0]: int(r[2], 16) for r in map(str.split, tool("nm", "-Pg", "pages.elf").splitlines())}
         entries = {}
         functions = []
+        entry_records = []
         for fid, (uid, name, version) in exports.items():
             pc = symbols[name]
             n = pages[uid]
@@ -122,11 +125,14 @@ def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
             require(old["entries"].get(fid, pc) == pc, "public address moved " + name)
             entries[fid] = pc
             functions.append(f"{{{fid},{n+1},{pc%PAGE},{version}}}")
+            if footer_production:
+                entry_records.append((int(fid),n+1,pc%PAGE,version))
         lines = ['#include "willos/wcode/pages.h"', f'_Static_assert(WILL_CODE_SIZE == {PAGE} && WILL_CODE_BASE == {BASE:#x}, "packed manifest geometry must match the target firmware");', 'static const will_code_page_t pages[] = {']
         def array(b):
             return "{" + ",".join(map(str, b)) + "}"
         provider_pages = []
         catalog_units = {}
+        footer_records = []
         for manifest_i, (n, members) in enumerate(sorted(slots.items())):
             tool("objcopy", "-O", "binary", "-j", f".p{n}", "pages.elf", "page.bin")
             data = Path(tmp, "page.bin").read_bytes()
@@ -142,6 +148,8 @@ def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
                          ".byte_size=%d,.sha256=%s},%s}," %
                          (n+1,provider,version,BASE+n*PAGE,len(data),array(digest),array(layout)))
             catalog_units[n] = (provider, version, len(data), hashlib.sha256(data).digest())
+            if footer_production:
+                footer_records.append((n+1,provider,1,version,BASE+n*PAGE,len(data),digest,layout))
             (stage / f"page-{n+1}.bin").write_bytes(data)
             if provider_c == provider:
                 provider_pages.append((n+1,manifest_i,len(data),data))
@@ -163,6 +171,15 @@ def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
             for k,line in enumerate(lines):
                 if line.startswith("{{.id="):
                     lines[k]=line.replace(".byte_size=", ".build_id="+array(generation)+",.byte_size=",1)
+        if footer_production:
+            canonical = b"WILLOS-FOOTER-MANIFEST-3\0" + struct.pack("<II",len(slots),len(entries))
+            for pid,provider,abi,version,va,length,digest,layout in footer_records:
+                canonical += struct.pack("<6I",pid,provider,abi,version,va,length) + generation + digest + layout
+            for e in entry_records:
+                canonical += struct.pack("<4I",*e)
+            identity=hashlib.sha256(canonical).digest()
+            lines.append("const will_code_footer_manifest_t will_footer_manifest = "
+                         "{.manifest=&will_pages,.format=WILL_CODE_MANIFEST_FOOTER_V3,.sha256=%s};" % array(identity))
         lines.append("static const will_code_unit_t packed_units[] = {")
         for n, (provider, version, length, digest) in sorted(catalog_units.items()):
             lines.append("{.id=%d,.provider=%d,.abi=1,.version=%d,.logical_address=%d,"
@@ -200,6 +217,8 @@ def build(source, dest, prefix, page_size=16384, provider_c=None, footer=False):
                 'extern const unsigned will_provider_image_count;\n'
                 'will_status_t will_provider_register_local(will_code_space_t *, will_node_id_t);\n'
             )
+            if footer_production:
+                header += 'extern const will_code_footer_manifest_t will_footer_manifest;\n'
             (stage / header_name).write_text(header)
             artifacts.append(header_name)
             provider_lines = [
@@ -241,5 +260,6 @@ if __name__ == "__main__":
     parser.add_argument("--page-size", type=int, choices=(16384,65536), default=16384)
     parser.add_argument("--provider-c", type=int, choices=range(1,9), help="Generate aligned immutable XIP sources for this provider")
     parser.add_argument("--footer",action="store_true",help="Reserve the 128-byte footer and four-byte guard; bind build generation")
+    parser.add_argument("--footer-production",action="store_true",help="Emit production Footer v3 whole-manifest wrapper (implies --footer)")
     args = parser.parse_args()
-    build(args.manifest,args.dest,args.prefix,args.page_size,args.provider_c,args.footer)
+    build(args.manifest,args.dest,args.prefix,args.page_size,args.provider_c,args.footer,args.footer_production)

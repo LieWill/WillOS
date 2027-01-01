@@ -9,7 +9,7 @@
 typedef struct {
     will_dthread_handle_t handle;
     will_dthread_outcome_t saved;
-    bool accepted, joined, released;
+    bool accepted, joined, released, terminal_cached;
 } will_pthread_t;
 /* Epoch zero resolves the first live, synchronized boot on the owner task.
  * A known nonzero epoch can also be prepared while its peer is disconnected. */
@@ -29,8 +29,9 @@ will_status_t will_pthread_join(will_runtime_t *, will_pthread_t *,
                                 uint32_t timeout_ms);
 will_status_t will_pthread_cancel(will_runtime_t *, will_pthread_t *,
                                   uint32_t timeout_ms);
-/* A successful join automatically tries remote cleanup. If released is false
- * (e.g. lost ACK), call release again. A successful release permits resetting
- * the application handle to {0} and reusing it. */
+/* A successful join posts bounded best-effort cleanup without waiting for
+ * the FORGET RPC. Only an explicit successful release confirms cleanup in the
+ * application handle; it is safe to retry an already performed FORGET.
+ * A successful release permits resetting the handle to {0} and reusing it. */
 will_status_t will_pthread_release(will_runtime_t *, will_pthread_t *,
                                    uint32_t timeout_ms);

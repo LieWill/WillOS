@@ -5,7 +5,9 @@
 #include "willos/wcode/wcp_adapter.h"
 #include "willos/wdsm/memory.h"
 
+
 typedef struct will_runtime will_runtime_t;
+typedef struct will_dsync will_dsync_t;
 typedef will_rpc_apply_entry_t will_apply_entry_t;
 typedef struct {
     will_mem_ref_t ref;
@@ -58,12 +60,16 @@ typedef struct {
     size_t image_count;
     const will_apply_entry_t *methods;
     size_t method_count;
-    bool peer_pages; /* Opt-in ordinary 4KiB pool, whole-group deployment. */
+    bool peer_pages; /* Opt-in 4KiB P2P pool, whole-group deployment. */
+    bool transparent_peer_pages; /* true additionally selects distinct same-VA guarded layout */
     bool quorum; /* Opt in to healthy-majority readiness. */
+    bool scan_all_deadlines; /* Benchmark baseline only; default skips redundant owner scans. */
     will_wcode_page_observer_t code_observed;
     void *code_observer_ctx;
     const will_dthread_registry_t *offload; /* optional, immutable, v2 only */
     will_dthread_completion_v2_t completed_v2; /* shares completion_ctx */
+    const will_code_footer_manifest_t *footer_manifest; /* optional dedicated Footer pack */
+    bool enable_sync; /* authenticated, explicit-generation distributed sync */
 } will_runtime_config_t;
 
 /* Open and drive from one service task. The config is copied for startup.
@@ -91,8 +97,18 @@ typedef struct {
  * use this gate. Check again before each background unit. */
 bool will_runtime_background_sample(const will_runtime_t *,
                                      will_runtime_background_t *);
+enum {
+    WILL_RUNTIME_SERVICE_TXN, WILL_RUNTIME_SERVICE_ADDRESS, WILL_RUNTIME_SERVICE_MEMORY,
+    WILL_RUNTIME_SERVICE_RPC, WILL_RUNTIME_SERVICE_THREADS, WILL_RUNTIME_SERVICE_CODE,
+    WILL_RUNTIME_SERVICE_ACTIONS, WILL_RUNTIME_SERVICE_COUNT
+};
 typedef struct {
     uint64_t calls, last_update_ms, max_gap_ms;
+    uint64_t transport_dirty_updates, explicit_dirty_updates, idle_updates;
+    uint64_t prepare_wait_calls, deadline_cached_updates;
+    uint64_t service_polls[WILL_RUNTIME_SERVICE_COUNT];
+    uint64_t deadline_scans[WILL_RUNTIME_SERVICE_COUNT];
+    uint64_t deadline_skips[WILL_RUNTIME_SERVICE_COUNT];
 } will_runtime_owner_stats_t;
 /* Owner only; gaps include intentional idle sleeps. */
 void will_runtime_owner_stats(const will_runtime_t *, will_runtime_owner_stats_t *);
@@ -116,11 +132,18 @@ will_status_t will_runtime_post(will_runtime_t *, will_runtime_action_t, void *)
 bool will_runtime_application_task(const will_runtime_t *);
 /* Owner-only typed offload service, borrowed. NULL if not configured. */
 will_offload_t *will_runtime_offload(will_runtime_t *);
+/* Borrowed sync adapter, owner-only. Configure objects explicitly, not at boot
+ * from a static generation left over from a prior authority with live holders. */
+will_dsync_t *will_runtime_sync(will_runtime_t *);
 /* Blocking loader adapter. Call from a worker while the owner services requests.
  * Close unblocks the worker with WILL_ERR_CANCELLED for a pending pull. */
 #ifdef ESP_PLATFORM
 will_status_t will_runtime_page_pull(void *, const will_code_page_t *, unsigned,
                                      void *, unsigned);
+will_status_t will_runtime_page_pull_whole(void *, const will_code_page_t *,
+                                           void *, unsigned);
+will_status_t will_runtime_page_pull_whole_batched(void *, const will_code_page_t *,
+                                                   void *, unsigned length,unsigned batch);
 /* Optional pipeline adapter. Only the loader task may begin and finish. */
 extern const will_code_pull_async_t will_runtime_page_pull_async;
 #ifdef CONFIG_WILL_CODE_FAULT

@@ -2,21 +2,21 @@
 #include <inttypes.h>
 #include <stdio.h>
 
-bool will_telemetry_sample(const will_runtime_t *runtime, will_telemetry_snapshot_t *out) {
+static bool sample(const will_runtime_t *runtime, will_telemetry_snapshot_t *out,
+                   will_wcp_stats_t *net) {
     if (!runtime || !out || !will_runtime_transport(runtime))
         return false;
-    will_wcp_stats_t net = {0};
     will_wcp_rpc_stats_t rpc = {0};
     will_wdsm_stats_t memory = {0};
     will_txn_t *txn = will_runtime_txn(runtime);
-    will_wcp_stats(will_runtime_transport(runtime), &net);
+    will_wcp_stats(will_runtime_transport(runtime), net);
     if (will_runtime_rpc(runtime))
         will_wcp_rpc_stats(will_runtime_rpc(runtime), &rpc);
     if (will_runtime_memory(runtime))
         will_wdsm_stats(will_runtime_memory(runtime), &memory);
     *out = (will_telemetry_snapshot_t){
-        .tx_frames = net.tx_frames, .retries = net.retries,
-        .retry_ppm = net.tx_frames ? net.retries * 1000000 / net.tx_frames : 0,
+        .tx_frames = net->tx_frames, .retries = net->retries,
+        .retry_ppm = net->tx_frames ? net->retries * 1000000 / net->tx_frames : 0,
         .rpc_ok = rpc.ok, .rpc_failed = rpc.failed, .rpc_timed_out = rpc.timed_out,
         .migrations = memory.migration_count, .max_migration_ms = memory.max_migration_ms,
         .scrub_queue_depth = memory.scrub_queue_depth, .poisoned_pages = memory.poisoned_pages,
@@ -28,6 +28,11 @@ bool will_telemetry_sample(const will_runtime_t *runtime, will_telemetry_snapsho
     };
     will_txn_sync_stats(txn, &out->views);
     return true;
+}
+
+bool will_telemetry_sample(const will_runtime_t *runtime, will_telemetry_snapshot_t *out) {
+    will_wcp_stats_t net = {0};
+    return sample(runtime, out, &net);
 }
 
 int will_telemetry_csv(char *buffer, size_t capacity, uint64_t now_ms,
@@ -50,9 +55,8 @@ int will_telemetry_csv(char *buffer, size_t capacity, uint64_t now_ms,
 }
 
 bool will_telemetry_sample_extended(const will_runtime_t *runtime, will_telemetry_extended_t *out) {
-    if (!out || !will_telemetry_sample(runtime, &out->base)) return false;
+    if (!out || !sample(runtime, &out->base, &out->net)) return false;
     will_wcp_t *net = will_runtime_transport(runtime);
-    will_wcp_stats(net, &out->net);
     will_runtime_owner_stats(runtime, &out->owner);
     out->owner_time_ms = will_wcp_now_ms(net);
     out->state = will_runtime_state(runtime);

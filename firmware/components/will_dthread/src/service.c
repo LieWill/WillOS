@@ -37,6 +37,7 @@ struct will_dthread_service {
     unsigned priority;
     bool closing;
     uint64_t next_poll;
+    uint32_t completion_epoch;
     client_t clients[WILL_WCP_MAX_NODES + 1];
     job_t jobs[WILL_SCHED_MAX_TASKS];
 };
@@ -144,8 +145,11 @@ static void notify_completion(will_dthread_service_t *service, job_t *job) {
 }
 
 void will_dthread_service_poll(will_dthread_service_t *service, uint64_t now) {
-    if (!service || (!service->closing && now < service->next_poll))
-        return;
+    if (!service) return;
+    uint32_t completion = will_sched_completion_epoch(service->scheduler);
+    if (!service->closing && now < service->next_poll &&
+        completion == service->completion_epoch) return;
+    service->completion_epoch = completion;
     service->next_poll = now + COMPLETION_INTERVAL_MS;
     const will_member_view_t *view = will_txn_view(service->txn);
     const bool ready = !service->closing && will_txn_view_ready(service->txn);

@@ -1,0 +1,7 @@
+if(WILL_P2_FOOTER_BENCH)
+    include("${CMAKE_CURRENT_LIST_DIR}/p2_code_bench.cmake")
+endif()
+idf_component_register(SRCS "full.c" ${P2_CODE_SRCS} EMBED_FILES ${P2_CODE_EMBED} INCLUDE_DIRS "." REQUIRES will_runtime will_mm will_net will_wdsm will_wcode esp_timer esp_hw_support app_update esp_app_format)
+if(WILL_P2_FOOTER_BENCH)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE WILL_P2_FOOTER_BENCH=1)
+endif()

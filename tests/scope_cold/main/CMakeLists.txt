@@ -1,0 +1,8 @@
+if(NOT DEFINED P2_CODE_PACK AND DEFINED ENV{P2_CODE_PACK})
+ set(P2_CODE_PACK "$ENV{P2_CODE_PACK}")
+endif()
+if(NOT DEFINED P2_CODE_PACK)
+ message(FATAL_ERROR "Generate the exact P2 pack from tests/transparent_full/p2_pack/build.sh")
+endif()
+set(PACK "${P2_CODE_PACK}")
+idf_component_register(SRCS "scope.c" "${PACK}/pages.c" EMBED_FILES "${PACK}/page-1.bin" "${PACK}/page-2.bin" INCLUDE_DIRS "." REQUIRES will_runtime will_net will_wcode esp_timer esp_hw_support esp_psram esp_mm spi_flash)

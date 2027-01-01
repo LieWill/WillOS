@@ -1,3 +1,4 @@
+#include "willos/short_trace.h"
 #include "esp_event.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -23,6 +24,9 @@ typedef struct {
     uint8_t source[6];
     uint16_t length;
     uint32_t queued_us;
+#ifdef WILL_SHORT_TRACE
+    uint32_t entered_us;
+#endif
     uint8_t data[WILL_WCP_MAX_FRAME];
 } rx_item_t;
 static struct {
@@ -34,7 +38,13 @@ static struct {
     unsigned window_wait_limit;
     rx_item_t *pool;
     unsigned callbacks;
-    will_wcp_espnow_config_t config;
+    /* Paired peers and PMK belong to the driver's initialization input;
+     * retain only the fields consulted after open. */
+    struct {
+        esp_now_rate_config_t rate;
+        uint8_t channel;
+        bool custom_rate, secure;
+    } config;
     will_net_profile_t profile;
     will_wcp_espnow_phy_policy_t phy_policy;
     /* Owner-established only by fresh data submissions; aggregate MAC
@@ -92,6 +102,9 @@ static void notify_owner(bool packet_queued) {
 
 static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
                        int length) {
+#ifdef WILL_SHORT_TRACE
+    uint32_t entered=will_st_time();
+#endif
     if (!info || !info->src_addr || !info->des_addr || !data || length <= 0 ||
         length > WILL_WCP_MAX_FRAME)
         return;
@@ -129,6 +142,9 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
             rx_item_t *item = &backend.pool[index];
             memcpy(item->source, info->src_addr, 6);
             item->length = length;
+#ifdef WILL_SHORT_TRACE
+            item->entered_us=entered;
+#endif
             item->queued_us = (uint32_t)esp_timer_get_time();
             memcpy(item->data, data, length);
             if (xQueueSend(backend.rx, &index, 0) != pdTRUE) {
@@ -159,6 +175,22 @@ static void send_cb(const esp_now_send_info_t *info,
     portENTER_CRITICAL(&state_lock);
     if (backend.active && backend.pending) {
         const int64_t now = esp_timer_get_time();
+        WSTAT(WST_TXCB,0,backend.pending,status,(uint32_t)now);
+#ifdef WILL_SHORT_TRACE
+        /* Optional SDK hint. The callback may not expose an original payload.
+         * Never assume FIFO. Corroborate an observed compact header offline
+         * with an actual live submission/peer/type/seq/transaction. */
+        if(info && info->data && info->data_len>=12){
+            const uint8_t*d=info->data;
+            for(unsigned i=0;i+12<=info->data_len && i<120;i++){
+                if(d[i]!=WILL_WCP_SHORT || !(d[i+2]&WILL_WCP_AUTH))continue;
+                unsigned typ=d[i+1];
+                if(typ!=WILL_WCP_MEM_FETCH && typ!=WILL_WCP_MEM_FETCH_RESULT && typ!=WILL_WCP_ECHO && typ!=WILL_WCP_ECHO_REPLY) continue;
+                if(d[i+3]!=0x12 && d[i+3]!=0x21)continue;
+                WSTAT(WST_CB_FRAME,typ,will_wcp_read_le(d+i+8,4),will_wcp_read_le(d+i+4,4),(uint32_t)now);break;
+            }
+        }
+#endif
         if (backend.inflight_us && now >= backend.inflight_us) {
             uint64_t gap = (uint64_t)(now - backend.inflight_us);
             ++backend.diag.callback_gap_samples;
@@ -356,7 +388,10 @@ static will_wcp_status_t open_backend(void *ctx, size_t *limit) {
         return WILL_WCP_INVALID;
     if (!will_net_profile_resolve(&config->profile, &backend.profile))
         return WILL_WCP_INVALID;
-    backend.config = *config;
+    backend.config.rate = config->rate;
+    backend.config.channel = config->channel;
+    backend.config.custom_rate = config->custom_rate;
+    backend.config.secure = config->secure;
     backend.phy_policy = config->phy_policy;
     memset(backend.last_data_us, 0, sizeof(backend.last_data_us));
     uint8_t depth = backend.profile.rx_depth;
@@ -612,8 +647,10 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
         cls == PHY_DATA && plane.phy == backend.profile.data.phy)
         backend.last_data_us[header.dst] = now ? now : 1;
     portEXIT_CRITICAL(&state_lock);
+    WST(WST_SUBMIT,header.type,header.transaction,header.sequence);
     esp_err_t err = esp_now_send(mac, data, len);
     if (err != ESP_OK) {
+        WST(WST_REJECT,header.type,header.transaction,header.sequence);
         portENTER_CRITICAL(&state_lock);
         if (!--backend.pending) {
             backend.inflight_us = 0;
@@ -855,6 +892,13 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
             backend.diag.rx_queue_us_total += queued;
             if (queued > backend.diag.rx_queue_us_max) backend.diag.rx_queue_us_max = queued;
             portEXIT_CRITICAL(&state_lock);
+#ifdef WILL_SHORT_TRACE
+            will_wcp_header_t wh; size_t hdr;
+            if(will_wcp_inspect(rx->data,rx->length,&wh,&hdr)){
+              WSTAT(WST_RX,wh.type,wh.transaction,wh.sequence,rx->entered_us);
+              WSTAT(WST_DISPATCH,wh.type,wh.transaction,wh.sequence,(uint32_t)dispatch_us);
+            }
+#endif
             will_wcp_receive_observed(wcp,rx->source,rx->data,rx->length,
                                       dispatch_us-queued,dispatch_us);
             xQueueSend(backend.free_slots, &index, 0);
@@ -891,10 +935,18 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
     portEXIT_CRITICAL(&state_lock);
     will_wcp_link_stats(wcp, ok, failed, dropped);
     if (!backend.fault) {
+#ifdef WILL_SHORT_TRACE
+        int early=will_st_take_short();
+        if(early){net_refresh_tx(wcp); WST(WST_EARLY,0,0,1); net_flush_budget(wcp,1);}
+#endif
         if (tick)
             tick(wcp, now, ctx);
         net_refresh_tx(wcp);
+#ifdef WILL_SHORT_TRACE
+        net_flush_budget(wcp,early?7:8); /* normal ordering, same total budget */
+#else
         will_wcp_flush(wcp);
+#endif
     }
     return !backend.fault;
 }

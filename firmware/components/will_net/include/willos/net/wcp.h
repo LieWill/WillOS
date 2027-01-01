@@ -73,6 +73,8 @@ typedef struct {
     /* Opt-in; authenticated compact peers negotiate support at JOIN.
      * At most 2ms hold for a newly accepted CODE_DATA terminal ACK. */
     bool piggyback;
+    /* Optional negotiated P2P terminal receipt ACK; zero keeps explicit ACK. */
+    bool p2p_taken_ack;
     size_t peer_count;
     will_wcp_peer_t peers[WILL_WCP_MAX_NODES - 1];
     will_wcp_transport_t transport;
@@ -92,6 +94,12 @@ typedef struct {
     uint64_t tx_frames, rx_frames, tx_bytes, rx_bytes, invalid, auth_failed,
         duplicates;
     uint64_t fast_retries, compact_tx, compact_rx, windows_merged, acks_merged, fragment_acks;
+    /* P2P-only: suppressed request ACK at responder; matching reply
+     * completed outstanding ACQUIRE at requester. Retransmits don't recount. */
+    uint64_t p2p_implicit_ack_tx, p2p_implicit_ack_rx;
+    /* Fresh terminal ACK suppressed after submitted receipt; actual pending
+     * matching TRANSFER completed at source via received receipt. */
+    uint64_t p2p_taken_ack_tx, p2p_taken_ack_rx;
     /* Newly attached queue entries, retransmitted attachments, validated RX,
      * and held entries ultimately sent independently. Each new attachment
      * replaces one queued control frame (possibly already an ACK batch). */
@@ -191,6 +199,24 @@ will_wcp_send_prefixed_until(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
  * compact typed RPC/fetch replies. Typed initiators must not reuse request
  * transaction IDs within the same peer/boot session. */
 void will_wcp_response_queued(will_wcp_t *);
+/* Same authenticated compact session negotiated immediate P2P reply ACK. */
+bool will_wcp_peer_p2p_ack(const will_wcp_t *, uint8_t peer);
+/* Owner-only local receive policy. Both peers must have enabled the JOIN
+ * capability in their creation config. Toggling policy does not renegotiate. */
+void will_wcp_set_taken_ack(will_wcp_t *, bool enabled);
+bool will_wcp_peer_taken_ack(const will_wcp_t *, uint8_t peer);
+bool will_wcp_taken_ack_enabled(const will_wcp_t *, uint8_t peer);
+/* TRANSFER handler only, after full verification, ownership publication
+ * and successful submission of the matching TAKEN receipt. */
+void will_wcp_taken_submitted(will_wcp_t *);
+/* Only after business validation of an authenticated matching TAKEN.
+ * Retire the exact TRANSFER or TAKEN_QUERY ticket: OK after all fragments
+ * were sent, otherwise CANCELLED (valid receipt of an earlier attempt).
+ * False leaves a non-matching ticket untouched. Completion is synchronous. */
+bool will_wcp_retire_taken(will_wcp_t *, uint32_t ticket,
+    const will_wcp_message_t *receipt);
+/* Owner-only observation; tickets never borrow caller slot storage. */
+bool will_wcp_ticket_pending(const will_wcp_t *, uint32_t ticket);
 /* Complete a request only after validating its matching RPC response. */
 bool will_wcp_confirm(will_wcp_t *, uint32_t ticket);
 bool will_wcp_cancel(will_wcp_t *wcp, uint32_t ticket);

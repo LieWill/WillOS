@@ -5,6 +5,7 @@ void net_lose_peer(will_wcp_t *w, peer_t *p) {
     unsigned id = p->config.id;
     p->status.online = p->status.clock_valid = p->status.piggyback = false;
     p->challenge = 0;
+    p->p2p_ack = p->p2p_taken_ack = false;
     p->cancelled_sequence = 0;
     p->time_sent = 0;
     p->srtt8 = p->variance4 = p->rto = p->status.rto_ms = 0;
@@ -81,6 +82,10 @@ void net_probe(will_wcp_t *w, uint64_t now, uint64_t interval) {
          * cannot show the remote peer that we are alive. */
         uint32_t offer = w->frame_limit > 250 ? 0x57430000u | w->frame_limit : 0;
         if (offer && w->config.secure && w->config.piggyback) offer |= PIGGY_CAP;
+        if (offer && w->config.secure) {
+            offer |= P2P_ACK_CAP;
+            if (w->config.p2p_taken_ack) offer |= P2P_TAKEN_CAP;
+        }
         if (page_online) {
             p->next_probe = now + interval;
         } else if (p->status.online && p->last_activity_tx &&

@@ -22,6 +22,9 @@ typedef struct {
     /* MRU order. Entries name fixed groups, not persistent page owners. */
     uint8_t resident[WILL_POOL_RESIDENT_SEGMENTS];
     will_pool_bitmap_t allocated, valid, mapped, dirty;
+    /* Unpublished mode6 transfer stage whose old contents must not be read
+     * or published until a successful full authenticated overwrite. */
+    will_pool_bitmap_t needs_full;
     uint64_t hits, misses, replacements;
 } will_page_pool_t;
 bool will_page_pool_open(will_page_pool_t *);
@@ -47,6 +50,10 @@ bool will_page_pool_store_staged(will_page_pool_t *,unsigned page,
                                 uint8_t *stage,const void *bytes,size_t count);
 void will_page_pool_close(will_page_pool_t *);
 uint8_t *will_page_pool_reserve(will_page_pool_t *, unsigned page);
+/* P2P receiver only: reserve a denied unpublished full-overwrite stage.
+ * Ordinary/legacy pools retain the zeroed reserve contract.
+ * No pointer dereference or publish until store_staged succeeds. */
+uint8_t *will_page_pool_reserve_full(will_page_pool_t *, unsigned page);
 void will_page_pool_release(will_page_pool_t *, unsigned page, uint8_t *expected);
 void will_page_pool_publish(will_page_pool_t *, unsigned page);
 void will_page_pool_freeze(will_page_pool_t *, unsigned page);
@@ -55,3 +62,10 @@ uint8_t *will_page_pool_access(will_page_pool_t *, unsigned page,
 void will_page_pool_dirty(will_page_pool_t *, unsigned page);
 bool will_page_pool_test(const will_pool_bitmap_t *, unsigned page);
 unsigned will_page_pool_count(const will_pool_bitmap_t *);
+
+bool will_page_pool_guarded_range(const will_page_pool_t *);
+bool will_page_pool_end_scope(will_page_pool_t *);
+
+bool will_page_pool_copy_live(will_page_pool_t *,unsigned page,uint32_t offset,void *private_buffer,size_t n,bool write);
+
+bool will_page_pool_private_buffer(const will_page_pool_t *,const void *,size_t);

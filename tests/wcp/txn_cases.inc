@@ -97,6 +97,50 @@ static void txn_test_change(will_txn_t *leader, uint32_t expected) {
     advance(100);
 }
 
+/* Same logical base/page geometry must not make two backend identities
+ * interchangeable. Exercise real member layout admission and the durable
+ * loader; rejection must not touch either saved directory. */
+static void test_txn_transparent_layout(void) {
+    static txn_test_store_t old_store,new_store;
+    size=master=2;wide=true;
+    txn_test_store_t *stores[]={&old_store,&new_store};
+    const uint64_t base=UINT64_C(0x42100000);
+    for(unsigned i=0;i<2;++i){
+        txn_test_record_t *r=txn_test_record(stores[i],"directory",true);
+        strcpy(r->key,"directory");
+        r->size=WILL_MEMBER_LAYOUT_BYTES+WILL_TXN_STORE_SIZE;
+        r->data[1]=(uint8_t)(6+i);
+        will_wcp_write_le(r->data+2,WILL_TXN_RESOURCES,2);
+        will_wcp_write_le(r->data+4,base,8);
+        will_wcp_write_le(r->data+12,4096,4);
+        will_txn_t *t=txn_test_create(master,1+i,stores[i]);
+        assert(i?will_txn_enable_transparent_peer_pages(t):will_txn_enable_peer_pages(t));
+        assert(will_txn_peer_pages(t) && will_txn_transparent_peer_pages(t)==(i!=0));
+        assert(will_txn_bind_layout(t,nodes[master].wcp,base,4096));
+        assert(!will_txn_enable_transparent_peer_pages(t));
+        assert(!stores[i]->commits);
+    }
+    for(unsigned i=0;i<2;++i){
+        txn_test_record_t before=*txn_test_record(stores[i],"directory",false);
+        will_txn_t *t=txn_test_create(master,3+i,stores[i]);
+        assert(i?will_txn_enable_peer_pages(t):will_txn_enable_transparent_peer_pages(t));
+        assert(!will_txn_bind_layout(t,nodes[master].wcp,base,4096));
+        assert(will_txn_storage_failed(t)&&!will_txn_ready(t));
+        assert(!stores[i]->commits);
+        assert(!memcmp(&before,txn_test_record(stores[i],"directory",false),sizeof before));
+    }
+    will_txn_t *old=txn_test_create(1,5,NULL),*fresh=txn_test_create(master,5,NULL);
+    assert(will_txn_enable_peer_pages(old) && will_txn_enable_transparent_peer_pages(fresh));
+    assert(will_txn_bind_layout(old,nodes[1].wcp,base,4096));
+    assert(will_txn_bind_layout(fresh,nodes[master].wcp,base,4096));
+    advance(1200);
+    assert(!will_txn_ready(old)&&!will_txn_ready(fresh));
+    old=txn_test_create(1,6,NULL);
+    assert(will_txn_enable_transparent_peer_pages(old));
+    assert(will_txn_bind_layout(old,nodes[1].wcp,base,4096));
+    advance(2000);
+    assert(will_txn_ready(old)&&will_txn_ready(fresh));
+}
 static void test_txn_store(void) {
     static txn_test_store_t store;
     size = master = 2;

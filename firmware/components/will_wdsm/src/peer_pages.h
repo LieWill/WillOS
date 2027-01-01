@@ -1,6 +1,6 @@
 /* Private single-owner state for negotiated, crash-stop P2P custody. */
 #pragma once
-enum { PEER_SLOTS = 3, PEER_RECEIPTS = 6, PEER_H = 32,
+enum { PEER_LEGACY_SLOTS = 3, PEER_SLOTS = 4, PEER_RECEIPTS = 6, PEER_H = 32,
        PEER_PROBE_MS = 250, PEER_TTL_MS = 900, PEER_RETRY_MS = 100, PEER_IDLE_MS = 2000, PEER_JITTER_MS = 200,
        PEER_SUSPECT_MS = 3000, PEER_OFFLINE_MS = 6000 };
 #include "peer_serial.h"
@@ -18,12 +18,19 @@ typedef struct {
     peer_key_t key;
     uint8_t *stage;
     uint64_t deadline, retry, seek_due;
+    uint32_t ticket;
     uint8_t probe_cursor, redirects;
     will_gaddr_done_t done;
     void *ctx;
     bool sent;
 } peer_wait_t;
-typedef struct { peer_key_t key; uint32_t crc; uint64_t retry; uint8_t attempts; bool crc_ready; } peer_send_t;
+typedef struct {
+    peer_key_t key;
+    uint32_t crc, ticket;
+    uint64_t retry;
+    uint8_t attempts; /* 0 until first successful WCP submission; then capped backoff */
+    bool crc_ready, delivered, query_issued, reacquire_seen;
+} peer_send_t;
 typedef struct { peer_key_t key; uint64_t retry; uint32_t ticket; bool announced; } peer_ack_t;
 typedef struct {
     peer_key_t key;
@@ -38,7 +45,7 @@ typedef struct {
 } peer_evidence_t;
 typedef struct peer_pages {
     uint32_t locks[(WILL_TXN_RESOURCES+31)/32];
-    peer_retire_t retires[PEER_SLOTS];
+    peer_retire_t retires[PEER_LEGACY_SLOTS];
     peer_view_t view;
     uint32_t generation[256];
     uint16_t lap[256]; /* separate anti-ABA witness */
@@ -64,6 +71,8 @@ typedef struct peer_pages {
     uint32_t keep_ticket;
     will_node_mask_t probed;
     bool hint_mismatch;
+    bool pipeline, pipeline_waiting_credit;
+    uint8_t pipeline_cursor;
     uint32_t nonce, term, lease_sequence, observed_sequence;
     uint64_t mismatch_rev, mismatch_digest, repair_after;
     bool mismatch_seen;

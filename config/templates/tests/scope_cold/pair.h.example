@@ -1,0 +1,8 @@
+/* Format reference only. Copy OUTSIDE this repository as pair.h, remove
+ * the error, and replace with independently verified STA MAC identities
+ * and freshly generated random keys. Never publish the resulting header. */
+#error "Supply a private, verified pairing header outside source"
+#define MAC_1 { /* Provider: six bytes */ }
+#define MAC_2 { /* Requester: six bytes */ }
+#define PMK   { /* Sixteen fresh random bytes */ }
+#define LMK   { /* Sixteen independent fresh random bytes */ }

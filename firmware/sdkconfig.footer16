@@ -1,0 +1,11 @@
+# Explicit recovery of the default 16 KiB shared-trap mode after another profile.
+CONFIG_WILL_C61_MMU_16K=y
+CONFIG_WILL_CODE_FAULT=y
+CONFIG_WILL_CODE_TRAP=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="../config/partitions/firmware/partitions-mmu16-footer.csv"
+# CONFIG_WILL_PMA_WINDOW is not set
+# CONFIG_WILL_PMA_BUDDY is not set
+CONFIG_WILL_WCODE_FOOTER_CACHE=y
+CONFIG_WILL_WCODE_FOOTER_LAZY_SCAN=y
+# CONFIG_WILL_WCODE_ASYNC_DMA is not set

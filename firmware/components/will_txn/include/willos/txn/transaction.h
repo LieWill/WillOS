@@ -91,6 +91,10 @@ bool will_txn_set_policy(will_txn_t *, will_member_policy_t);
 /* One-way startup selection. Different custody modes have incompatible VIEW
  * and persistent allocation layouts. Never toggle on a live directory. */
 bool will_txn_enable_peer_pages(will_txn_t *);
+/* Same P2P wire transfers, distinct persistent/member layout identity.
+ * Must be selected before any directory bind or VIEW. */
+bool will_txn_enable_transparent_peer_pages(will_txn_t *);
+bool will_txn_transparent_peer_pages(const will_txn_t *);
 /* Canonical committed allocation anchors, NOT physical token/owner hints.
  * revision=sum(page generations), digest is diagnostic, not authentication. */
 bool will_txn_directory_digest(will_txn_t *,uint64_t *revision,uint64_t *digest);

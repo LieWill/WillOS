@@ -1,3 +1,4 @@
+#include "willos/short_trace.h"
 #include "net_internal.h"
 #ifdef WILL_WCP_EXTERNAL_BULK
 #include "esp_heap_caps.h"
@@ -32,7 +33,8 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
 #endif
     if (!w)
         return NULL;
-    w->config = *c;
+    w->config = net_config_from_public(c);
+    w->taken_ack_enabled = c->p2p_taken_ack;
     w->credit_wait = c->credit_wait;
     if (!w->config.heartbeat_ms)
         w->config.heartbeat_ms = 1000;
@@ -56,7 +58,7 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
             if (!memcmp(p->mac, c->peers[j].mac, 6) ||
                 (c->secure && !memcmp(p->lmk, c->peers[j].lmk, 16)))
                 goto invalid;
-        w->peers[p->id].config = *p;
+        w->peers[p->id].config = net_peer_identity(p);
         w->peers[p->id].status.role = p->role;
         static const uint8_t label[] = "WillOS WCP v1 auth";
         if (c->secure &&
@@ -294,6 +296,11 @@ will_wcp_status_t will_wcp_tx_submit(will_wcp_reservation_t h,
     tx->ctx = ctx;
     if (ticket)
         *ticket = tx->ticket;
+    WST(WST_Q,tx->type,tx->transaction,tx->ticket);
+#ifdef WILL_SHORT_TRACE
+    if(tx->length<=128&&(tx->type==WILL_WCP_MEM_FETCH_RESULT||tx->type==WILL_WCP_ECHO_REPLY||tx->type==WILL_WCP_SYNC_RESULT))
+        will_st_queue_short();
+#endif
     return WILL_WCP_OK;
 }
 
@@ -305,6 +312,63 @@ void will_wcp_tx_release(will_wcp_reservation_t h) {
 
 void will_wcp_response_queued(will_wcp_t *w) {
     w->implicit_ack = true;
+}
+
+bool will_wcp_peer_p2p_ack(const will_wcp_t *w, uint8_t peer) {
+    return w && peer && peer <= WILL_WCP_MAX_NODES && w->config.secure &&
+        w->peers[peer].status.online && w->peers[peer].status.compact && w->peers[peer].p2p_ack;
+}
+
+void will_wcp_set_taken_ack(will_wcp_t *w, bool enabled) {
+    if (w) w->taken_ack_enabled = enabled && w->config.p2p_taken_ack;
+}
+
+bool will_wcp_peer_taken_ack(const will_wcp_t *w, uint8_t peer) {
+    return will_wcp_peer_p2p_ack(w,peer) && w->config.p2p_taken_ack &&
+           w->peers[peer].p2p_taken_ack;
+}
+
+bool will_wcp_taken_ack_enabled(const will_wcp_t *w, uint8_t peer) {
+    return will_wcp_peer_taken_ack(w,peer) && w->taken_ack_enabled;
+}
+
+void will_wcp_taken_submitted(will_wcp_t *w) {
+    if (w) w->taken_submitted = true;
+}
+
+bool will_wcp_retire_taken(will_wcp_t *w, uint32_t ticket,
+                            const will_wcp_message_t *receipt) {
+    if (!w || !w->config.secure || !receipt || receipt->type!=WILL_WCP_P2P_TAKEN ||
+        receipt->length!=WILL_WCP_P2P_KEY_BYTES || !receipt->data ||
+        !ticket || !receipt->peer || receipt->peer>WILL_WCP_MAX_NODES ||
+        !w->peers[receipt->peer].status.online) return false;
+    for (unsigned i=0;i<TX_SLOTS;++i) {
+        tx_t *tx = &w->tx[i];
+        if (tx->ticket!=ticket || tx->dst!=receipt->peer ||
+            tx->transaction!=receipt->transaction || !tx->reliable || tx->reserved) continue;
+        bool transfer=tx->type==WILL_WCP_P2P_TRANSFER &&
+            tx->length==WILL_WCP_P2P_TRANSFER_BYTES && tx->count>1;
+        bool query=tx->type==WILL_WCP_P2P_TAKEN_QUERY &&
+            tx->length==WILL_WCP_P2P_KEY_BYTES && tx->count==1;
+        if ((!transfer&&!query) || memcmp(tx->data,receipt->data,WILL_WCP_P2P_KEY_BYTES)) return false;
+        /* The TAKEN proves custody, not that a later transmission completed:
+         * cancel an exact redundant, partial retransmission rather than
+         * reporting an unsent frame as delivered. */
+        if (tx->sequence && tx->sent==full(tx->count)) {
+            if (transfer && will_wcp_peer_taken_ack(w,receipt->peer))
+                ++w->stats.p2p_taken_ack_rx;
+            net_finish(w,tx,WILL_WCP_OK);
+        } else net_finish(w,tx,WILL_WCP_CANCELLED);
+        return true;
+    }
+    return false;
+}
+
+bool will_wcp_ticket_pending(const will_wcp_t *w, uint32_t ticket) {
+    if (!w || !ticket) return false;
+    for (unsigned i=0;i<TX_SLOTS;++i)
+        if (w->tx[i].dst && w->tx[i].ticket == ticket) return true;
+    return false;
 }
 
 bool will_wcp_confirm(will_wcp_t *w, uint32_t ticket) {

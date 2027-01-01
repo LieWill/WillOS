@@ -1,0 +1,1 @@
+{"abi":1,"units":[{"id":10,"file":"entry.o","provider":1,"version":1,"page":0,"functions":[{"id":100,"symbol":"entry","depends":[{"id":200,"version":1}]},{"id":150,"symbol":"entry_data","depends":[{"id":250,"version":1}]}]},{"id":20,"file":"helper.o","provider":1,"version":1,"page":1,"functions":[{"id":200,"symbol":"helper"},{"id":250,"symbol":"helper_data"}]}]}

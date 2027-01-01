@@ -7,6 +7,11 @@
 uint64_t will_wcp_read_le(const uint8_t *bytes, unsigned width);
 void will_wcp_write_le(uint8_t *bytes, uint64_t value, unsigned width);
 enum { WILL_WCP_SHORT = 0xd6, WILL_WCP_SHORT_HEADER = 12 };
+/* Fixed P2P custody record, followed by CRC32 and one logical 4 KiB
+ * page on TRANSFER, or new node and ownership serial on REDIRECT. */
+enum { WILL_WCP_P2P_KEY_BYTES = 32, WILL_WCP_P2P_PAGE_BYTES = 4096,
+       WILL_WCP_P2P_TRANSFER_BYTES = WILL_WCP_P2P_KEY_BYTES + 4 + WILL_WCP_P2P_PAGE_BYTES,
+       WILL_WCP_P2P_REDIRECT_BYTES = WILL_WCP_P2P_KEY_BYTES + 5 };
 /* Inspect routing metadata only; compact epochs require peer context.
  * Broadcast inspection returns dst=0 and its common header/payload length;
  * individual tags and recipient epochs are verified by WCP. */

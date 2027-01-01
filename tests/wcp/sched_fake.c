@@ -12,14 +12,26 @@ struct will_sched {
     _Atomic(will_local_state_t) state;
     uint32_t result;
     unsigned starts, stack_limit;
+    atomic_uint completion_epoch;
+    void (*wake)(void *);
+    void *wake_ctx;
     bool finish_after_query;
     will_sched_control_t control;
 };
 
 will_sched_t *will_sched_create(void) {
-    return calloc(1, sizeof(will_sched_t));
+    will_sched_t *s = calloc(1, sizeof(*s));
+    if (s) atomic_init(&s->completion_epoch, 0);
+    return s;
 }
 
+void will_sched_set_wake(will_sched_t *s, void (*wake)(void *), void *ctx) {
+    s->wake = wake;
+    s->wake_ctx = ctx;
+}
+uint32_t will_sched_completion_epoch(const will_sched_t *s) {
+    return s ? atomic_load(&s->completion_epoch) : 0;
+}
 will_status_t will_sched_destroy(will_sched_t *scheduler) {
     free(scheduler);
     return WILL_OK;
@@ -35,6 +47,8 @@ void sched_fake_tick(will_sched_t *s) {
             s->result = s->entry(&s->control, s->ctx);
         s->state =
             s->control.cancelled ? WILL_THREAD_CANCELLED : WILL_THREAD_COMPLETE;
+        atomic_fetch_add(&s->completion_epoch, 1);
+        if (s->wake) s->wake(s->wake_ctx);
     }
 }
 

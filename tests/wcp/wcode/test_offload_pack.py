@@ -49,6 +49,7 @@ int main(void) {
         out=work/str(geometry)
         run(sys.executable, str(root/"tools/willpack/pages.py"),str(work/"spec.json"),str(out),
             "--page-size",str(geometry),"--prefix",prefix,"--provider-c","1")
+        assert "will_footer_manifest" not in (out/"provider-1.h").read_text()
         run(cc,"-std=gnu11","-Wall","-Wextra","-Werror",*(["-DWILL_WCODE_MMU16_TEST"] if geometry==16384 else []),
             "-I"+str(components/"will_common/include"),"-I"+str(components/"will_wcode/include"),
             str(components/"will_wcode/src/catalog.c"),str(components/"will_wcode/src/pages.c"),str(components/"will_wcode/src/footer.c"),
@@ -107,3 +108,63 @@ int main(int argc,char**argv) {
     assert excess.returncode and b"Footerguard" in excess.stderr
     bad_geometry=subprocess.run([*pack,str(work/"footer-wrong-page"),"--page-size","65536","--prefix",prefix,"--footer"],capture_output=True)
     assert bad_geometry.returncode and b"Footer only supports 16KiB" in bad_geometry.stderr
+
+    # Opt-in production Footer manifest is hash-bound across the independent
+    # Python packer and C runtime canonical serialization; old --footer
+    # intentionally emits no production wrapper.
+    assert b"will_footer_manifest" not in (out/"pages.c").read_bytes()
+    prod=work/"footer-production-graph"
+    run(sys.executable,str(root/"tools/willpack/pages.py"),str(work/"spec.json"),str(prod),
+        "--page-size","16384","--prefix",prefix,"--footer-production","--provider-c","1")
+    prod_check=work/"footer_prod_check.c"
+    prod_check.write_text(r'''#include "provider-1.h"
+#include <assert.h>
+#include <string.h>
+int main(void) {
+    assert(will_footer_manifest.manifest==&will_pages);
+    assert(will_footer_manifest.format==WILL_CODE_MANIFEST_FOOTER_V3);
+    assert(will_pages.count==2&&will_pages.functions==3);
+    uint8_t digest[32];
+    assert(will_wcode_footer_manifest_valid(&will_footer_manifest));
+    assert(will_wcode_manifest_footer_digest(&will_pages,digest));
+    assert(!memcmp(digest,will_footer_manifest.sha256,32));
+    for(unsigned i=0;i<will_pages.count;i++) {
+        const will_code_unit_t *a=&will_pages.pages[i].unit,*b=&will_pages_catalog.units[i];
+        assert(!memcmp(a->build_id,b->build_id,16));
+        assert(memcmp(a->sha256,b->sha256,32));
+    }
+    will_code_page_t pages[2];will_code_entry_t entries[3];
+    will_code_manifest_t m=will_pages;m.pages=pages;m.entries=entries;
+    will_code_footer_manifest_t altered=will_footer_manifest;altered.manifest=&m;
+    for(unsigned i=0;i<11;i++) {
+        memcpy(pages,will_pages.pages,sizeof pages);memcpy(entries,will_pages.entries,sizeof entries);
+        switch(i) {
+        case 0: pages[0].layout[0]^=1;break;
+        case 1: pages[0].unit.sha256[0]^=1;break;
+        case 2: pages[0].unit.provider=2;break;
+        case 3: pages[0].unit.version++;break;
+        case 4: pages[0].unit.byte_size++;break;
+        case 5: pages[0].unit.logical_address+=2*WILL_CODE_SIZE;break;
+        case 6: for(unsigned j=0;j<2;j++)pages[j].unit.build_id[0]^=1;break;
+        case 7: entries[0].version++;break;
+        case 8: entries[0].offset+=2;break;
+        case 9: entries[0].id+=1234;break;
+        case 10: entries[0].page_id=2;break;
+        }
+        assert(!will_wcode_footer_manifest_valid(&altered));
+        /* If field change leaves a valid manifest, its independent
+           canonical digest must differ rather than just rejecting shape. */
+        if(will_wcode_manifest_footer_digest(&m,digest))
+            assert(memcmp(digest,will_footer_manifest.sha256,32));
+    }
+    return 0;
+}''')
+    run(cc,"-std=gnu11","-Wall","-Wextra","-Werror","-DWILL_WCODE_MMU16_TEST",
+        "-I"+str(prod), *["-I"+str(p) for p in sorted(components.glob("*/include"))],
+        str(components/"will_wcode/src/pages.c"),str(components/"will_wcode/src/footer.c"),
+        str(prod/"pages.c"),str(prod_check),"-lcrypto","-o",str(prod/"check"))
+    run(str(prod/"check"))
+    bad_prod=subprocess.run([sys.executable,str(root/"tools/willpack/pages.py"),str(work/"spec.json"),
+        str(work/"footer-production-64"),"--page-size","65536","--prefix",prefix,"--footer-production"],
+        capture_output=True)
+    assert bad_prod.returncode and b"Footer only supports 16KiB" in bad_prod.stderr
