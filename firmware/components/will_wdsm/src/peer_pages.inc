@@ -2,6 +2,10 @@
  * the network owner task. WCP authenticates both unicast and broadcast.
  * The allocation directory names an immutable home, never a grant to recreate
  * bytes. Only a committed allocation or a matching received token publishes. */
+#include "willos/wdsm/fault_fifo.h"
+#ifdef WILL_FLOW_TRACE
+#include "willos/flow_trace.h"
+#endif
 _Static_assert((unsigned)PEER_H==(unsigned)WILL_WCP_P2P_KEY_BYTES &&
                (unsigned)WILL_POOL_PAGE_BYTES==(unsigned)WILL_WCP_P2P_PAGE_BYTES,
                "P2P custody wire geometry");
@@ -321,10 +325,65 @@ static bool p_data(will_wdsm_memory_t *m,peer_send_t *s,uint64_t now) {
     } else s->retry=p_after(now,10);
     return false;
 }
+/* Only a real cleared receipt can advance a previously capacity-blocked
+ * acquisition. No authority or data changes here: the normal wait poll
+ * rechecks the lease, route, epoch, generation and capacity. */
+static void p_receipt_returned(will_wdsm_memory_t *m) {
+    if (!m || !m->peer || m->managed->stopping || !m->peer->receipt_wake) return;
+    const uint64_t now=memory_now(m);
+    peer_wait_t *oldest=NULL;
+    for (unsigned i=0;i<PEER_SLOTS;++i) {
+        peer_wait_t *w=m->peer->waits+i;
+        if (w->key.id && w->done && w->receipt_blocked && !w->sent &&
+            !w->stage && w->deadline>now && w->retry>now &&
+            (!oldest || w->key.id<oldest->key.id)) oldest=w;
+    }
+    if (oldest) {
+        oldest->receipt_blocked=false;
+        oldest->retry=now;
+        ++m->peer->stats.receipt_wakes;
+        ownership_wake(m);
+    }
+}
 static void p_ack_done(will_wcp_status_t st,void *ctx) {
     peer_ack_t *a=ctx;
+    const bool live=a->key.id && a->ticket;
+    const bool drain=a->drain_ticket;
     a->ticket=0;
-    if (st==WILL_WCP_OK) *a=(peer_ack_t){0};
+    a->drain_ticket=false;
+    if (st!=WILL_WCP_OK || !live) {
+        /* An opportunistic confirmation is not a mandatory retry loop.
+         * Keep the exact historical receipt for demand/QUERY recovery. */
+        if (live && drain) a->retry=UINT64_MAX;
+        return;
+    }
+    will_wdsm_memory_t *m=a->memory;
+    if (drain && m && m->peer) ++m->peer->stats.receipt_drain_hits;
+    *a=(peer_ack_t){0};
+    p_receipt_returned(m);
+}
+/* A directly authenticated subsequent publication by the prior source
+ * proves that its previous frozen extent was relinquished: TRANSFER
+ * publication rejects any extant RAM for that page. Unlike an advisory
+ * directory hint, this is a statement by that very endpoint/boot.
+ * Reclaim ONLY the historical receipt, not a page/token/send slot. */
+static void p_reacquire_proof(will_wdsm_memory_t *m,const peer_key_t *k) {
+    peer_pages_t *p=m->peer;
+    if (!p->receipt_proof || !p_online(m) ||
+        (p->quarantine[k->page/32] & (UINT32_C(1)<<(k->page%32)))) return;
+    const uint64_t epoch=will_wcp_epoch(m->net);
+    for (unsigned i=0;i<PEER_RECEIPTS;++i) {
+        peer_ack_t *a=p->acks+i;
+        const peer_key_t *old=&a->key;
+        if (!old->id || !a->announced || a->ticket ||
+            old->source!=k->target || old->source_epoch!=k->target_epoch ||
+            old->target!=m->local || old->target_epoch!=epoch ||
+            old->page!=k->page || old->gen!=k->gen || old->bytes!=k->bytes ||
+            will_peer_serial_order(old->serial,k->serial)!=1) continue;
+        *a=(peer_ack_t){0};
+        ++p->stats.receipt_reacquire_proofs;
+        p_receipt_returned(m);
+    }
 }
 static void p_ack(will_wdsm_memory_t *m,peer_ack_t *a,uint64_t now) {
     if (a->ticket) return;
@@ -349,6 +408,7 @@ static void p_ack(will_wdsm_memory_t *m,peer_ack_t *a,uint64_t now) {
         return;
     }
     const will_wcp_options_t opt={WILL_WCP_P0,true,k->id};
+    a->memory=m;
     will_wcp_send(m->net,k->source,WILL_WCP_P2P_TAKEN,b,sizeof(b),&opt,p_ack_done,a,&a->ticket);
 }
 static void p_notify(peer_wait_t *w,will_status_t rc) {
@@ -394,7 +454,11 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
     if(fixture_page(m,k.page)&&k.bytes!=WILL_POOL_PAGE_BYTES)return false;
     if (msg->type==WILL_WCP_P2P_TAKEN && m->local!=k.source) {
         if (msg->peer!=k.target || msg->length!=PEER_H || m->local==k.target) return false;
-        return p_hmerge(m,&k,false);
+        bool merged=p_hmerge(m,&k,false);
+        /* msg->peer is the actual new owner, authenticated in its live
+         * boot session above. Never use relayed HINT/LOCATE evidence here. */
+        if (merged) p_reacquire_proof(m,&k);
+        return merged;
     }
     bool to_source=msg->type==WILL_WCP_P2P_ACQUIRE || msg->type==WILL_WCP_P2P_TAKEN ||
                    msg->type==WILL_WCP_P2P_LOCATE;
@@ -519,6 +583,9 @@ static bool p_receive(will_wcp_t *net,const will_wcp_message_t *msg,void *ctx) {
                 p_ack(m,a,now);
                 if (a->announced) will_wcp_taken_submitted(net);
             }
+#ifdef WILL_FLOW_TRACE
+            WFT_EVENT(WFT_PAGE_PUBLISH,WILL_WCP_P2P_TRANSFER,k.source,0,k.id,k.page,k.gen);
+#endif
             p_notify(&done,now<done.deadline?WILL_OK:WILL_ERR_TIMEOUT);
             ownership_wake(m);
             return true;
@@ -635,6 +702,10 @@ static bool p_stage(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now,bool drain
     for (unsigned i=0;i<PEER_RECEIPTS;++i) used+=!!m->peer->acks[i].key.id;
     for (unsigned i=0;i<PEER_SLOTS;++i) used+=!!m->peer->waits[i].stage;
     if (used>=PEER_RECEIPTS) {
+        if (drain && m->peer->receipt_wake && !w->sent) {
+            w->receipt_blocked=true;
+            ++m->peer->stats.receipt_waits;
+        }
         if (drain) for (unsigned i=0;i<PEER_RECEIPTS;++i) {
             peer_ack_t *a=m->peer->acks+i;
             if (a->announced && !a->ticket) {p_ack(m,a,now);break;}
@@ -645,7 +716,7 @@ static bool p_stage(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now,bool drain
     w->stage=will_page_pool_reserve_full(&m->managed->pool,w->key.page);
     return w->stage!=NULL;
 }
-static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
+static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now,bool admit_first) {
     if (!w->key.id) return;
     if (m->peer->quarantine[w->key.page/32] & (UINT32_C(1)<<(w->key.page%32))) {
         p_drop(m,w,WILL_ERR_REJECTED); return;
@@ -658,6 +729,15 @@ static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
          * user's callback but keep reconciling; never grant a second writer. */
     }
     if (now<w->retry) return;
+    w->receipt_blocked=false; /* re-evaluate the actual blocking reason */
+    /* Preserve the older same-peer request's first admission. Expiration
+     * and quarantine above are independent, and already-in-flight retry
+     * and recovery remain independent of the first-admission FIFO. */
+    if (!admit_first && !w->sent) {
+        w->retry=p_after(now,10);
+        ++m->peer->stats.fifo_wait_deferred;
+        return;
+    }
     w->retry=p_after(now,PEER_RETRY_MS);
     if (!p_online(m)) return;
     peer_key_t *k=&w->key; peer_hint_t route=p_hint(m,k->page), *r=&route;
@@ -695,6 +775,9 @@ static void p_wait_poll(will_wdsm_memory_t *m,peer_wait_t *w,uint64_t now) {
     will_wcp_options_t opt={WILL_WCP_P0,true,k->id};
     if (will_wcp_send(m->net,k->source,WILL_WCP_P2P_ACQUIRE,b,sizeof(b),&opt,NULL,NULL,&w->ticket)==WILL_WCP_OK) {
         w->sent=true; ++m->peer->stats.acquired;
+#ifdef WILL_FLOW_TRACE
+        WFT_EVENT(WFT_PAGE_REQUEST,WILL_WCP_P2P_ACQUIRE,k->source,0,k->id,k->page,k->gen);
+#endif
     } else w->retry=p_after(now,10);
 }
 static will_status_t p_acquire(will_wdsm_memory_t *m,will_mem_ref_t ref,uint16_t ms,
@@ -715,7 +798,8 @@ static will_status_t p_acquire(will_wdsm_memory_t *m,will_mem_ref_t ref,uint16_t
     for (unsigned i=0;i<PEER_SLOTS;++i) {
         peer_wait_t *w=m->peer->waits+i;
         if (w->key.id && w->key.page==page) return WILL_ERR_BUSY;
-        if (!w->key.id && i<(m->peer->pipeline?PEER_SLOTS:PEER_LEGACY_SLOTS)) free_slot=w;
+        if (!w->key.id && i<(m->peer->pipeline?PEER_SLOTS:PEER_LEGACY_SLOTS) &&
+            (!m->peer->fault_fifo || !free_slot)) free_slot=w;
     }
     if (!free_slot || m->managed->stopping) return WILL_ERR_BUSY;
     uint32_t id=p_id(m->peer); if (!id) return WILL_ERR_NO_SPACE;
@@ -729,6 +813,46 @@ static will_status_t p_acquire(will_wdsm_memory_t *m,will_mem_ref_t ref,uint16_t
         p_session(m,r->node,will_txn_view(m->txn)->epoch[r->node]) &&
         p_stage(m,free_slot,now,false)) ++m->peer->stats.pipeline_early_stages;
     ownership_wake(m); return WILL_OK;
+}
+/* Background receipt admission must not take a ready short-control slot.
+ * No independent deadline: reconsider only on existing owner service.
+ * All live reliable receipt tickets are serialized for this optional path. */
+static void p_drain_history(will_wdsm_memory_t *m,uint64_t now) {
+    peer_pages_t *p=m->peer;
+    if (!p->receipt_drain || m->managed->stopping || !p_online(m)) return;
+    bool active=false;
+    unsigned used=0;
+    for (unsigned i=0;i<PEER_SLOTS;++i) {
+        peer_wait_t *w=p->waits+i;
+        used+=!!w->stage;
+        active|=w->key.id && w->done && w->deadline>now && (w->stage || w->sent);
+    }
+    if (!active) return;
+    peer_ack_t *candidate=NULL;
+    for (unsigned i=0;i<PEER_RECEIPTS;++i) {
+        peer_ack_t *a=p->acks+i;
+        if (!a->key.id) continue;
+        ++used;
+        if (a->ticket) return;
+        if (a->announced && !a->drain_attempted && a->retry==UINT64_MAX &&
+            p_session(m,a->key.source,a->key.source_epoch) &&
+            (!candidate || a->key.id<candidate->key.id)) candidate=a;
+    }
+    /* Only one free receipt remains: avoid early low-pressure cleanup and
+     * let the original full-capacity demand path own mandatory draining. */
+    if (used!=PEER_RECEIPTS-1 || !candidate) return;
+    will_wcp_pressure_t q;
+    if (!will_wcp_pressure_sample(m->net,&q) || !q.running || q.control_queued ||
+        q.tx_free<2 || !will_wcp_background_control_ready(m->net) ||
+        !will_wcp_control_credit_ready(m->net)) return;
+    /* At most one early attempt per retained receipt. If no ticket was
+     * accepted, retain its old idle state; pressure/QUERY still drains it. */
+    candidate->drain_attempted=true;
+    p_ack(m,candidate,now);
+    if (candidate->ticket) {
+        candidate->drain_ticket=true;
+        ++p->stats.receipt_drains;
+    } else candidate->retry=UINT64_MAX;
 }
 static void p_retire_poll(will_wdsm_memory_t *,uint64_t);
 static void p_poll(will_wdsm_memory_t *m,uint64_t now) {
@@ -761,6 +885,15 @@ static void p_poll(will_wdsm_memory_t *m,uint64_t now) {
     }
     unsigned start=p->pipeline?p->pipeline_cursor:0;
     if (p->pipeline) p->pipeline_cursor=(uint8_t)((start+1)%PEER_SLOTS);
+    /* The physical wait slot is a reusable capacity token. Nonwrapping
+     * local transaction ids encode original application submission order.
+     * Send-side fairness retains the old rotating cursor. */
+    uint32_t order[PEER_SLOTS];unsigned ready=0;
+    will_node_mask_t blocked=0;
+    if(p->fault_fifo)for(unsigned i=0;i<PEER_SLOTS;++i){
+        order[i]=p->waits[i].key.id;
+        if(order[i])ready|=1u<<i;
+    }
     for (unsigned j=0;j<PEER_SLOTS;++j) {
         unsigned i=(start+j)%PEER_SLOTS;
         peer_send_t *s=p->sends+i;
@@ -770,9 +903,39 @@ static void p_poll(will_wdsm_memory_t *m,uint64_t now) {
             ++p->stats.pipeline_credit_promotions;
         }
         if (s->key.id && now>=s->retry) { ++p->stats.frozen_retries; p_data(m,s,now); }
-        p_wait_poll(m,p->waits+i,now);
+        if(!p->fault_fifo){
+            p_wait_poll(m,p->waits+i,now,true);
+            continue;
+        }
+        if(!ready)continue;
+        int k=will_fault_fifo_pick(order,ready,PEER_SLOTS,false);
+        if(k<0)abort();
+        unsigned first=start;
+        for(unsigned q=0;q<PEER_SLOTS;++q){
+            first=(start+q)%PEER_SLOTS;
+            if(ready&(1u<<first))break;
+        }
+        ready&=~(1u<<(unsigned)k);
+        peer_wait_t *w=p->waits+k;
+        if(w->key.id!=order[k])continue; /* callback consumed/reused slot */
+        ++p->stats.fifo_wait_turns;
+        if((unsigned)k!=first)++p->stats.fifo_wait_reordered;
+        peer_hint_t route=p_hint(m,w->key.page);
+        unsigned peer=route.node;
+        bool known=peer && peer<=WILL_WCP_MAX_NODES && peer!=m->local;
+        bool admit=w->sent || !known || !(blocked&will_member_bit(peer));
+        p_wait_poll(m,w,now,admit);
+        /* Block only later first requests to this known source. A waiting
+         * unrelated peer is never head-of-line blocked, nor is an already
+         * issued acquisition prevented from retransmitting or expiring. */
+        if(w->key.id==order[k] && !w->sent){
+            route=p_hint(m,w->key.page);peer=route.node;
+            if(peer && peer<=WILL_WCP_MAX_NODES && peer!=m->local)
+                blocked|=will_member_bit(peer);
+        }
     }
     p_hpoll(m,now);
+    p_drain_history(m,now);
 }
 static uint64_t p_due(const will_wdsm_memory_t *m) {
     const peer_pages_t *p=m->peer;
@@ -809,6 +972,56 @@ bool will_mem_peer_pipeline(will_wdsm_memory_t *m,bool enabled) {
     p->pipeline_cursor=0;
     return true;
 }
+bool will_mem_peer_receipt_wake(will_wdsm_memory_t *m,bool enabled) {
+    if (!m || !m->peer || m->managed->stopping) return false;
+    peer_pages_t *p=m->peer;
+    if (p->receipt_wake==enabled) return true;
+    for (unsigned i=0;i<PEER_SLOTS;++i)
+        if (p->waits[i].key.id || p->sends[i].key.id) return false;
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i)
+        if (p->retires[i].key.id) return false;
+    p->receipt_wake=enabled;
+    return true;
+}
+bool will_mem_peer_receipt_drain(will_wdsm_memory_t *m,bool enabled) {
+    if (!m || !m->peer || m->managed->stopping) return false;
+    peer_pages_t *p=m->peer;
+    if (p->receipt_drain==enabled) return true;
+    for (unsigned i=0;i<PEER_SLOTS;++i)
+        if (p->waits[i].key.id || p->sends[i].key.id) return false;
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i)
+        if (p->retires[i].key.id) return false;
+    p->receipt_drain=enabled;
+    return true;
+}
+bool will_mem_peer_receipt_proof(will_wdsm_memory_t *m,bool enabled) {
+    if (!m || !m->peer || m->managed->stopping) return false;
+    peer_pages_t *p=m->peer;
+    if (p->receipt_proof==enabled) return true;
+    for (unsigned i=0;i<PEER_SLOTS;++i)
+        if (p->waits[i].key.id || p->sends[i].key.id) return false;
+    for (unsigned i=0;i<PEER_LEGACY_SLOTS;++i)
+        if (p->retires[i].key.id) return false;
+    p->receipt_proof=enabled;
+    return true;
+}
+bool will_mem_peer_fault_fifo(will_wdsm_memory_t *m,bool enabled){
+    if(!m || !m->peer || m->managed->stopping)return false;
+    peer_pages_t *p=m->peer;
+    if(p->fault_fifo==enabled)return true;
+    for(unsigned i=0;i<PEER_SLOTS;++i)
+        if(p->waits[i].key.id || p->sends[i].key.id)return false;
+    for(unsigned i=0;i<PEER_LEGACY_SLOTS;++i)
+        if(p->retires[i].key.id)return false;
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+    if(!will_fault_fifo_set(m,enabled))return false;
+#endif
+    p->fault_fifo=enabled;
+    return true;
+}
+bool will_mem_peer_fault_fifo_enabled(const will_wdsm_memory_t *m){
+    return m && m->peer && m->peer->fault_fifo;
+}
 bool will_wdsm_peer_stats(const will_wdsm_memory_t *m,will_wdsm_peer_stats_t *out) {
     if (!m || !m->peer || !out) return false;
     *out=m->peer->stats; out->online=p_online(m);
@@ -821,7 +1034,10 @@ bool will_wdsm_peer_stats(const will_wdsm_memory_t *m,will_wdsm_peer_stats_t *ou
     for (unsigned i=0;i<PEER_SLOTS;++i) {
         out->waiting+=!!m->peer->waits[i].key.id;
         out->frozen+=!!m->peer->sends[i].key.id;
+        out->receipt_staged+=!!m->peer->waits[i].stage;
     }
+    for (unsigned i=0;i<PEER_RECEIPTS;++i)
+        out->receipt_occupied+=!!m->peer->acks[i].key.id;
     for (unsigned i=0;i<(WILL_TXN_RESOURCES+31)/32;++i)
         out->quarantined+=__builtin_popcount(m->peer->quarantine[i]);
     return true;
@@ -839,6 +1055,15 @@ static bool p_start(will_wdsm_memory_t *m) {
 #endif
         m->peer=calloc(1,sizeof(*m->peer));
     if (!m->peer) return false;
+#ifdef CONFIG_WILL_WDSM_FAULT_FIFO
+    m->peer->fault_fifo=true;
+#endif
+#ifdef CONFIG_WILL_WDSM_RECEIPT_WAKE
+    m->peer->receipt_wake=true;
+#endif
+#if defined(CONFIG_WILL_WDSM_RECEIPT_PROOF) && CONFIG_WILL_WDSM_RECEIPT_PROOF
+    m->peer->receipt_proof=true;
+#endif
     for (unsigned i=0;i<sizeof(p_types)/sizeof(p_types[0]);++i)
         if (!will_wcp_register(m->net,p_types[i],p_receive,m)) {
             while (i) will_wcp_register(m->net,p_types[--i],NULL,NULL);

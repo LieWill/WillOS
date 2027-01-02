@@ -22,7 +22,7 @@ enum { SIZE=16384, SUB=4096, DENY=PMA_NAPOT|PMA_EN, RO=DENY|PMA_R, RW=RO|PMA_W }
 static uint8_t *base;
 static unsigned cap=SIZE,mode;
 static will_pma_range_model_t model;
-static const unsigned slots[3]={7,12,13};
+static DRAM_ATTR const unsigned slots[3]={7,12,13};
 static const will_page_pool_t *bound;
 #ifdef CONFIG_WILL_TEST_DUAL_GUARD
 static bool open; /* Legacy single-page experiment only. */
@@ -289,6 +289,26 @@ static bool IRAM_ATTR apply_model(const will_pma_range_model_t *next){
  }
  model=*next;fence();return true;
 }
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+/* Called only by the single-core context switch hook with MIE off.
+ * Owner/ordinary tasks have no persistent grants. Validate shadow spans
+ * against the owner-maintained internal authority before installing them; a revoked
+ * or invalid page must never be reachable through a suspended task. */
+bool IRAM_ATTR will_pair_guard_switch_scope(const will_pma_range_model_t *shadow,const uint32_t authorized[8],bool *changed){
+    if(!changed)return false;
+    *changed=false;
+    if(mode!=6 || !base || !bound)return shadow==NULL;
+    if(RV_READ_CSR(mstatus)&8u)return false;
+    will_pma_range_model_t next={0};
+    if(shadow){
+        next=*shadow;
+        if(!authorized || !will_pma_span_filter_valid(&next,authorized))return false;
+    }
+    *changed=will_pma_span_changed(&model,&next)!=0;
+    return apply_model(&next);
+}
+extern void will_fault_revoke_grants(unsigned page);
+#endif
 bool will_pair_guard_range_sample(unsigned first[3],unsigned count[3],bool *wide_deny){
  if(!first||!count||!wide_deny||!will_pair_guard_range_prepared())return false;
  unsigned irq=enter();bool ok=true;*wide_deny=RV_READ_CSR(CSR_PMACFG(14))==DENY&&RV_READ_CSR(CSR_PMAADDR(14))==(((uintptr_t)base|(cap/2-1))>>2);
@@ -305,6 +325,11 @@ bool IRAM_ATTR will_pair_guard_copy(will_page_pool_t *p,unsigned page,uint8_t *s
  if(mode==6){
   if(!will_pair_guard_range(p)||store!=will_pair_guard_addr(p,page)||!store||xPortInIsrContext()||xTaskGetCurrentTaskHandle()!=owner_task)return false;
   if(grant&&!will_page_pool_test(&p->valid,page))return false;
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+  /* Revoke every parked worker's shadow before the owner can invalidate
+   * or reuse this page. A transient hardware grant is owner-only. */
+  if(!grant)will_fault_revoke_grants(page);
+#endif
   will_pma_range_model_t next=model;
   /* New grant may only be authorized by owner after local validity; an
    * existing span may never survive an invalid member. */

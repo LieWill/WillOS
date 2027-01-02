@@ -1,4 +1,5 @@
 #include "willos/short_trace.h"
+#include "willos/flow_trace.h"
 #include "net_internal.h"
 
 bool will_wcp_set_feedback_priority(will_wcp_t *w, bool enabled) {
@@ -14,9 +15,46 @@ bool will_wcp_set_lane_preflight(will_wcp_t *w, bool enabled) {
     return true;
 }
 
+bool will_wcp_set_data_headroom(will_wcp_t *w,bool enabled){
+    if(!w) return false;
+    if(enabled){
+        if(!w->running || !w->credit_wait || !w->config.transport.set_data_headroom)
+            return false;
+        if(w->data_headroom) return true;
+        if(!w->config.transport.set_data_headroom(w->config.transport.ctx,false))
+            return false;
+    }else if(w->data_headroom && w->config.transport.set_data_headroom){
+        w->config.transport.set_data_headroom(w->config.transport.ctx,false);
+    }
+    w->headroom_ready=false;w->data_headroom=enabled;
+    return true;
+}
+bool will_wcp_set_headroom_business_only(will_wcp_t *w,bool enabled){
+    if(!w)return false;
+    if(w->headroom_business_only==enabled)return true;
+    /* A policy switch never retains a cap based on the prior classification.
+     * The next owner flush recomputes actual eligibility. */
+    if(w->data_headroom && w->headroom_ready){
+        w->config.transport.set_data_headroom(w->config.transport.ctx,false);
+        w->headroom_ready=false;
+    }
+    w->headroom_business_only=enabled;
+    return true;
+}
+void net_data_headroom(will_wcp_t *w,bool ready){
+    if(!w || !w->data_headroom || w->headroom_ready==ready) return;
+    if(w->config.transport.set_data_headroom(w->config.transport.ctx,ready))
+        w->headroom_ready=ready;
+}
+bool will_wcp_control_credit_ready(const will_wcp_t *w){
+    return w && w->running && !w->stopping && w->config.transport.control_credit_ready &&
+        w->config.transport.control_credit_ready(w->config.transport.ctx);
+}
+
 bool will_wcp_set_credit_wait(will_wcp_t *w, bool enabled) {
     if (!w || (enabled && (!w->config.transport.credit_waiting ||
                            !w->config.transport.can_send_lane))) return false;
+    if(!enabled && w->data_headroom) will_wcp_set_data_headroom(w,false);
     w->credit_wait = enabled;
     memset(w->credit_blocked, 0, sizeof(w->credit_blocked));
     return true;
@@ -111,6 +149,110 @@ void net_trace_feedback(will_wcp_t *w,const tx_t *tx,uint8_t type,uint64_t recei
 }
 
 static void consume_feedback_stamp(will_wcp_t *, control_t *, bool);
+static void move_control(will_wcp_t *, size_t, size_t);
+
+/* Old 1..5 ACK and 0x81 WINDOW footers stay unchanged.
+ * Mixed format 0x80 | body size (5..25), with records of
+ * kind<<2|lane, sequence LE32, plus received LE64 for WINDOW.
+ * The carrier HMAC covers every record and both session epochs. */
+static unsigned mux_kind(uint8_t type) {
+    switch (type) {
+    case WILL_WCP_ACK: return 1;
+    case WILL_WCP_NACK: return 2;
+    case WILL_WCP_WINDOW: return 3;
+    default: return 0;
+    }
+}
+bool will_wcp_set_control_mux(will_wcp_t *w, bool enabled) {
+    if (!w || (enabled && (!w->config.secure || !w->config.control_mux))) return false;
+    w->control_mux_enabled = enabled;
+    return true;
+}
+static unsigned mux_pack_control(const control_t *c, uint8_t *out, unsigned cap,
+                                 unsigned *items) {
+    const unsigned kind = mux_kind(c->type);
+    if (!kind || !c->length) return 0;
+    if (kind == 3) {
+        /* Zero progress denotes receiver backpressure, not durable feedback.
+         * Keep it standalone; a retained tail footer may be retried. */
+        if (c->length != 9 || !c->transaction || c->data[0] > WILL_WCP_P2 ||
+            !will_wcp_read_le(c->data + 1, 8) || cap < 13) return 0;
+        out[0] = (uint8_t)((kind << 2) | c->data[0]);
+        will_wcp_write_le(out + 1, c->transaction, 4);
+        memcpy(out + 5, c->data + 1, 8);
+        ++*items;
+        return 13;
+    }
+    const unsigned n = c->length == 1 ? 1 :
+                       c->length % 5 ? 0 : c->length / 5;
+    if (!n || n * 5 > cap) return 0;
+    for (unsigned i = 0; i < n; ++i) {
+        const uint8_t *item = c->data + i * 5;
+        uint32_t seq = c->length == 1 ? c->transaction :
+                       (uint32_t)will_wcp_read_le(item + 1, 4);
+        if (item[0] > WILL_WCP_P2 || !seq) return 0;
+        out[i * 5] = (uint8_t)((kind << 2) | item[0]);
+        will_wcp_write_le(out + i * 5 + 1, seq, 4);
+    }
+    *items += n;
+    return n * 5;
+}
+static unsigned mux_pack(will_wcp_t *w, const peer_t *p,
+                         const will_wcp_header_t *h, bool control_carrier,
+                         uint8_t out[PIGGY_MAX], unsigned *queued,
+                         unsigned *items) {
+    const unsigned skip = control_carrier ? 1 : 0;
+    size_t overhead = WILL_WCP_SHORT_HEADER + (h->count > 1 ? 4 : 0) + WILL_WCP_TAG;
+    if (p->status.frame_limit < overhead + h->length + 6) return 0;
+    size_t available = p->status.frame_limit - overhead - h->length;
+    if (h->count > 1) {
+        size_t stride_room = (size_t)h->stride - h->length;
+        size_t message_room = WILL_WCP_MAX_MESSAGE -
+                              ((size_t)h->fragment * h->stride + h->length);
+        if (available > stride_room) available = stride_room;
+        if (available > message_room) available = message_room;
+    }
+    if (available > PIGGY_MAX) available = PIGGY_MAX;
+    if (available < 6) return 0;
+    if (control_carrier) {
+        const control_t *head = &w->control[w->control_cursor];
+        if (head->sequence != h->sequence || head->dst != h->dst ||
+            head->target != h->target_epoch || !mux_kind(head->type) ||
+            (head->type == WILL_WCP_WINDOW && head->length == 9 &&
+             !will_wcp_read_le(head->data + 1, 8))) return 0;
+    }
+    unsigned used = 0;
+    for (unsigned i = skip; i < w->control_count; ++i) {
+        const control_t *c = &w->control[(w->control_cursor + i) % CONTROL_SLOTS];
+        if (c->dst != h->dst || c->target != h->target_epoch) break;
+        unsigned n = mux_pack_control(c, out + used, (unsigned)available - 1 - used, items);
+        if (!n) break; /* do not bypass maintenance, cancellation or other peers */
+        used += n;
+        ++*queued;
+    }
+    if (!used) return 0;
+    out[used] = (uint8_t)(0x80 | used);
+    return used + 1;
+}
+static void mux_consume(will_wcp_t *w, bool control_carrier, unsigned queued) {
+    unsigned skip = control_carrier ? 1 : 0;
+    for (unsigned i = skip; i < skip + queued; ++i)
+        consume_feedback_stamp(w, &w->control[(w->control_cursor + i) % CONTROL_SLOTS], true);
+    if (control_carrier) {
+        /* Original base remains at its exact address for net_send_control. */
+        for (unsigned i = 1; i + queued < w->control_count; ++i)
+            move_control(w, (w->control_cursor + i) % CONTROL_SLOTS,
+                         (w->control_cursor + i + queued) % CONTROL_SLOTS);
+        if (w->trace)
+            for (unsigned i = w->control_count - queued; i < w->control_count; ++i)
+                w->trace->control_stamp_valid &=
+                    ~(UINT32_C(1) << ((w->control_cursor + i) % CONTROL_SLOTS));
+    } else {
+        w->control_cursor = (w->control_cursor + queued) % CONTROL_SLOTS;
+        w->feedback_overtakes = 0;
+    }
+    w->control_count -= queued;
+}
 static bool attachable(const control_t *c) {
     return c->type == WILL_WCP_ACK ||
            (c->type == WILL_WCP_WINDOW && c->length == 9 &&
@@ -161,8 +303,153 @@ static unsigned pack_feedback(const control_t *c, uint8_t out[PIGGY_MAX]) {
     out[c->length] = c->length / 5;
     return c->length + 1u;
 }
+/* An independent short ticket keeps its original protocol type. All
+ * children are authenticated exactly as ordinary compact single frames.
+ * The outer HMAC additionally binds their order and lengths. */
+static bool bundle_type(uint8_t type) {
+    switch (type) {
+    case WILL_WCP_P2P_ACQUIRE:
+    case WILL_WCP_P2P_TAKEN_QUERY:
+    case WILL_WCP_P2P_LOCATE:
+    case WILL_WCP_P2P_LOCATION:
+    case WILL_WCP_P2P_REDIRECT:
+    case WILL_WCP_MEM_FETCH:
+    case WILL_WCP_MEM_FETCH_RESULT:
+    case WILL_WCP_SYNC_OP:
+    case WILL_WCP_SYNC_RESULT:
+    case WILL_WCP_ECHO:
+    case WILL_WCP_ECHO_REPLY:
+        return true;
+    default: return false;
+    }
+}
+bool will_wcp_set_control_bundle(will_wcp_t *w, bool enabled) {
+    if (!w || (enabled && (!w->config.secure || !w->config.control_bundle))) return false;
+    w->control_bundle_enabled = enabled;
+    return true;
+}
+static bool bundle_carrier(const will_wcp_header_t *h, const uint8_t *data,
+                           const tx_t *tx) {
+    if (tx) return tx->reliable && h->fragment + 1 == h->count;
+    /* Never make backpressure, discovery or cancellation a data carrier. */
+    if (h->type == WILL_WCP_WINDOW)
+        return h->length == 9 && will_wcp_read_le(data + 1, 8);
+    return h->type == WILL_WCP_ACK || h->type == WILL_WCP_NACK;
+}
+static bool bundle_planned(const net_bundle_plan_t *plan, unsigned slot) {
+    for (unsigned i=0;i<plan->count;++i) if (plan->slots[i]==slot) return true;
+    return false;
+}
+enum { TAIL_ROOM=1, TAIL_CANDIDATE, TAIL_GUARD, TAIL_PACKED };
+static unsigned bundle_prepare(will_wcp_t *w, peer_t *p,
+    const will_wcp_header_t *h, tx_t *primary, unsigned feedback,
+    uint8_t *out, net_bundle_plan_t *plan, unsigned *reason) {
+    *reason=TAIL_ROOM;
+    size_t header = WILL_WCP_SHORT_HEADER + (h->count > 1 ? 4 : 0);
+    size_t occupied = h->length + feedback;
+    if (p->status.frame_limit < header + WILL_WCP_TAG + occupied) return 0;
+    size_t room = p->status.frame_limit - header - WILL_WCP_TAG - occupied;
+    if (h->count > 1) {
+        size_t stride_room = (size_t)h->stride - occupied;
+        size_t message_room = WILL_WCP_MAX_MESSAGE -
+                              ((size_t)h->fragment*h->stride + occupied);
+        if (room > stride_room) room = stride_room;
+        if (room > message_room) room = message_room;
+    }
+    /* Two bytes per entry prefix, two bytes final total. */
+    if (room < WILL_WCP_SHORT_HEADER + WILL_WCP_TAG + 4) return 0;
+    *reason=TAIL_GUARD;
+    uint32_t seq = p->sequence[WILL_WCP_P0];
+    if (primary && !primary->sequence && primary->priority == WILL_WCP_P0) {
+        if (seq == UINT32_MAX) return 0;
+        ++seq; /* reserve the carrier's already selected sequence */
+    }
+    const uint64_t now = net_piggy_now(w);
+    unsigned used=0;
+    for (;plan->count < BUNDLE_CHILDREN;) {
+        tx_t *child=NULL;
+        unsigned slot=0;
+        for (unsigned i=0;i<TX_SLOTS;++i) {
+            tx_t *t=w->tx+i;
+            if (t==primary || t->dst!=h->dst || t->reserved ||
+                t->priority!=WILL_WCP_P0 || t->sequence || bundle_planned(plan,i))
+                continue;
+            if (!child || t->ticket<child->ticket) { child=t; slot=i; }
+        }
+        if (!child) {*reason=TAIL_CANDIDATE;break;}
+        *reason=TAIL_GUARD;
+        if (!child->reliable || child->count!=1 ||
+            child->length>BUNDLE_CHILD_MAX || !bundle_type(child->type) ||
+            child->busy_until>now || net_tx_expired(w,child,now) ||
+            (primary && !primary->sequence && primary->priority==WILL_WCP_P0 &&
+             child->ticket < primary->ticket) || seq == UINT32_MAX) break;
+        /* Do not jump across an old reliable sequence's 64-frame history.
+         * A current live retry remains a normal independently scheduled send. */
+        bool blocked=false;
+        for (unsigned i=0;i<TX_SLOTS;++i) {
+            const tx_t *old=w->tx+i;
+            if (old->dst!=h->dst || old->reserved || !old->reliable ||
+                old->priority!=WILL_WCP_P0 || !old->sequence) continue;
+            /* The carrier itself may be a retry of the oldest live P0
+             * sequence. Keep it in the replay-window bound too. */
+            if (seq-old->sequence>=63 ||
+                (old!=primary && old->ticket<child->ticket && old->count==1 &&
+                 old->deadline[0]<=now && old->busy_until<=now)) {
+                blocked=true;break;
+            }
+        }
+        if (blocked) break;
+        unsigned wire_len = WILL_WCP_SHORT_HEADER + WILL_WCP_TAG + child->length;
+        if (used + wire_len + 4 > room) {*reason=TAIL_ROOM;break;}
+        will_wcp_header_t f={
+            .type=child->type,.flags=WILL_WCP_AUTH|WILL_WCP_RELIABLE|WILL_WCP_P0,
+            .src=w->config.local_id,.dst=h->dst,.count=1,.length=child->length,
+            .sequence=seq+1,.transaction=child->transaction,
+            .epoch=w->config.epoch,.target_epoch=p->status.epoch};
+        uint8_t canonical[WILL_WCP_HEADER+BUNDLE_CHILD_MAX+WILL_WCP_TAG],tag[32];
+        if (!will_wcp_encode_compact_header(canonical,sizeof canonical,&f)) break;
+        if (f.length) memcpy(canonical+WILL_WCP_HEADER,child->data,f.length);
+        size_t signed_len=WILL_WCP_HEADER+f.length;
+        if (!w->config.transport.hmac(w->config.transport.ctx,p->key,sizeof p->key,
+                                      canonical,signed_len,tag)) break;
+        memcpy(canonical+signed_len,tag,WILL_WCP_TAG);
+        if (will_wcp_compact(canonical,signed_len+WILL_WCP_TAG,&f)!=wire_len) break;
+        will_wcp_write_le(out+used,wire_len,2);
+        memcpy(out+used+2,canonical,wire_len);
+        used+=wire_len+2;
+        if (!plan->count) plan->first_sequence=f.sequence;
+        plan->slots[plan->count++]=(uint8_t)slot;
+        ++seq;
+    }
+    if (!used) return 0;
+    *reason=TAIL_PACKED;
+    will_wcp_write_le(out+used,used,2);
+    return used+2;
+}
+void net_bundle_commit(will_wcp_t *w, peer_t *p, const net_bundle_plan_t *plan) {
+    /* Only the single owner reaches here, after send accepted the bytes.
+     * No child may disappear or change between construction and commit.
+     * Match the ordinary first attempt for a single reliable packet. */
+    for (unsigned i=0;i<plan->count;++i) {
+        tx_t *t=w->tx+plan->slots[i];
+        t->sequence=plan->first_sequence+i;
+        p->sequence[WILL_WCP_P0]=t->sequence;
+        t->first_sent=w->now;
+        uint64_t wait=w->now-t->enqueued;
+        w->stats.queue_wait_ms[WILL_WCP_P0]+=wait;
+        if (wait>w->stats.queue_max_wait_ms[WILL_WCP_P0])
+            w->stats.queue_max_wait_ms[WILL_WCP_P0]=wait;
+        uint64_t delay=p->rto?p->rto:w->config.retry_ms;
+        if (w->adaptive && delay>500) delay=500;
+        t->busy_until=0;
+        t->attempts[0]=1;
+        t->deadline[0]=w->now+delay;
+        t->sent=1;
+    }
+}
 will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
-                           const uint8_t *data, tx_t *tx) {
+                           const uint8_t *data, tx_t *tx, net_bundle_plan_t *plan_out) {
+    if (plan_out) *plan_out=(net_bundle_plan_t){0};
     if ((w->lane_preflight || w->credit_wait) && !w->config.transport.can_send_lane(
             w->config.transport.ctx, h->flags & 3, h->type)) {
         if (w->trace) {
@@ -190,16 +477,54 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
     uint8_t extra[PIGGY_MAX];
     unsigned extra_size = 0;
     bool fresh = false;
-    if (compact && tx && peer->status.piggyback && w->config.piggyback) {
-        if (tx->piggy_size && tx->count == 1) {
+    unsigned mux_queued = 0, mux_items = 0;
+    bool control_carrier = !tx && mux_kind(h->type);
+    const bool tail = tx && tx->reliable && h->fragment + 1 == h->count;
+    if (compact && tail && tx->piggy_size) {
+        /* Retain exact footer on the same fragment retry; disabling
+         * outbound multiplexing never disables negotiated receive. */
+        bool mixed = tx->piggy[tx->piggy_size - 1] >= 0x85;
+        if (mixed ? peer->status.control_mux : peer->status.piggyback) {
             extra_size = tx->piggy_size;
             memcpy(extra, tx->piggy, extra_size);
-        } else if (net_piggy_candidate(w, tx)) {
+        }
+    } else if (compact && (control_carrier || tail) && w->config.secure &&
+               w->control_mux_enabled && peer->status.control_mux && w->control_count) {
+        extra_size = mux_pack(w, peer, h, control_carrier, extra, &mux_queued, &mux_items);
+    }
+    if (!extra_size && compact && tx && peer->status.piggyback && w->config.piggyback) {
+        if (net_piggy_candidate(w, tx)) {
             extra_size = pack_feedback(w->control + w->control_cursor, extra);
             fresh = true;
         }
     }
+    net_bundle_plan_t plan={0};
+    unsigned bundle_size=0, tail_reason=0;
+    const bool track_tail=compact && w->control_bundle_enabled &&
+        peer->status.control_bundle && tail && h->count>1;
+    /* With only the primary in P0 there cannot be any child. */
+    bool bundle_skip=false;
+    if (compact && w->control_bundle_enabled && peer->status.control_bundle &&
+        bundle_carrier(h,data,tx) && (track_tail || w->stats.queue_depth[WILL_WCP_P0])) {
+        if(track_tail && !w->stats.queue_depth[WILL_WCP_P0]) tail_reason=TAIL_CANDIDATE;
+        else if(w->single_fast && tx && tx->priority==WILL_WCP_P0 &&
+                w->stats.queue_depth[WILL_WCP_P0]==1) {
+            bundle_skip=true;
+            if(track_tail)tail_reason=TAIL_CANDIDATE;
+        } else {
+            bundle_size=bundle_prepare(w,peer,h,tx,extra_size,
+                frame+WILL_WCP_HEADER+business_length+extra_size,&plan,&tail_reason);
+        }
+    }
+    /* If sealing crossed any child's absolute deadline, send the original
+     * carrier immediately without children. Its own deadline is independent. */
+seal_carrier:
+    ;
     will_wcp_header_t wire = *h;
+    if (bundle_size) {
+        wire.flags |= WILL_WCP_BUNDLE;
+        wire.length += bundle_size;
+    }
     if (extra_size) {
         wire.flags |= WILL_WCP_PIGGYBACK;
         wire.length += extra_size;
@@ -223,19 +548,71 @@ will_wcp_status_t net_emit_tx(will_wcp_t *w, peer_t *peer, will_wcp_header_t *h,
         memcpy(frame + length, tag, WILL_WCP_TAG);
         length += WILL_WCP_TAG;
     }
+    /* Check expiry before compacting the canonical bytes, since the
+     * fallback reseals the original carrier in place. */
+    if (w->config.transport.deadline_now_ms) {
+        uint64_t now=w->config.transport.deadline_now_ms(w->config.transport.ctx);
+        if (tx && net_tx_expired(w,tx,now)) return WILL_WCP_TIMEOUT;
+        for (unsigned i=0;i<plan.count;++i)
+            if (net_tx_expired(w,w->tx+plan.slots[i],now)) {
+                plan.count=0;bundle_size=0;
+                goto seal_carrier;
+            }
+    }
     if (compact)
         length = will_wcp_compact(frame, length, &wire);
     if (length > w->frame_limit)
         return WILL_WCP_INVALID;
-    /* Encoding/authentication may have crossed an absolute deadline.
-     * Only the caller owns completion; do not invoke callbacks here. */
-    if (tx && w->config.transport.deadline_now_ms &&
-        net_tx_expired(w, tx, w->config.transport.deadline_now_ms(w->config.transport.ctx)))
-        return WILL_WCP_TIMEOUT;
+    if (w->config.transport.deadline_now_ms) {
+        uint64_t now=w->config.transport.deadline_now_ms(w->config.transport.ctx);
+        if (tx && net_tx_expired(w,tx,now)) return WILL_WCP_TIMEOUT;
+        for (unsigned i=0;i<plan.count;++i)
+            if (net_tx_expired(w,w->tx+plan.slots[i],now)) {
+                plan.count=0;bundle_size=0;
+                goto seal_carrier;
+            }
+    }
     will_wcp_status_t result = w->config.transport.send(
         w->config.transport.ctx, peer->config.mac, frame, length);
     if (result == WILL_WCP_OK) {
-        if (fresh) {
+        if(bundle_skip){
+            ++w->stats.single_fast_bundle_skip;
+            WFT_EVENT(WFT_BUNDLE_SKIP,h->type,h->dst,h->fragment,h->transaction,h->sequence,1);
+        }
+        if (track_tail) {
+            ++w->stats.tail_trials;
+            if (plan.count) ++w->stats.tail_packed;
+            else if (tail_reason==TAIL_ROOM) ++w->stats.tail_no_room;
+            else if (tail_reason==TAIL_CANDIDATE) ++w->stats.tail_no_candidate;
+            else ++w->stats.tail_guarded;
+        }
+        if (plan.count) {
+#ifdef WILL_FLOW_TRACE
+            /* One physical accepted carrier; the following child observations
+             * are logical submissions, never extra SDK frames. */
+            WFT_EVENT(WFT_BUNDLE_TX,h->type,h->dst,(h->fragment&63)|((h->flags&3)<<6),
+                      h->transaction,h->sequence,plan.count);
+            for(unsigned bi=0;bi<plan.count;++bi){
+                const tx_t *child=w->tx+plan.slots[bi];
+                WFT_EVENT(WFT_BUNDLE_CHILD,child->type,child->dst,0,child->transaction,
+                          plan.first_sequence+bi,h->sequence);
+            }
+#endif
+            ++w->stats.bundle_tx;
+            if (h->count>1) ++w->stats.bundle_tail_tx;
+            w->stats.bundle_items_tx+=plan.count;
+            if (plan_out) *plan_out=plan;
+            else net_bundle_commit(w,peer,&plan);
+        }
+        if (mux_queued) {
+            if (tx) {
+                memcpy(tx->piggy, extra, extra_size);
+                tx->piggy_size = extra_size;
+                ++w->stats.mux_tail_tx;
+            } else ++w->stats.mux_control_tx;
+            w->stats.mux_items_tx += mux_items;
+            mux_consume(w, control_carrier, mux_queued);
+        } else if (fresh) {
             control_t *c = w->control + w->control_cursor;
             memcpy(tx->piggy, extra, extra_size);
             tx->piggy_size = extra_size;
@@ -459,11 +836,74 @@ net_send_step_t net_send_control(will_wcp_t *w) {
     return NET_SEND_PROGRESS;
 }
 
+static bool mux_base_valid(const will_wcp_header_t *h, const uint8_t *data,
+                           unsigned length) {
+    unsigned kind = mux_kind(h->type);
+    if (!kind) return true;
+    if (kind == 3) return length == 9 && data[0] <= WILL_WCP_P2 &&
+                          h->transaction && will_wcp_read_le(data + 1, 8);
+    if (length == 1) return data[0] <= WILL_WCP_P2 && h->transaction;
+    if (length < 10 || length > 25 || length % 5 ||
+        h->transaction != will_wcp_read_le(data + 1, 4)) return false;
+    for (unsigned pos = 0; pos < length; pos += 5) {
+        if (data[pos] > WILL_WCP_P2 || !will_wcp_read_le(data + pos + 1, 4)) return false;
+        for (unsigned j = 0; j < pos; j += 5)
+            if (!memcmp(data + j, data + pos, 5)) return false;
+    }
+    return true;
+}
+static bool unpack_mux(will_wcp_t *w, peer_t *p, will_wcp_header_t *h,
+                       const uint8_t *data, unsigned tag, bool *base_delivered) {
+    if (!w->config.control_mux || !p->status.control_mux || tag > 0x99) return false;
+    unsigned size = (tag & 0x7f) + 1;
+    if (size > h->length || (h->count > 1 && size == h->length)) return false;
+    unsigned business = h->length - size;
+    if (!mux_base_valid(h, data, business)) return false;
+    const uint8_t *extra = data + business;
+    unsigned items = 0;
+    for (unsigned pos = 0; pos < size - 1;) {
+        unsigned kind = extra[pos] >> 2;
+        unsigned record = kind == 3 ? 13 : 5;
+        if (kind < 1 || kind > 3 || (extra[pos] & 3) > WILL_WCP_P2 ||
+            record > size - 1 - pos || !will_wcp_read_le(extra + pos + 1, 4) ||
+            (kind == 3 && !will_wcp_read_le(extra + pos + 5, 8)))
+            return false;
+        pos += record;
+        ++items;
+    }
+    /* Entire footer and base validated before any ticket callback. Process
+     * base feedback first and preserve queued record order. */
+    h->length = (uint16_t)business;
+    h->flags &= ~WILL_WCP_PIGGYBACK;
+    if (mux_kind(h->type)) {
+        net_handle_reply(w, h, data);
+        *base_delivered = true;
+    }
+    will_wcp_header_t f = *h;
+    f.flags = WILL_WCP_AUTH;
+    for (unsigned pos = 0; pos < size - 1;) {
+        unsigned kind = extra[pos] >> 2;
+        unsigned record = kind == 3 ? 13 : 5;
+        f.type = kind == 1 ? WILL_WCP_ACK : kind == 2 ? WILL_WCP_NACK : WILL_WCP_WINDOW;
+        f.transaction = will_wcp_read_le(extra + pos + 1, 4);
+        f.length = kind == 3 ? 9 : 1;
+        uint8_t payload[9] = {extra[pos] & 3};
+        if (kind == 3) memcpy(payload + 1, extra + pos + 5, 8);
+        net_handle_reply(w, &f, payload);
+        pos += record;
+    }
+    ++w->stats.mux_rx;
+    w->stats.mux_items_rx += items;
+    return true;
+}
 static bool unpack_feedback(will_wcp_t *w, peer_t *p, will_wcp_header_t *h,
-                            const uint8_t *data) {
-    if (!w->config.secure || !w->config.piggyback || !p->status.piggyback ||
-        !h->length) return false;
-    unsigned tag = data[h->length - 1], n = tag == 0x81 ? 1u : tag;
+                            const uint8_t *data, bool *base_delivered) {
+    if (!w->config.secure || !h->length) return false;
+    unsigned tag = data[h->length - 1];
+    if (tag >= 0x85) return unpack_mux(w, p, h, data, tag, base_delivered);
+    if (!w->config.piggyback || !p->status.piggyback ||
+        h->count != 1 || h->type <= WILL_WCP_TIME) return false;
+    unsigned n = tag == 0x81 ? 1u : tag;
     bool window = tag == 0x81;
     if (!window && (!n || n > 5)) return false;
     unsigned size = window ? 14u : n * 5u + 1;
@@ -495,6 +935,91 @@ static bool unpack_feedback(will_wcp_t *w, peer_t *p, will_wcp_header_t *h,
     h->length -= size;
     h->flags &= ~WILL_WCP_PIGGYBACK;
     return true;
+}
+
+typedef struct {
+    will_wcp_header_t h;
+    const uint8_t *data;
+} bundle_item_t;
+typedef struct {
+    bundle_item_t item[BUNDLE_CHILDREN];
+    unsigned count;
+} bundle_rx_t;
+
+/* All structure and every original child HMAC are validated before any
+ * carrier feedback or application dispatch. No recursive packet parser,
+ * no child extensions and no second copy of the child payload lifetime. */
+static bool bundle_validate(will_wcp_t *w, peer_t *p, will_wcp_header_t *h,
+                            const uint8_t *data, bundle_rx_t *bundle) {
+    if (!w->config.secure || !w->config.control_bundle || !p->status.control_bundle ||
+        h->length < WILL_WCP_SHORT_HEADER + WILL_WCP_TAG + 4) return false;
+    unsigned n=will_wcp_read_le(data+h->length-2,2);
+    if (n > (unsigned)h->length-2 || !n) return false;
+    unsigned business=h->length-2-n;
+    if (h->count>1 && !business) return false;
+    if (!(h->flags & WILL_WCP_PIGGYBACK) && !mux_base_valid(h,data,business)) return false;
+    const uint8_t *extra=data+business;
+    unsigned pos=0;
+    while (pos<n) {
+        if (bundle->count>=BUNDLE_CHILDREN || n-pos<2) return false;
+        unsigned len=will_wcp_read_le(extra+pos,2);pos+=2;
+        if (!len || len>n-pos || len>WILL_WCP_SHORT_HEADER+WILL_WCP_TAG+BUNDLE_CHILD_MAX)
+            return false;
+        will_wcp_header_t f;
+        size_t header;
+        if (!will_wcp_inspect(extra+pos,len,&f,&header) ||
+            header!=WILL_WCP_SHORT_HEADER || f.count!=1 ||
+            f.flags!=(WILL_WCP_AUTH|WILL_WCP_RELIABLE|WILL_WCP_P0) ||
+            f.src!=h->src || f.dst!=h->dst || !bundle_type(f.type) ||
+            f.length>BUNDLE_CHILD_MAX) return false;
+        if ((h->type>WILL_WCP_TIME && (h->flags&3)==WILL_WCP_P0 &&
+             f.sequence<=h->sequence) ||
+            (bundle->count && (bundle->item[bundle->count-1].h.sequence==UINT32_MAX ||
+             f.sequence!=bundle->item[bundle->count-1].h.sequence+1))) return false;
+        f.epoch=h->epoch;
+        f.target_epoch=h->target_epoch;
+        uint8_t canonical[WILL_WCP_HEADER+BUNDLE_CHILD_MAX],tag[32],diff=0;
+        if (!will_wcp_encode_compact_header(canonical,sizeof canonical,&f)) return false;
+        const uint8_t *body=extra+pos+header;
+        if (f.length) memcpy(canonical+WILL_WCP_HEADER,body,f.length);
+        if (!w->config.transport.hmac(w->config.transport.ctx,p->key,sizeof p->key,
+                  canonical,WILL_WCP_HEADER+f.length,tag)) {
+            ++w->stats.auth_failed;return false;
+        }
+        for (unsigned i=0;i<WILL_WCP_TAG;++i) diff|=tag[i]^body[f.length+i];
+        if (diff) {++w->stats.auth_failed;return false;}
+        bundle->item[bundle->count++]=(bundle_item_t){.h=f,.data=body};
+        pos+=len;
+    }
+    if (!bundle->count) return false;
+    h->length=(uint16_t)business;
+    h->flags &= ~WILL_WCP_BUNDLE;
+    return true;
+}
+static void dispatch_bundle(will_wcp_t *w, peer_t *p, const bundle_rx_t *bundle,
+                            const will_wcp_header_t *carrier) {
+    if (!bundle->count) return;
+    /* All child tags were checked by bundle_validate; per-child session
+     * fencing still applies before its logical application dispatch. */
+    WFT_EVENT(WFT_BUNDLE_RX,carrier->type,carrier->src,(carrier->fragment&63)|((carrier->flags&3)<<6),
+              carrier->transaction,carrier->sequence,bundle->count);
+    (void)carrier;
+    ++w->stats.bundle_rx;
+    for (unsigned i=0;i<bundle->count;++i) {
+        const bundle_item_t *item=&bundle->item[i];
+        const will_wcp_header_t *h=&item->h;
+        /* As for an ordinary independent frame, an ended session cannot
+         * deliver queued old work. A duplicated carrier invokes replay. */
+        if (!p->status.online || p->status.epoch!=h->epoch ||
+            h->target_epoch!=w->config.epoch) break;
+        if (h->sequence>p->liveness_rx[WILL_WCP_P0]) {
+            p->liveness_rx[WILL_WCP_P0]=h->sequence;
+            p->last_rx=w->now;p->has_last_rx=true;
+        }
+        ++w->stats.bundle_items_rx;
+        WFT_EVENT(WFT_BUNDLE_CHILD,h->type,h->src,1,h->transaction,h->sequence,carrier->sequence);
+        net_application(w,p,h,item->data,true);
+    }
 }
 
 enum { BC_HEAD=24, BC_ENTRY=1+WILL_WCP_TAG };
@@ -645,6 +1170,12 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         ++w->stats.invalid;
         return;
     }
+    /* Wire RX inspection is distinct from successful auth/target checks.
+     * Only report authenticated frames, never unauthenticated host traffic. */
+    if(w->config.secure){
+        WFT_EVENT(WFT_RX_AUTH,h.type,h.src,(h.fragment&63)|((h.flags&3)<<6),
+                  h.transaction,h.sequence,wire_length);
+    }
     ++w->stats.rx_frames;
     if (w->trace && h.type < WILL_WCP_TYPE_COUNT) ++w->trace->rx[h.type];
     ++w->progress;
@@ -659,30 +1190,44 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
             p->next_probe = w->now;
         }
         if (!h.length && h.epoch >= p->status.epoch) {
-            uint8_t reply[2];
+            uint8_t reply[4];
             bool extended = (h.transaction >> 16) == 0x5743 &&
                             (uint16_t)h.transaction > 250 && w->frame_limit > 250;
             bool piggy = extended && w->config.secure && w->config.piggyback &&
                          (h.transaction & PIGGY_CAP);
             bool p2p_ack = extended && w->config.secure && (h.transaction & P2P_ACK_CAP);
             bool taken = p2p_ack && w->config.p2p_taken_ack && (h.transaction & P2P_TAKEN_CAP);
+            bool multi_fragment = extended && w->config.secure && w->config.multi_fragment &&
+                                  (h.transaction & MULTIFRAG_CAP);
+            bool mux = extended && w->config.secure && w->config.control_mux &&
+                (h.transaction & CONTROL_MUX_CAP);
             will_wcp_write_le(reply, w->frame_limit | (piggy ? PIGGY_CAP : 0) |
+                              (mux ? CONTROL_MUX_CAP : 0) |
                               (p2p_ack ? P2P_ACK_CAP : 0) |
-                              (taken ? P2P_TAKEN_CAP : 0), 2);
+                              (taken ? P2P_TAKEN_CAP : 0) |
+                              (multi_fragment ? MULTIFRAG_CAP : 0), 2);
+            bool bundle = extended && w->config.secure && w->config.control_bundle &&
+                          ((h.transaction & 0x07ffu) == BUNDLE_OFFER);
+            if (bundle) will_wcp_write_le(reply + 2, BUNDLE_EXT_V1, 2);
             net_control(w, h.src, WILL_WCP_JOIN_REPLY, h.epoch, h.sequence,
-                        reply, extended ? 2 : 0);
+                        reply, bundle ? 4 : extended ? 2 : 0);
         }
         return;
     }
     if (h.type == WILL_WCP_JOIN_REPLY) {
-        if ((h.length && h.length != 2) || !p->challenge || p->challenge != h.transaction ||
-            h.epoch < p->status.epoch)
+        if ((h.length && h.length != 2 && h.length != 4) ||
+            !p->challenge || p->challenge != h.transaction || h.epoch < p->status.epoch)
             return;
+        bool bundle = h.length == 4;
+        if (bundle && (!w->config.secure || !w->config.control_bundle ||
+            will_wcp_read_le(data + 2, 2) != BUNDLE_EXT_V1)) return;
         size_t remote = h.length ? will_wcp_read_le(data, 2) : 250;
         bool piggy = (remote & PIGGY_CAP) != 0;
         bool p2p_ack = (remote & P2P_ACK_CAP) != 0;
         bool taken = (remote & P2P_TAKEN_CAP) != 0;
-        remote &= ~((size_t)(PIGGY_CAP | P2P_ACK_CAP | P2P_TAKEN_CAP));
+        bool multi_fragment = (remote & MULTIFRAG_CAP) != 0;
+        bool mux = (remote & CONTROL_MUX_CAP) != 0;
+        remote &= ~((size_t)(PIGGY_CAP | P2P_ACK_CAP | P2P_TAKEN_CAP | MULTIFRAG_CAP | CONTROL_MUX_CAP));
         if (remote > WILL_WCP_MAX_FRAME || remote < 250)
             return;
         p->status.frame_limit = remote < w->frame_limit ? remote : w->frame_limit;
@@ -700,8 +1245,13 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         p->challenge = 0;
         p->status.piggyback = piggy && w->config.secure && w->config.piggyback &&
                               p->status.compact;
+        p->status.control_mux = mux && w->config.secure && w->config.control_mux &&
+                                p->status.compact;
+        p->status.control_bundle = bundle && p->status.compact;
         p->p2p_ack = p2p_ack && w->config.secure && p->status.compact;
         p->p2p_taken_ack = taken && p->p2p_ack && w->config.p2p_taken_ack;
+        p->multi_fragment = multi_fragment && w->config.secure && w->config.multi_fragment &&
+                            p->status.compact;
         p->status.online = true;
         p->last_rx=w->now; p->has_last_rx=true;
         p->status.seen_ms = w->now;
@@ -711,8 +1261,18 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         ++w->stats.invalid;
         return;
     }
+    bundle_rx_t bundle;
+    bundle.count=0;
+    if (h.flags & WILL_WCP_BUNDLE) {
+        uint64_t auth_before=w->stats.auth_failed;
+        if (!compact || !bundle_validate(w,p,&h,data,&bundle)) {
+            if (auth_before==w->stats.auth_failed) ++w->stats.invalid;
+            return;
+        }
+    }
+    bool base_delivered = false;
     if ((h.flags & WILL_WCP_PIGGYBACK) &&
-        (!compact || !unpack_feedback(w, p, &h, data))) {
+        (!compact || !unpack_feedback(w, p, &h, data, &base_delivered))) {
         ++w->stats.invalid;
         return;
     }
@@ -739,7 +1299,7 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
     case WILL_WCP_ACK:
     case WILL_WCP_NACK:
     case WILL_WCP_WINDOW:
-        net_handle_reply(w, &h, data);
+        if (!base_delivered) net_handle_reply(w, &h, data);
         break;
     case WILL_WCP_CANCEL:
         if (h.length == 1 && data[0] <= WILL_WCP_P2 && h.transaction &&
@@ -759,4 +1319,5 @@ static void receive_frame(will_wcp_t *w, const uint8_t mac[6], const uint8_t *fr
         net_application(w, p, &h, data, compact);
         break;
     }
+    dispatch_bundle(w,p,&bundle,&h);
 }

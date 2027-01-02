@@ -137,6 +137,16 @@ static void run_wcp(void) {
 #if defined(CONFIG_WILL_NET_PIGGYBACK) && CONFIG_WILL_NET_PIGGYBACK
     config.piggyback = true;
 #endif
+#if defined(CONFIG_WILL_NET_MULTI_FRAGMENT) && CONFIG_WILL_NET_MULTI_FRAGMENT
+    config.multi_fragment = true;
+    config.multifrag_policy = CONFIG_WILL_NET_MULTIFRAG_POLICY;
+#endif
+#if defined(CONFIG_WILL_NET_CONTROL_BUNDLE) && CONFIG_WILL_NET_CONTROL_BUNDLE
+    config.control_bundle = true;
+#endif
+#if defined(CONFIG_WILL_NET_CONTROL_MUX) && CONFIG_WILL_NET_CONTROL_MUX
+    config.control_mux = true;
+#endif
     /* Keep the existing bounded control-first/FIFO and 4:2:1 P0/P1/P2
      * service policy. Extra ACK queue overtaking and P0-age guard remain
      * independent experiments, unless a deployment explicitly opts in. */
@@ -164,7 +174,20 @@ static void run_wcp(void) {
         .job_priority = 3,
         .open_transactions = will_txn_open_nvs,
     };
+#if defined(CONFIG_WILL_NET_P2P_TAKEN_ACK) && CONFIG_WILL_NET_P2P_TAKEN_ACK
+    /* Automatic TAKEN suppression is a multi-peer policy. Preserve any
+     * explicit transport setting in a two-node deployment. */
+    if (runtime_config.network.secure && runtime_config.peer_pages &&
+        __builtin_popcount((unsigned)runtime_config.roster) >= 3)
+        runtime_config.network.p2p_taken_ack = true;
+#endif
     will_app_runtime_configure(&runtime_config);
+#if defined(CONFIG_WILL_NET_P2P_TAKEN_ACK) && CONFIG_WILL_NET_P2P_TAKEN_ACK
+    /* The hook can opt in (including pairs) or out. Validate actual
+     * deployment scope before any JOIN capability is offered. */
+    runtime_config.network.p2p_taken_ack = runtime_config.network.p2p_taken_ack &&
+        runtime_config.network.secure && runtime_config.peer_pages;
+#endif
 #if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
     /* Production shared-trap profile: a deployment that registers a served
      * manifest uses the guarded loader by default. Keep generic runtime
@@ -210,6 +233,54 @@ static void run_wcp(void) {
 #endif
         return;
     }
+#if defined(CONFIG_WILL_RUNTIME_OWNER_SELF_WAKE_ELISION) && CONFIG_WILL_RUNTIME_OWNER_SELF_WAKE_ELISION
+    if (!will_runtime_set_owner_self_wake_elision(runtime,true))
+        ESP_LOGW(TAG,"Owner self-notification elision unavailable; retaining notifications");
+#endif
+    /* Local peer scheduling is independent of negotiated wire features.
+     * The peer-page constructor already initializes receipt wake directly
+     * from its Kconfig setting. Neither changes safety or hard deadlines. */
+#if defined(CONFIG_WILL_NET_PEER_FAIRNESS) && CONFIG_WILL_NET_PEER_FAIRNESS
+    if (!will_wcp_set_peer_fairness(will_runtime_transport(runtime),true))
+        ESP_LOGW(TAG,"Peer fairness unavailable; retaining original scheduler");
+#endif
+#if defined(CONFIG_WILL_NET_SYNC_HEADROOM) && CONFIG_WILL_NET_SYNC_HEADROOM
+    /* Set the narrow classification first. Never inadvertently enable broad
+     * headroom on an unsupported transport or older startup profile. */
+    if (!will_wcp_set_headroom_business_only(will_runtime_transport(runtime),true) ||
+        !will_wcp_set_data_headroom(will_runtime_transport(runtime),true)) {
+        (void)will_wcp_set_data_headroom(will_runtime_transport(runtime),false);
+        ESP_LOGW(TAG,"Synchronization headroom unavailable; normal credit policy");
+    }
+#endif
+#if defined(CONFIG_WILL_WDSM_RECEIPT_DRAIN) && CONFIG_WILL_WDSM_RECEIPT_DRAIN
+    if (runtime_config.peer_pages &&
+        !will_mem_peer_receipt_drain(will_runtime_memory(runtime),true))
+        ESP_LOGW(TAG,"Receipt background drain unavailable; on-demand cleanup");
+#endif
+    /* Remaining explicit workload-specific developer opt-ins. */
+#if defined(CONFIG_WILL_NET_BULK_RTO_FLOOR_40) && CONFIG_WILL_NET_BULK_RTO_FLOOR_40
+    if (!will_wcp_set_bulk_rto_floor(will_runtime_transport(runtime),40)) {
+        ESP_LOGE(TAG,"Cannot configure long-message RTO floor");
+        while (will_runtime_close(runtime) == WILL_ERR_BUSY) vTaskDelay(1);
+        return;
+    }
+#endif
+#if defined(CONFIG_WILL_NET_SINGLE_FAST) && CONFIG_WILL_NET_SINGLE_FAST
+    if (!will_wcp_set_single_fast(will_runtime_transport(runtime),true)) {
+        ESP_LOGE(TAG,"Cannot configure single-ticket fast path");
+        while (will_runtime_close(runtime) == WILL_ERR_BUSY) vTaskDelay(1);
+        return;
+    }
+#endif
+#if defined(CONFIG_WILL_WDSM_FAULT_EARLY_WAKE) && CONFIG_WILL_WDSM_FAULT_EARLY_WAKE
+    if (!will_mem_peer_fault_early_wake(will_runtime_memory(runtime),true)) {
+        /* Never weaken PMA or start an unsupported hook. */
+        ESP_LOGE(TAG,"Cannot configure controlled early fault wake");
+        while (will_runtime_close(runtime) == WILL_ERR_BUSY) vTaskDelay(1);
+        return;
+    }
+#endif
 #if CONFIG_WILL_CODE_FAULT && CONFIG_WILL_CODE_TRAP
     /* No application manifest means no code cache access or guard programming.
      * The WCP owner is created before the loader; it will pump requests once

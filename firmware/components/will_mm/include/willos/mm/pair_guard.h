@@ -30,3 +30,9 @@ bool will_pair_guard_range_sample(unsigned first[3],unsigned count[3],bool *wide
 bool will_pair_guard_copy_live(will_page_pool_t *,unsigned page,uint32_t offset,void *private_buffer,size_t n,bool write);
 
 bool will_pair_guard_private_buffer(const will_page_pool_t *,const void *,size_t);
+
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+#include "willos/mm/pma_range_model.h"
+/* Single-core scheduler hook; caller cannot be preempted. Null means deny. */
+bool will_pair_guard_switch_scope(const will_pma_range_model_t *,const uint32_t authorized[8],bool *changed);
+#endif

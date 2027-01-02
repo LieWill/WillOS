@@ -45,7 +45,8 @@ struct will_runtime {
     atomic_uint dirty;
     uint32_t transport_progress;
     unsigned cursor;
-    bool control_budget, scan_all_deadlines, due_hint_valid;
+    bool control_budget, dynamic_control_budget, scan_all_deadlines, due_hint_valid;
+    atomic_bool owner_self_wake_elision;
     uint32_t due_hint_progress;
     uint64_t due_hint[SERVICE_COUNT];
     will_runtime_owner_stats_t owner_stats;
@@ -206,8 +207,26 @@ static bool completed(will_wcp_t *net, const will_wcp_message_t *msg,
     return true;
 }
 
+static bool native_owner(const will_runtime_t *runtime) {
+#ifdef ESP_PLATFORM
+    return !xPortInIsrContext() && runtime->owner == xTaskGetCurrentTaskHandle();
+#else
+    return thrd_equal(runtime->owner, thrd_current());
+#endif
+}
+
 static void mark_ready(will_runtime_t *runtime, unsigned services) {
     atomic_fetch_or(&runtime->dirty, services);
+    /* Only the same native owner can elide its own wake: it cannot be
+     * asleep here, and prepare_wait rechecks the published dirty bits.
+     * The atomic option is just an advisory fast-path gate for outsiders;
+     * only the native owner can mutate its statistics. ISR and worker
+     * wakes are unchanged, and disabled mode avoids the task lookup. */
+    if (atomic_load_explicit(&runtime->owner_self_wake_elision, memory_order_relaxed) &&
+        native_owner(runtime) && !atomic_load(&runtime->stopping)) {
+        ++runtime->owner_stats.self_wakes_elided;
+        return;
+    }
 #ifdef ESP_PLATFORM
     will_wcp_espnow_wake();
 #endif
@@ -232,6 +251,7 @@ will_runtime_t *will_runtime_open(const will_runtime_config_t *config) {
     if (!runtime)
         return NULL;
     atomic_init(&runtime->dirty, 0);
+    atomic_init(&runtime->owner_self_wake_elision, false);
     atomic_init(&runtime->stopping, false);
 #ifdef ESP_PLATFORM
     runtime->owner = xTaskGetCurrentTaskHandle();
@@ -360,6 +380,55 @@ bool will_runtime_application_task(const will_runtime_t *r) {
 #endif
 }
 
+bool will_runtime_set_control_budget(will_runtime_t *r, bool enabled) {
+    if (!r || !r->net || r->stopping) return false;
+#ifdef ESP_PLATFORM
+    if (xPortInIsrContext() || r->owner != xTaskGetCurrentTaskHandle()) return false;
+#else
+    if (!thrd_equal(r->owner, thrd_current())) return false;
+#endif
+    r->dynamic_control_budget=enabled;
+    return true;
+}
+
+bool will_runtime_set_owner_self_wake_elision(will_runtime_t *r, bool enabled) {
+    if (!r || !r->net || r->stopping || !native_owner(r)) return false;
+    atomic_store_explicit(&r->owner_self_wake_elision,enabled,memory_order_relaxed);
+    return true;
+}
+
+typedef struct {
+    unsigned limit, initial_p0;
+    bool urgent;
+} action_budget_t;
+static action_budget_t begin_actions(will_runtime_t *r, bool legacy) {
+    action_budget_t b={.limit=ACTION_COUNT};
+    will_wcp_pressure_t p;
+    if (!(legacy || r->dynamic_control_budget) ||
+        !will_wcp_pressure_sample(r->net,&p)) return b;
+    b.initial_p0=p.lane_depth[WILL_WCP_P0];
+    if (r->dynamic_control_budget) {
+        /* Age is a confirmed unsent P0. Mere outstanding ACK wait is not
+         * an urgent short request. New actions can generate fresh P0 after
+         * this snapshot; check once after two executed actions. */
+        b.urgent=p.control_queued || p.oldest_p0_ms;
+    } else if (legacy && (p.control_queued || b.initial_p0)) b.limit=2;
+    return b;
+}
+static bool yield_actions(will_runtime_t *r, action_budget_t b,
+                          unsigned ran, bool queued) {
+    if (!r->dynamic_control_budget || ran!=2 || !queued) return false;
+    will_wcp_pressure_t p;
+    if (!b.urgent && (!will_wcp_pressure_sample(r->net,&p) ||
+        !(p.control_queued || p.oldest_p0_ms ||
+          p.lane_depth[WILL_WCP_P0]>b.initial_p0))) return false;
+    ++r->owner_stats.action_pressure_yields;
+    /* Remaining FIFO actions are ready; the normal owner turn flushes
+     * transport before the next update. No extra notification or polling. */
+    atomic_fetch_or(&r->dirty,READY(SERVICE_ACTIONS));
+    return true;
+}
+
 #ifndef ESP_PLATFORM
 will_status_t will_runtime_post(will_runtime_t *r, will_runtime_action_t fn,
                                 void *ctx) {
@@ -380,7 +449,9 @@ will_status_t will_runtime_post(will_runtime_t *r, will_runtime_action_t fn,
     return rc;
 }
 static bool host_actions(will_runtime_t *r, bool closing) {
-    for (unsigned i = 0; i < ACTION_COUNT; ++i) {
+    action_budget_t budget=closing ? (action_budget_t){.limit=ACTION_COUNT} :
+                                    begin_actions(r,false);
+    for (unsigned i = 0; i < budget.limit; ++i) {
         if (mtx_trylock(&r->queue_lock) != thrd_success)
             return false;
         if (!atomic_load(&r->queued)) {
@@ -392,6 +463,10 @@ static bool host_actions(will_runtime_t *r, bool closing) {
         atomic_fetch_sub(&r->queued, 1);
         mtx_unlock(&r->queue_lock);
         item.run(closing ? NULL : r, item.ctx);
+        if (!closing) {
+            ++r->owner_stats.action_runs;
+            if (yield_actions(r,budget,i+1,atomic_load(&r->queued)!=0)) break;
+        }
     }
     return true;
 }
@@ -701,16 +776,14 @@ static unsigned poll_service(will_runtime_t *r, enum service service, uint64_t n
         break;
     case SERVICE_ACTIONS:
 #ifdef ESP_PLATFORM
-        unsigned budget = ACTION_COUNT;
-        will_wcp_pressure_t pressure;
-        if (r->control_budget && will_wcp_pressure_sample(r->net, &pressure) &&
-            (pressure.control_queued || pressure.lane_depth[WILL_WCP_P0]))
-            budget = 2; /* yield the service turn to the transport under pressure */
-        for (unsigned i = 0; r->actions && i < budget; ++i) {
+        action_budget_t budget=begin_actions(r,r->control_budget);
+        for (unsigned i = 0; r->actions && i < budget.limit; ++i) {
             action_t item;
             if (xQueueReceive(r->actions, &item, 0) != pdTRUE)
                 break;
             item.run(r, item.ctx);
+            ++r->owner_stats.action_runs;
+            if (yield_actions(r,budget,i+1,uxQueueMessagesWaiting(r->actions)!=0)) break;
         }
 #else
         host_actions(r, false);

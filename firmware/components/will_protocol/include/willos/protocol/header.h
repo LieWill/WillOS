@@ -10,7 +10,7 @@ enum {
     WILL_WCP_MAX_FRAME = 1470,
     WILL_WCP_MAX_MESSAGE = 8192
 };
-enum { WILL_WCP_RELIABLE = 4, WILL_WCP_AUTH = 8, WILL_WCP_PIGGYBACK = 16 };
+enum { WILL_WCP_RELIABLE = 4, WILL_WCP_AUTH = 8, WILL_WCP_PIGGYBACK = 16, WILL_WCP_BUNDLE = 32 };
 typedef struct {
     uint8_t type, flags;
     will_node_id_t src, dst;

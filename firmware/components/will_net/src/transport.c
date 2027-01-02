@@ -1,4 +1,5 @@
 #include "willos/short_trace.h"
+#include "willos/flow_trace.h"
 #include "net_internal.h"
 #ifdef WILL_WCP_EXTERNAL_BULK
 #include "esp_heap_caps.h"
@@ -9,6 +10,8 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
         c->peer_count > WILL_WCP_MAX_NODES - 1 ||
         (unsigned)c->role > WILL_WCP_ROLE_COORDINATOR || !c->transport.open ||
         c->compact_feedback_grace_ms > 50 ||
+        c->multifrag_policy > WILL_WCP_MULTIFRAG_BIDI ||
+        (c->multifrag_policy && !c->multi_fragment) ||
         (c->credit_wait && (!c->transport.can_send_lane || !c->transport.credit_waiting)) ||
         !c->transport.close || !c->transport.send ||
         (c->secure && !c->transport.hmac) ||
@@ -35,6 +38,10 @@ will_wcp_t *will_wcp_create(const will_wcp_config_t *c) {
         return NULL;
     w->config = net_config_from_public(c);
     w->taken_ack_enabled = c->p2p_taken_ack;
+    w->multifrag_enabled = c->multi_fragment;
+    w->multifrag_policy = c->multifrag_policy;
+    w->control_mux_enabled = c->control_mux;
+    w->control_bundle_enabled = c->control_bundle;
     w->credit_wait = c->credit_wait;
     if (!w->config.heartbeat_ms)
         w->config.heartbeat_ms = 1000;
@@ -103,6 +110,7 @@ void will_wcp_stop(will_wcp_t *w) {
     if (!w || !w->running || w->stopping)
         return;
     w->stopping = true;
+    will_wcp_set_data_headroom(w,false);
     memset(w->credit_blocked,0,sizeof(w->credit_blocked));
     for (unsigned id = 1; id <= WILL_WCP_MAX_NODES; ++id) {
         peer_t *p = &w->peers[id];
@@ -297,6 +305,7 @@ will_wcp_status_t will_wcp_tx_submit(will_wcp_reservation_t h,
     if (ticket)
         *ticket = tx->ticket;
     WST(WST_Q,tx->type,tx->transaction,tx->ticket);
+    WFT_EVENT(WFT_TX_QUEUE,tx->type,tx->dst,tx->priority,tx->transaction,tx->ticket,tx->length);
 #ifdef WILL_SHORT_TRACE
     if(tx->length<=128&&(tx->type==WILL_WCP_MEM_FETCH_RESULT||tx->type==WILL_WCP_ECHO_REPLY||tx->type==WILL_WCP_SYNC_RESULT))
         will_st_queue_short();
@@ -317,6 +326,46 @@ void will_wcp_response_queued(will_wcp_t *w) {
 bool will_wcp_peer_p2p_ack(const will_wcp_t *w, uint8_t peer) {
     return w && peer && peer <= WILL_WCP_MAX_NODES && w->config.secure &&
         w->peers[peer].status.online && w->peers[peer].status.compact && w->peers[peer].p2p_ack;
+}
+
+bool will_wcp_peer_multifrag(const will_wcp_t *w, uint8_t peer) {
+    return w && peer && peer <= WILL_WCP_MAX_NODES && w->config.secure &&
+        w->peers[peer].status.online && w->peers[peer].status.compact &&
+        w->peers[peer].multi_fragment;
+}
+
+static bool multifrag_idle(const will_wcp_t *w) {
+    for (unsigned i = 0; i < TX_SLOTS; ++i)
+        if (w->tx[i].dst && w->tx[i].count > 1) return false;
+    return true;
+}
+
+static void multifrag_clear_pressure(will_wcp_t *w) {
+    for (unsigned i = 1; i <= WILL_WCP_MAX_NODES; ++i)
+        w->peers[i].multifrag_backoff = 0;
+}
+
+bool will_wcp_set_multi_fragment(will_wcp_t *w, bool enabled) {
+    if (!w || (enabled && !w->config.multi_fragment)) return false;
+    if (w->multifrag_enabled == enabled) return true;
+    if (!multifrag_idle(w)) return false;
+    w->multifrag_enabled = enabled;
+    multifrag_clear_pressure(w);
+    return true;
+}
+
+bool will_wcp_set_multifrag_policy(will_wcp_t *w, will_wcp_multifrag_policy_t policy) {
+    if (!w || (unsigned)policy > WILL_WCP_MULTIFRAG_BIDI ||
+        (policy != WILL_WCP_MULTIFRAG_INTERLEAVE && !w->config.multi_fragment)) return false;
+    if (w->multifrag_policy == policy) return true;
+    if (!multifrag_idle(w)) return false;
+    w->multifrag_policy = (uint8_t)policy;
+    multifrag_clear_pressure(w);
+    return true;
+}
+
+uint8_t will_wcp_multifrag_backoff(const will_wcp_t *w, uint8_t peer) {
+    return will_wcp_peer_multifrag(w,peer) ? w->peers[peer].multifrag_backoff : 0;
 }
 
 void will_wcp_set_taken_ack(will_wcp_t *w, bool enabled) {
@@ -447,6 +496,14 @@ void will_wcp_advance(will_wcp_t *w, uint64_t now) {
     net_probe(w, now, interval);
 }
 
+bool will_wcp_set_rx_ready_hook(will_wcp_t *w,bool (*pending)(void *),
+                                void (*notify)(void *),void *ctx){
+    if(!w || (!!pending != !!notify) || (pending && !ctx))return false;
+    if(w->rx_ready_pending && pending && w->rx_ready_ctx!=ctx)return false;
+    w->rx_ready_pending=pending;w->rx_ready_notify=notify;w->rx_ready_ctx=ctx;
+    return true;
+}
+
 void will_wcp_poll(will_wcp_t *w, uint64_t now) {
     if (!w || !w->running || now < w->now)
         return;
@@ -510,6 +567,12 @@ bool will_wcp_set_time_sync(will_wcp_t *w, will_time_sync_policy_t policy, bool 
         return false;
     w->config.time_sync_policy = policy;
     w->config.clock_consumer = consumer;
+    return true;
+}
+
+bool will_wcp_set_bulk_rto_floor(will_wcp_t *w, uint16_t ms) {
+    if (!w || (ms && (ms < 20 || ms > 100))) return false;
+    w->bulk_rto_floor=ms;
     return true;
 }
 
@@ -609,8 +672,11 @@ uint64_t will_wcp_next_deadline(const will_wcp_t *w) {
             inflight++;
             if (!credit_gate || t->deadline[f]>w->now) EARLIER(t->deadline[f]);
         }
-        if(!credit_gate && t->sent != full(t->count) &&
-           inflight < (w->peers[t->dst].status.compact ? 6u : WINDOW))
+        unsigned other_pending = 0;
+        bool admitted = !net_tx_multifrag(w,t) ||
+                        net_tx_admissible(w,t,&other_pending);
+        if(!credit_gate && admitted && t->sent != full(t->count) &&
+           inflight + other_pending < (w->peers[t->dst].status.compact ? 6u : WINDOW))
             EARLIER(w->now+1);
     }
 #undef EARLIER

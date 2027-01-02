@@ -22,7 +22,7 @@ typedef struct {
     uint8_t probe_cursor, redirects;
     will_gaddr_done_t done;
     void *ctx;
-    bool sent;
+    bool sent, receipt_blocked;
 } peer_wait_t;
 typedef struct {
     peer_key_t key;
@@ -31,7 +31,13 @@ typedef struct {
     uint8_t attempts; /* 0 until first successful WCP submission; then capped backoff */
     bool crc_ready, delivered, query_issued, reacquire_seen;
 } peer_send_t;
-typedef struct { peer_key_t key; uint64_t retry; uint32_t ticket; bool announced; } peer_ack_t;
+typedef struct {
+    peer_key_t key;
+    uint64_t retry;
+    will_wdsm_memory_t *memory; /* stable while the ACK ticket is live */
+    uint32_t ticket;
+    bool announced, drain_attempted, drain_ticket;
+} peer_ack_t;
 typedef struct {
     peer_key_t key;
     uint64_t retry, deadline;
@@ -71,7 +77,7 @@ typedef struct peer_pages {
     uint32_t keep_ticket;
     will_node_mask_t probed;
     bool hint_mismatch;
-    bool pipeline, pipeline_waiting_credit;
+    bool pipeline, pipeline_waiting_credit, fault_fifo, receipt_wake, receipt_drain, receipt_proof;
     uint8_t pipeline_cursor;
     uint32_t nonce, term, lease_sequence, observed_sequence;
     uint64_t mismatch_rev, mismatch_digest, repair_after;

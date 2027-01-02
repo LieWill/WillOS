@@ -28,6 +28,10 @@ typedef struct {
     uint16_t waiting, frozen, quarantined;
     uint32_t beacons, keepalives, probes, queries, announcements, offline_events;
     uint32_t pipeline_early_stages, pipeline_credit_promotions;
+    uint32_t fifo_wait_turns,fifo_wait_reordered,fifo_wait_deferred;
+    uint64_t receipt_waits, receipt_wakes, receipt_drains, receipt_drain_hits;
+    uint64_t receipt_reacquire_proofs;
+    uint8_t receipt_occupied, receipt_staged; /* snapshot gauges; sum <= 6 */
     uint8_t alive; /* workers in ascending node order, excluding leader */
     bool online;
 } will_wdsm_peer_stats_t;
@@ -39,6 +43,25 @@ bool will_wdsm_peer_stats(const will_wdsm_memory_t *, will_wdsm_peer_stats_t *);
  * Enable at both endpoints for the full four-request admission capacity.
  * Returns false on non-peer service or while a wait/send/retire is active. */
 bool will_mem_peer_pipeline(will_wdsm_memory_t *, bool enabled);
+/* Owner-only, default off unless CONFIG_WILL_WDSM_RECEIPT_WAKE is set.
+ * An actual confirmed receipt release can advance
+ * one previously capacity-blocked request, not acquire or grant it. Toggle
+ * only with no wait/send/retire active; retained receipts may still drain. */
+bool will_mem_peer_receipt_wake(will_wdsm_memory_t *, bool enabled);
+/* Owner-only, default off: opportunistically confirm one historical TAKEN
+ * when an acquisition is active, receipts approach capacity and control
+ * transport has spare credit. No new timers or receive slots. */
+bool will_mem_peer_receipt_drain(will_wdsm_memory_t *, bool enabled);
+/* Owner-only, default off. Retire a local historical TAKEN receipt when
+ * its original source itself authenticates a newer same-boot publication
+ * of that exact generation/page. Never release a source RAM extent. */
+bool will_mem_peer_receipt_proof(will_wdsm_memory_t *, bool enabled);
+/* Owner-only admission order; no wire change. Toggle only at quiescence
+ * (no active waits/sends/retires or controlled application scope). */
+bool will_mem_peer_fault_fifo(will_wdsm_memory_t *,bool enabled);
+bool will_mem_peer_fault_fifo_enabled(const will_wdsm_memory_t *);
+bool will_mem_peer_fault_early_wake(will_wdsm_memory_t *,bool enabled);
+bool will_mem_peer_fault_early_wake_enabled(const will_wdsm_memory_t *);
 
 /* Owner task only. Default off. Enable transmission only when the entire
  * group supports sparse 4 KiB moves. Reception is always supported outside
@@ -119,13 +142,30 @@ will_status_t will_vmem_run(will_wdsm_memory_t *, will_mem_ref_t,
                             uint16_t timeout_ms, will_vmem_body_t, void *);
 #endif
 #if defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
-/* Controlled single-worker multi-page scope. Each ref names a page base and
+/* Controlled multi-page scope (two workers in experimental multi mode). Each ref names a page base and
  * current allocation generation. No duplicate pages, escaping pointers,
- * blocking in callbacks, or access outside the declared refs. No hardware
- * grant survives return. Body receives the declared refs in caller order. */
+ * blocking in callbacks (except bounded application-task waits with
+ * CONFIG_WILL_WDSM_MULTI_FAULT), or access outside declared refs. No hardware
+ * grant survives return. Body receives the declared refs in caller order.
+ * In multi mode two workers can wait independently; a page acquired by
+ * both remains one local owned page, and the application must synchronize
+ * conflicting reads/writes. Do not delete a worker during its scope. */
 typedef void (*will_vmem_refs_body_t)(const will_mem_ref_t *,size_t,void *);
 will_status_t will_vmem_run_refs(will_wdsm_memory_t *,const will_mem_ref_t *,
     size_t count,uint16_t timeout_ms,will_vmem_refs_body_t,void *);
+#endif
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+typedef struct {
+    unsigned contexts_peak,faults,restores,acquisitions,coalesced;
+    unsigned switches,grant_switches,denied;
+    unsigned fifo_selected,fifo_reordered,fifo_notifications,fifo_batches,fifo_waiter_timeouts;
+    unsigned early_wake_batches,early_wake_workers;
+} will_vmem_multi_stats_t;
+/* Diagnostic counters; acquisitions are owner submissions, not RF frames. */
+bool will_vmem_multi_stats(will_vmem_multi_stats_t *);
+typedef struct {uint32_t ready_us,notify_us,scheduled_us,pma_us,resume_us;} will_vmem_fault_timing_t;
+/* Current worker, within scope after a successful hardware fault restore. */
+bool will_vmem_last_fault_timing(will_vmem_fault_timing_t *);
 #endif
 /* Service-task half of a fault handler. The caller supplies the original
  * reference, never just a recycled address. Resume only on callback OK. */

@@ -58,6 +58,8 @@ typedef struct {
     uint64_t callback_gap_us_total;
     uint32_t rx_queue_samples, rx_queue_us_max;
     uint64_t rx_queue_us_total;
+    uint32_t headroom_enter,headroom_leave,headroom_refused,headroom_credit_released;
+    uint64_t headroom_active_us; /* local owner-ready time; includes active interval */
     uint32_t credit_wake_markers_skipped; /* legacy wake token excluded from RX frame budget */
     uint32_t pending; /* instantaneous SDK submission credit, not a delta */
 } will_wcp_espnow_diag_t;

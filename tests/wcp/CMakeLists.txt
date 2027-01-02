@@ -48,9 +48,29 @@ if(WILL_TEST_NINE)
     target_compile_definitions(test_wcp9 PRIVATE CONFIG_WILL_CLUSTER_NINE=1)
     add_test(NAME wcp9_broadcast_capacity COMMAND test_wcp9 broadcast_capacity)
     add_test(NAME wcp9_peer_guarded COMMAND test_wcp9 peer_guarded)
+    add_test(NAME wcp9_receipt_rotating_off COMMAND test_wcp9 nine_receipt_rotating_off)
+    add_test(NAME wcp9_receipt_rotating_on COMMAND test_wcp9 nine_receipt_rotating_on)
     set_tests_properties(wcp9_peer_guarded PROPERTIES TIMEOUT 30)
     foreach(scenario IN ITEMS idle_traffic traffic_idle traffic_half traffic_move traffic_loss offline_bitmap roster quorum before frozen fragment publish dual contention lease aba reboot chain recovered contradiction term digest hints)
         add_test(NAME wcp9_${scenario} COMMAND test_wcp9 nine_${scenario})
+    endforeach()
+    foreach(scenario IN ITEMS frozen dual contention lease aba reboot)
+        add_test(NAME wcp9_candidate_${scenario} COMMAND test_wcp9 nine_candidate_${scenario})
+    endforeach()
+    foreach(seed IN ITEMS 1 20261229)
+        add_test(NAME wcp9_candidate_seed_${seed} COMMAND test_wcp9 nine_candidate_random ${seed})
+    endforeach()
+    foreach(scenario IN ITEMS frozen dual contention lease aba reboot bidi_pair)
+        add_test(NAME wcp9_bidi_candidate_${scenario} COMMAND test_wcp9 nine_bidi_candidate_${scenario})
+    endforeach()
+    foreach(seed IN ITEMS 1 20261229)
+        add_test(NAME wcp9_bidi_candidate_seed_${seed} COMMAND test_wcp9 nine_bidi_candidate_random ${seed})
+    endforeach()
+    foreach(scenario IN ITEMS frozen dual contention reboot)
+        add_test(NAME wcp9_qos_candidate_${scenario} COMMAND test_wcp9 nine_qos_candidate_${scenario})
+    endforeach()
+    foreach(seed IN ITEMS 1 20261229)
+        add_test(NAME wcp9_qos_candidate_seed_${seed} COMMAND test_wcp9 nine_qos_candidate_random ${seed})
     endforeach()
     foreach(seed IN ITEMS 1 7 61 197 513 20261229 2654435761 314159265)
         add_test(NAME wcp9_seed_${seed} COMMAND test_wcp9 nine_random ${seed})
@@ -61,6 +81,14 @@ foreach(scenario
         peer_pages_runtime peer_pages_free peer_pages_lock peer_pages_chain peer_pages_reboot peer_pages_reorder
         peer_pages_bench legacy_pages_bench
         peer_pipeline_1 peer_pipeline_2 peer_pipeline_4 peer_pipeline_4_on peer_pipeline_fault
+        peer_fifo_off peer_fifo_on peer_fifo_stall receipt_wake_off receipt_wake_on receipt_wake_timeout receipt_wake_clean_off receipt_wake_clean_on receipt_wake_unpressured receipt_drain_off receipt_drain_on receipt_drain_credit receipt_drain_short receipt_drain_loss receipt_drain_offline
+        receipt_proof_off receipt_proof_on receipt_proof_fixed receipt_proof_delayed receipt_proof_reboot receipt_proof_frozen receipt_proof_wake receipt_proof_generation
+        singlefast_off singlefast_on
+        multifrag_headroom_sync_op multifrag_headroom_sync_result
+        multifrag_headroom_acquire multifrag_headroom_taken multifrag_headroom_feedback multifrag_headroom_legacy
+        multifrag_qos_off multifrag_qos_on multifrag_qos_mixed_off multifrag_qos_mixed_on
+        multifrag_baseline multifrag_clean multifrag_legacy multifrag_fault multifrag_cancel multifrag_reboot multifrag_contention
+        multifrag_paced_burst multifrag_paced_adaptive multifrag_paced_loss multifrag_paced_window multifrag_bidi multifrag_bidi_clean
         piggyback wcode_piggyback
         distributed_alloc staged_move direct_reorder direct_vote direct_fence direct_batch_gate
         profile radio_drain ack_batch txn_batch txn_batch_fault fetch_batch rpc_rounds
@@ -293,3 +321,35 @@ foreach(sync_case test_dsync_core test_dsync_transport)
 endforeach()
 add_test(NAME dsync_core COMMAND test_dsync_core)
 add_test(NAME dsync_transport COMMAND test_dsync_transport)
+
+# PMA isolation, revocation, aperture and bounded waiter coalescing.
+add_executable(test_multi_fault_model ../multi_fault_model/test.c)
+target_include_directories(test_multi_fault_model PRIVATE "${parts}/will_mm/include" "${parts}/will_wdsm/include")
+target_compile_options(test_multi_fault_model PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_multi_fault_model PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_multi_fault_model PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME multi_fault_model COMMAND test_multi_fault_model)
+
+# Opt-in ring: exercise host concurrency, overflow and capture boundaries.
+find_package(Threads REQUIRED)
+add_executable(test_flow_trace ../flow_trace/host.c "${parts}/will_common/src/flow_trace.c")
+target_include_directories(test_flow_trace PRIVATE "${parts}/will_common/include")
+target_compile_definitions(test_flow_trace PRIVATE _POSIX_C_SOURCE=200809L WILL_FLOW_TRACE=1)
+target_compile_options(test_flow_trace PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+target_link_libraries(test_flow_trace PRIVATE Threads::Threads)
+if(WCP_SANITIZE)
+    target_compile_options(test_flow_trace PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_flow_trace PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME will_flow_trace COMMAND test_flow_trace)
+
+add_executable(test_fault_fifo_model ../fault_fifo_model/test.c)
+target_include_directories(test_fault_fifo_model PRIVATE "${parts}/will_wdsm/include")
+target_compile_options(test_fault_fifo_model PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+if(WCP_SANITIZE)
+    target_compile_options(test_fault_fifo_model PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -fno-pie)
+    target_link_options(test_fault_fifo_model PRIVATE -fsanitize=address,undefined -no-pie)
+endif()
+add_test(NAME fault_fifo_model COMMAND test_fault_fifo_model)

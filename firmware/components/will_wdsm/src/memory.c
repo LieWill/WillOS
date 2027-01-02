@@ -1,6 +1,10 @@
 #include "memory_internal.h"
 #include <stdlib.h>
 #include <string.h>
+#ifndef CONFIG_WILL_WDSM_MULTI_FAULT
+bool will_mem_peer_fault_early_wake(will_wdsm_memory_t *m,bool enabled){(void)m;return !enabled;}
+bool will_mem_peer_fault_early_wake_enabled(const will_wdsm_memory_t *m){(void)m;return false;}
+#endif
 
 will_wdsm_memory_t *will_wdsm_memory_create(will_wcp_t *net, will_txn_t *txn,
                                             will_gaddr_space_t *directory) {

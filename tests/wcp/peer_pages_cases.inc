@@ -377,6 +377,54 @@ static void test_peer_pipeline(bool candidate,unsigned width,bool fault) {
     assert(will_wdsm_peer_stats(nodes[3].memory,&target)&&!target.waiting);
     assert(will_mem_peer_pipeline(nodes[3].memory,!candidate));
 }
+/* Real authenticated serialized-medium P2P admissions. Three acquisitions
+ * are accepted before owner poll: old allocation by last-free slot can
+ * issue them in reverse. An already-issued slow source must not block
+ * later healthy pages, and every callback/data identity remains exact. */
+static void test_peer_fifo(bool enabled,bool stalled){
+    peer_nodes();
+    will_mem_ref_t ref[3]; uint8_t bytes[4096],out[4096];
+    for(unsigned i=0;i<3;++i){
+        ref[i]=peer_object();memset(bytes,(int)(7+i),sizeof bytes);
+        assert(will_mem_write(nodes[2].memory,ref[i],0,bytes,sizeof bytes)==WILL_OK);
+    }
+    assert(will_mem_peer_fault_fifo(nodes[3].memory,enabled));
+    assert(will_mem_peer_fault_fifo_enabled(nodes[3].memory)==enabled);
+    if(stalled)assert(will_mem_peer_lock(nodes[2].memory,ref[0],true)==WILL_OK);
+    serial_model=true;fifo_capture=true;fifo_count=0;
+    pipeline_result_t r[3]={0};
+    for(unsigned i=0;i<3;++i)
+        assert(will_mem_acquire(nodes[3].memory,ref[i],2400,pipeline_done,r+i)==WILL_OK);
+    assert(!will_mem_peer_fault_fifo(nodes[3].memory,!enabled));
+    if(stalled){
+        advance(400);
+        assert(!r[0].result.calls && r[1].result.calls==1 && r[2].result.calls==1);
+        assert(will_mem_peer_lock(nodes[2].memory,ref[0],false)==WILL_OK);
+    }
+    for(unsigned t=0;t<2500 && !(r[0].result.calls&&r[1].result.calls&&r[2].result.calls);++t)advance(1);
+    fifo_capture=false;
+    assert(fifo_count==3);
+    for(unsigned i=0;i<3;++i){
+        assert(r[i].result.calls==1 && r[i].result.status==WILL_OK);
+        assert(will_mem_read(nodes[3].memory,ref[i],0,out,sizeof out)==WILL_OK);
+        for(unsigned j=0;j<sizeof out;++j)assert(out[j]==7+i);
+        uint8_t v=1;assert(will_mem_write(nodes[2].memory,ref[i],0,&v,1)!=WILL_OK);
+        if(enabled){
+            assert(fifo_pages[i]==(uint8_t)((ref[i].address-UINT64_C(0x10000000))/4096u));
+            if(i)assert(fifo_ids[i-1]<fifo_ids[i]);
+        }
+    }
+    advance(900);
+    will_wdsm_peer_stats_t src,dst;
+    assert(will_wdsm_peer_stats(nodes[2].memory,&src)&&!src.frozen);
+    assert(will_wdsm_peer_stats(nodes[3].memory,&dst)&&!dst.waiting);
+    if(enabled)assert(dst.fifo_wait_turns>=3);
+    else assert(!dst.fifo_wait_turns);
+    printf("peer_fifo,%u,stalled=%u,order=%u,%u,%u,turns=%u,reordered=%u,deferred=%u,callbacks=3\n",
+        enabled,stalled,fifo_pages[0],fifo_pages[1],fifo_pages[2],
+        dst.fifo_wait_turns,dst.fifo_wait_reordered,dst.fifo_wait_deferred);
+    assert(will_mem_peer_fault_fifo(nodes[3].memory,!enabled));
+}
 static void test_peer_runtime(void) {
     master=1; size=4; wide=true;
     will_wdsm_memory_t *mem[5]={0};
@@ -524,4 +572,358 @@ static void test_peer_guarded(void) {
     assert(!sigaction(SIGSEGV,&prev,NULL));
     for(unsigned i=0;i<2;++i) {close(guard_fault[i]);close(guard_wake[i]);}
     printf("guarded peer PASS nodes=%u sum=%u native faults=3 ACK loss/partition/stale/locked denied\n",size,x.sum);
+}
+
+
+/* Real authenticated WCP on a controlled link: 6 prior page publications
+ * fill the bounded receipt array, then one/two acquisitions contend. No new
+ * authority merely from a returned receipt; exact page data is checked. */
+static void test_receipt_wake(bool enabled,bool hold_all,bool clean) {
+    peer_nodes();
+    will_mem_ref_t refs[8];
+    for(unsigned i=0;i<8;++i) refs[i]=peer_object();
+    assert(will_mem_peer_receipt_wake(nodes[3].memory,enabled));
+    for(unsigned i=0;i<6;++i){
+        wdsm_result_t a={0};
+        assert(will_mem_acquire(nodes[3].memory,refs[i],900,wdsm_done,&a)==WILL_OK);
+        for(unsigned t=0;t<900&&!a.calls;++t)advance(1);
+        assert(a.calls==1 && a.status==WILL_OK);check_owner_bytes(3,refs[i]);
+        advance(20);
+        uint8_t z=0;assert(will_mem_write(nodes[2].memory,refs[i],0,&z,1)!=WILL_OK);
+    }
+    will_wdsm_peer_stats_t before,after;
+    assert(will_wdsm_peer_stats(nodes[3].memory,&before));
+    if(!clean){drop_src=3;drop_forever=WILL_WCP_P2P_TAKEN;}
+    else duplicate_type=WILL_WCP_P2P_TAKEN;
+    pipeline_result_t r[2]={0};
+    uint64_t start=now;
+    assert(will_mem_acquire(nodes[3].memory,refs[6],hold_all?160:1200,pipeline_done,r)==WILL_OK);
+    if(!hold_all)assert(will_mem_acquire(nodes[3].memory,refs[7],1200,pipeline_done,r+1)==WILL_OK);
+    advance(clean?1:15);
+    assert(!r[0].result.calls && !r[1].result.calls);
+    assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+    assert(after.receipt_wakes==before.receipt_wakes);
+    if(enabled)assert(after.receipt_waits>before.receipt_waits);
+    check_owner_bytes(2,refs[6]);check_owner_bytes(2,refs[7]);
+    if(hold_all){
+        advance(250);
+        assert(r[0].result.calls==1 && r[0].result.status==WILL_ERR_TIMEOUT);
+        check_owner_bytes(2,refs[6]);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&after)&&after.receipt_wakes==before.receipt_wakes);
+        return;
+    }
+    drop_src=drop_forever=0;
+    for(unsigned t=0;t<1200&&(!r[0].result.calls||!r[1].result.calls);++t)advance(1);
+    for(unsigned i=0;i<2;++i){
+        assert(r[i].result.calls==1&&r[i].result.status==WILL_OK);
+        check_owner_bytes(3,refs[i+6]);
+        uint8_t z=0;assert(will_mem_write(nodes[2].memory,refs[i+6],0,&z,1)!=WILL_OK);
+    }
+    assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+    if(enabled)assert(after.receipt_wakes>before.receipt_wakes && after.receipt_wakes-before.receipt_wakes<=2);
+    else assert(after.receipt_wakes==before.receipt_wakes);
+    printf("receipt_wake enabled=%u complete0=%llu complete1=%llu waits=%llu wakes=%llu\n",
+        enabled,(unsigned long long)(r[0].completed-start),(unsigned long long)(r[1].completed-start),
+        (unsigned long long)(after.receipt_waits-before.receipt_waits),(unsigned long long)(after.receipt_wakes-before.receipt_wakes));
+    if(clean){
+        uint64_t fastest=r[0].completed<r[1].completed?r[0].completed:r[1].completed;
+        assert(enabled ? fastest-start<100 : fastest-start>=100);
+    }
+    advance(200);assert(r[0].result.calls==1&&r[1].result.calls==1);
+}
+
+static void test_receipt_wake_unpressured(void) {
+    peer_nodes();will_mem_ref_t ref=peer_object();wdsm_result_t r={0};
+    assert(will_mem_peer_receipt_wake(nodes[3].memory,true));
+    duplicate_type=WILL_WCP_P2P_TAKEN;
+    assert(will_mem_acquire(nodes[3].memory,ref,900,wdsm_done,&r)==WILL_OK);
+    advance(500);assert(r.calls==1 && r.status==WILL_OK);check_owner_bytes(3,ref);
+    will_wdsm_peer_stats_t t;
+    assert(will_wdsm_peer_stats(nodes[3].memory,&t) && !t.receipt_waits && !t.receipt_wakes);
+}
+
+/* R1 operates on real authenticated WCP; only link time and optional
+ * control-credit readiness are simulated. Prepare four published pages
+ * whose broadcast receipts were never individually confirmed. */
+static void test_receipt_drain(const char *mode) {
+    const bool off=!strcmp(mode,"off"), credit=!strcmp(mode,"credit"),
+        short_ctl=!strcmp(mode,"short"), loss=!strcmp(mode,"loss"), offline=!strcmp(mode,"offline");
+    assert(off || credit || short_ctl || loss || offline || !strcmp(mode,"on"));
+    peer_nodes();
+    will_mem_ref_t refs[8];
+    for(unsigned i=0;i<8;++i)refs[i]=peer_object();
+    assert(will_mem_peer_receipt_wake(nodes[3].memory,true));
+    assert(will_mem_peer_receipt_drain(nodes[3].memory,!off));
+    for(unsigned i=0;i<4;++i) {
+        wdsm_result_t a={0};
+        assert(will_mem_acquire(nodes[3].memory,refs[i],900,wdsm_done,&a)==WILL_OK);
+        for(unsigned t=0;t<900&&!a.calls;++t)advance(1);
+        assert(a.calls==1 && a.status==WILL_OK);
+        check_owner_bytes(3,refs[i]);advance(20);
+    }
+    will_wdsm_peer_stats_t before,after;
+    assert(will_wdsm_peer_stats(nodes[3].memory,&before));
+    assert(!before.receipt_drains && !before.receipt_drain_hits);
+    advance(150); /* high historical occupancy alone never transmits */
+    assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+    assert(!after.receipt_drains && after.receipt_occupied==4 && !after.receipt_staged);
+    if(offline){
+        isolated=3;advance(1200);
+        assert(!will_mem_peer_online(nodes[3].memory));
+        wdsm_result_t expired={0};
+        assert(will_mem_acquire(nodes[3].memory,refs[4],160,wdsm_done,&expired)==WILL_OK);
+        advance(250);
+        assert(expired.calls==1 && expired.status==WILL_ERR_TIMEOUT);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&after) && !after.receipt_drains &&
+               after.receipt_occupied==4 && !after.receipt_staged);
+        check_owner_bytes(2,refs[4]);
+        isolated=0;advance(2200);
+        assert(will_mem_peer_online(nodes[3].memory));
+    }
+    if(credit)receipt_credit_block=3;
+    if(loss){drop_src=3;drop_forever=WILL_WCP_P2P_TAKEN;}
+    duplicate_type=WILL_WCP_P2P_TAKEN;
+    completion_t ctl={0};
+    if(short_ctl){
+        /* A real queued short P0 remains ready but temporarily unable to
+         * submit. R1 must not take that slot even with positive headroom. */
+        preflight_node=3;preflight_type=WILL_WCP_ECHO;
+        assert(will_wcp_set_lane_preflight(nodes[3].wcp,true));
+        will_wcp_options_t opt={WILL_WCP_P0,true,0};
+        assert(will_wcp_send(nodes[3].wcp,4,WILL_WCP_ECHO,sample,4,&opt,done,&ctl,NULL)==WILL_WCP_OK);
+    }
+    pipeline_result_t r={0};
+    uint64_t start=now;
+    assert(will_mem_acquire(nodes[3].memory,refs[4],1200,pipeline_done,&r)==WILL_OK);
+    assert(!will_mem_peer_receipt_drain(nodes[3].memory,off));
+    if(short_ctl){
+        advance(10);
+        assert(!ctl.calls);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+        assert(!after.receipt_drains && !after.receipt_drain_hits);
+        preflight_node=preflight_type=0;
+    }
+    for(unsigned t=0;t<1200&&!r.result.calls;++t)advance(1);
+    assert(r.result.calls==1 && r.result.status==WILL_OK);
+    check_owner_bytes(3,refs[4]);
+    advance(30);
+    assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+    if(off||credit)assert(!after.receipt_drains && !after.receipt_drain_hits);
+    else if(!short_ctl) {
+        assert(after.receipt_drains);
+        if(loss)assert(!after.receipt_drain_hits);
+        else assert(after.receipt_drain_hits);
+    }
+    if(short_ctl){
+        advance(100);
+        assert(ctl.calls==1 && ctl.status==WILL_WCP_OK);
+        assert(nodes[4].received==1);
+    }
+    receipt_credit_block=0;
+    if(loss) {
+        /* Let the real reliable ticket expire with no active wait. Its
+         * failure may not authorize reuse or schedule a second attempt.
+         * The exact historical receipt remains for pressure later. */
+        unsigned long long submitted=after.receipt_drains;
+        advance(1700);assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+        assert(!after.receipt_drain_hits && after.receipt_drains==submitted);
+        drop_src=drop_forever=0;
+        advance(1500);
+    }
+    for(unsigned i=0;i<5;++i){
+        check_owner_bytes(3,refs[i]);
+        uint8_t z=0;assert(will_mem_write(nodes[2].memory,refs[i],0,&z,1)!=WILL_OK);
+    }
+    if(!credit && !short_ctl && !loss && !offline){
+        /* Sustained workload crosses the original six-receipt bound and
+         * keeps actual exact ownership and one callback for every page. */
+        for(unsigned i=5;i<8;++i){
+            pipeline_result_t a={0};
+            assert(will_mem_acquire(nodes[3].memory,refs[i],1200,pipeline_done,&a)==WILL_OK);
+            for(unsigned t=0;t<1200&&!a.result.calls;++t)advance(1);
+            assert(a.result.calls==1&&a.result.status==WILL_OK);
+            check_owner_bytes(3,refs[i]);advance(30);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&after) &&
+                   after.receipt_occupied+after.receipt_staged<=6);
+            uint8_t z=0;assert(will_mem_write(nodes[2].memory,refs[i],0,&z,1)!=WILL_OK);
+        }
+    }
+    assert(will_wdsm_peer_stats(nodes[3].memory,&after));
+    if(off)assert(after.receipt_waits>0 && !after.receipt_drains);
+    if(!off&&!credit&&!short_ctl&&!loss&&!offline)assert(!after.receipt_waits && after.receipt_drain_hits>=3 && after.receipt_drains<=4);
+    printf("receipt_drain mode=%s first_elapsed=%llu drains=%llu confirmed=%llu pressure=%llu wakes=%llu\n",
+           mode,(unsigned long long)(r.completed-start),(unsigned long long)after.receipt_drains,
+           (unsigned long long)after.receipt_drain_hits,(unsigned long long)after.receipt_waits,
+           (unsigned long long)after.receipt_wakes);
+    assert(r.result.calls==1);
+}
+
+/* Only genuine authenticated page traffic is delivered. The model may
+ * delay/duplicate that exact existing frame; it does not fabricate authority. */
+static void receipt_unique(will_mem_ref_t ref,unsigned expected,bool allow_empty) {
+    unsigned count=0;
+    for(unsigned id=1;id<=size;++id){
+        uint8_t byte=0;
+        if(will_mem_read(nodes[id].memory,ref,0,&byte,1)==WILL_OK){
+            assert(byte==19 && (!expected || id==expected));
+            ++count;
+        }
+    }
+    assert(count<=1 && (allow_empty || count==1));
+}
+static unsigned receipt_move(will_mem_ref_t ref,unsigned dst) {
+    pipeline_result_t a={0};
+    uint64_t start=now;
+    assert(will_mem_acquire(nodes[dst].memory,ref,2800,pipeline_done,&a)==WILL_OK);
+    for(unsigned t=0;t<2800&&!a.result.calls;++t){advance(1);receipt_unique(ref,0,true);}
+    assert(a.result.calls==1 && a.result.status==WILL_OK);
+    check_owner_bytes(dst,ref);receipt_unique(ref,dst,false);
+    advance(20);
+    assert(a.result.calls==1);
+    return (unsigned)(a.completed-start);
+}
+static void receipt_check_stats(uint64_t *proofs,uint64_t *waits,unsigned *peak) {
+    *proofs=*waits=0;
+    for(unsigned i=1;i<=size;++i){
+        will_wdsm_peer_stats_t s;
+        assert(will_wdsm_peer_stats(nodes[i].memory,&s));
+        assert(s.receipt_occupied+s.receipt_staged<=6);
+        *proofs+=s.receipt_reacquire_proofs;
+        *waits+=s.receipt_waits;
+        if(s.receipt_occupied>*peak)*peak=s.receipt_occupied;
+    }
+}
+static void test_receipt_proof(const char *mode) {
+    bool off=!strcmp(mode,"off"),fixed=!strcmp(mode,"fixed"),
+        delayed=!strcmp(mode,"delayed"),reboot=!strcmp(mode,"reboot"),frozen=!strcmp(mode,"frozen"),wake=!strcmp(mode,"wake"),generation=!strcmp(mode,"generation");
+    assert(off||fixed||delayed||reboot||frozen||wake||generation||!strcmp(mode,"on"));
+    peer_nodes_count(3);
+    will_mem_ref_t ref=peer_object();
+    receipt_proof_ref=ref;receipt_proof_monitor=true;
+    for(unsigned i=1;i<=size;++i){
+        assert(will_mem_peer_receipt_wake(nodes[i].memory,true));
+        assert(will_mem_peer_receipt_proof(nodes[i].memory,!off));
+    }
+    uint64_t proofs=0,waits=0;unsigned peak=0;
+    if(wake){
+        /* Fill B's six historical receipts; B->C on a distinct page
+         * changes its route, not the old receipt. A's later direct
+         * publication of that page can unblock an unrelated request. */
+        will_mem_ref_t refs[7];refs[0]=ref;
+        for(unsigned i=1;i<7;++i)refs[i]=peer_object();
+        for(unsigned i=0;i<6;++i)receipt_move(refs[i],3);
+        receipt_move(refs[0],1);
+        will_wdsm_peer_stats_t st;
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==6);
+        drop_src=3;drop_forever=WILL_WCP_P2P_TAKEN;
+        pipeline_result_t wait={0};
+        assert(will_mem_acquire(nodes[3].memory,refs[6],1200,pipeline_done,&wait)==WILL_OK);
+        advance(10);
+        assert(!wait.result.calls);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_waits&&!st.receipt_wakes);
+        receipt_move(refs[0],2);
+        for(unsigned t=0;t<1200&&!wait.result.calls;++t)advance(1);
+        assert(wait.result.calls==1&&wait.result.status==WILL_OK);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_reacquire_proofs==1&&st.receipt_wakes==1);
+        assert(st.receipt_occupied+st.receipt_staged<=6);
+        check_owner_bytes(2,refs[0]);check_owner_bytes(3,refs[6]);
+        receipt_unique(refs[0],2,false);receipt_unique(refs[6],3,false);
+        drop_src=drop_forever=0;advance(1800);
+        assert(wait.result.calls==1);
+        return;
+    }
+    if(delayed||reboot||generation){
+        /* A=2, B=3, C=1. B's historical receipt from A can be
+         * retired ONLY by A's own later, non-replayed publication. */
+        receipt_move(ref,3); receipt_move(ref,1);
+        will_wdsm_peer_stats_t st;
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==1&&!st.receipt_reacquire_proofs);
+        receipt_proof_hold_src=2; receipt_proof_hold_dst=3;
+        receipt_move(ref,2);
+        assert(receipt_proof_held.length && receipt_proof_held.src==2);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==1&&!st.receipt_reacquire_proofs);
+        receipt_proof_hold_src=receipt_proof_hold_dst=0;
+        uint8_t address[6];mac(address,2);
+        if(generation){
+            /* Real old-generation packet is held until a new allocation
+             * reuses this logical page; no change to packet or HMAC. */
+            wdsm_result_t retired={0};
+            assert(will_mem_free(nodes[2].memory,ref,1800,wdsm_done,&retired)==WILL_OK);
+            advance(1900);
+            assert(retired.calls==1 && retired.status==WILL_OK);
+            will_mem_ref_t next=peer_object();
+            assert(next.address==ref.address && next.generation!=ref.generation);
+            receipt_proof_ref=next;
+            receipt_move(next,3);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st));
+            unsigned occupied=st.receipt_occupied;
+            uint64_t proofs_before=st.receipt_reacquire_proofs;
+            will_wcp_receive(nodes[3].wcp,address,receipt_proof_held.data,receipt_proof_held.length);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&
+                st.receipt_occupied==occupied && st.receipt_reacquire_proofs==proofs_before);
+            check_owner_bytes(3,next);receipt_unique(next,3,false);
+            uint8_t z=0;
+            assert(will_mem_read(nodes[3].memory,ref,0,&z,1)!=WILL_OK);
+        }else if(reboot){
+            /* A's reboot cannot certify custody in the old boot. */
+            cluster_node(2,2);assert(will_txn_enable_peer_pages(nodes[2].txn));
+            nodes[2].addresses=will_gaddr_create(nodes[2].wcp,nodes[2].txn,0x10000000,4096);
+            nodes[2].memory=will_wdsm_memory_create(nodes[2].wcp,nodes[2].txn,nodes[2].addresses);
+            assert(nodes[2].memory);advance(1800);
+            will_wcp_receive(nodes[3].wcp,address,receipt_proof_held.data,receipt_proof_held.length);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&!st.receipt_reacquire_proofs);
+            receipt_unique(ref,0,true);
+            uint8_t b=0;
+            for(unsigned i=1;i<=size;++i)assert(will_mem_read(nodes[i].memory,ref,0,&b,1)!=WILL_OK);
+        }else{
+            /* Actual delayed positive proof retires exactly the cached
+             * receipt; duplicate and old arrival after a newer receipt do not. */
+            will_wcp_receive(nodes[3].wcp,address,receipt_proof_held.data,receipt_proof_held.length);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==0&&st.receipt_reacquire_proofs==1);
+            will_wcp_receive(nodes[3].wcp,address,receipt_proof_held.data,receipt_proof_held.length);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_reacquire_proofs==1);
+            receipt_move(ref,3);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==1);
+            will_wcp_receive(nodes[3].wcp,address,receipt_proof_held.data,receipt_proof_held.length);
+            assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==1&&st.receipt_reacquire_proofs==1);
+            receipt_unique(ref,3,false);
+        }
+        return;
+    }
+    if(frozen){
+        /* B's lost TAKEN keeps prior source A frozen. A handoff from B
+         * to another target is not proof that A's old extent was freed. */
+        drop_src=3;drop_forever=WILL_WCP_P2P_TAKEN;
+        receipt_move(ref,3);receipt_move(ref,1);
+        will_wdsm_peer_stats_t st;
+        assert(will_wdsm_peer_stats(nodes[2].memory,&st)&&st.frozen==1);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==1&&!st.receipt_reacquire_proofs);
+        wdsm_result_t expired={0};
+        will_status_t rc=will_mem_acquire(nodes[2].memory,ref,160,wdsm_done,&expired);
+        advance(250);
+        /* A frozen page may reject immediately or asynchronously, but never
+         * report success while its old physical extent remains. */
+        if(rc==WILL_OK)assert(expired.calls==1 && expired.status!=WILL_OK);
+        else assert(rc==WILL_ERR_BUSY && !expired.calls);
+        receipt_unique(ref,1,false);
+        assert(will_wdsm_peer_stats(nodes[2].memory,&st)&&st.frozen==1);
+        assert(will_wdsm_peer_stats(nodes[3].memory,&st)&&st.receipt_occupied==1&&!st.receipt_reacquire_proofs);
+        drop_src=drop_forever=0;advance(1700);
+        assert(will_wdsm_peer_stats(nodes[2].memory,&st)&&!st.frozen);
+        receipt_move(ref,2);receipt_unique(ref,2,false);
+        return;
+    }
+    unsigned cur=2;
+    uint64_t sum=0;
+    duplicate_type=WILL_WCP_P2P_TAKEN;
+    for(unsigned i=0;i<42;++i){
+        unsigned dst=fixed?(cur==2?3:2):cur%3+1;
+        sum+=receipt_move(ref,dst);cur=dst;
+        receipt_check_stats(&proofs,&waits,&peak);
+    }
+    if(fixed)assert(!proofs && !waits && peak<=1);
+    else if(off)assert(!proofs && waits>0 && peak==6);
+    else assert(proofs>=30 && !waits && peak<=2);
+    printf("receipt_proof mode=%s moves=42 mean_ms=%.3f proofs=%llu waits=%llu peak=%u event_checks=%llu\n",
+           mode,(double)sum/42,(unsigned long long)proofs,(unsigned long long)waits,peak,(unsigned long long)receipt_proof_checks);
 }

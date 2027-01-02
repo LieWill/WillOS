@@ -5,9 +5,9 @@
 
 typedef struct {
     struct { size_t n; uint8_t bytes[WILL_WCP_MAX_FRAME]; } frames[32];
-    unsigned count, completed, rejected, received, max_frames;
+    unsigned count, completed, rejected, received, max_frames, expired;
     uint64_t clock;
-    bool block_piggy;
+    bool block_piggy, block_bundle;
 } link_t;
 
 static bool sign_frame(void *ctx, const uint8_t *key, size_t key_length,
@@ -22,8 +22,9 @@ static will_wcp_status_t capture(void *ctx, const uint8_t address[6],
     (void)address;
     link_t *link = ctx;
     will_wcp_header_t h;size_t hdr;
-    if(link->block_piggy&&will_wcp_inspect(data,n,&h,&hdr)&&(h.flags&WILL_WCP_PIGGYBACK))
-        return WILL_WCP_BUSY;
+    if((link->block_piggy||link->block_bundle)&&will_wcp_inspect(data,n,&h,&hdr)&&
+       ((link->block_piggy&&(h.flags&WILL_WCP_PIGGYBACK)) ||
+        (link->block_bundle&&(h.flags&WILL_WCP_BUNDLE)))) return WILL_WCP_BUSY;
     assert(link->count < 32 && n <= WILL_WCP_MAX_FRAME);
     link->frames[link->count].n = n;
     memcpy(link->frames[link->count++].bytes, data, n);
@@ -582,7 +583,477 @@ static void p2p_capability_legacy(void) {
     assert(modern->peers[1].status.online&&!will_wcp_peer_p2p_ack(modern,1));
     free(old);free(modern);
 }
+static void mux_on(will_wcp_t *a, will_wcp_t *b) {
+    a->config.control_mux = b->config.control_mux = true;
+    assert(will_wcp_set_control_mux(a, true) && will_wcp_set_control_mux(b, true));
+    a->peers[b->config.local_id].status.control_mux = true;
+    b->peers[a->config.local_id].status.control_mux = true;
+}
+static void mux_handshake(bool both) {
+    link_t a={0}, b={0};
+    will_wcp_t *x=endpoint(&a,1), *y=endpoint(&b,2);
+    x->config.control_mux=true;
+    y->config.control_mux=both;
+    x->peers[2].status.online=y->peers[1].status.online=false;
+    assert(will_wcp_set_control_mux(x,true));
+    assert(will_wcp_set_control_mux(y,true)==both);
+    net_probe(x,0,1000); net_probe(y,0,1000);
+    will_wcp_flush(x); will_wcp_flush(y);
+    deliver_frame(&a,0,y); deliver_frame(&b,0,x);
+    will_wcp_flush(x); will_wcp_flush(y);
+    deliver_frame(&a,1,y); deliver_frame(&b,1,x);
+    assert(x->peers[2].status.online && y->peers[1].status.online);
+    assert(x->peers[2].status.frame_limit==1470 && y->peers[1].status.frame_limit==1470);
+    assert(x->peers[2].status.control_mux==both && y->peers[1].status.control_mux==both);
+    net_lose_peer(x,&x->peers[2]);
+    assert(!x->peers[2].status.control_mux);
+    free(x); free(y);
+}
+static void mux_controls(bool enabled, bool capable) {
+    static uint8_t page[4096];
+    link_t a={0}, b={0};
+    will_wcp_t *x=endpoint(&a,1), *y=endpoint(&b,2);
+    mux_on(x,y);
+    if (!capable) y->peers[1].status.control_mux=false;
+    assert(will_wcp_set_control_mux(y,enabled));
+    enqueue_echo(x,101,WILL_WCP_P0,&a);
+    enqueue_echo(x,102,WILL_WCP_P1,&a);
+    will_wcp_options_t op={WILL_WCP_P2,true,103};
+    assert(will_wcp_send(x,2,WILL_WCP_ECHO,page,sizeof page,&op,complete_ack,&a,NULL)==WILL_WCP_OK);
+    will_wcp_flush(x);
+    assert(a.count==5);
+    uint8_t ack=WILL_WCP_P0, nack=WILL_WCP_P1, window[9]={WILL_WCP_P2,1};
+    y->control_cursor=CONTROL_SLOTS-1; /* queue wraps */
+    assert(net_control(y,1,WILL_WCP_ACK,1,1,&ack,1));
+    assert(net_control(y,1,WILL_WCP_NACK,1,1,&nack,1));
+    assert(net_control(y,1,WILL_WCP_WINDOW,1,1,window,9));
+    if (enabled && capable) {
+        /* One temporary backpressure refusal must not consume any child. */
+        b.block_piggy=true;
+        will_wcp_flush(y); assert(b.count==0 && y->control_count==3);
+        b.block_piggy=false;
+    }
+    will_wcp_flush(y);
+    assert(!y->control_count);
+    assert(b.count==(enabled&&capable?1u:3u));
+    assert(y->stats.mux_control_tx==(unsigned)(enabled&&capable));
+    if (enabled&&capable) {
+        /* Bad carrier authentication must not partially complete a ticket. */
+        b.frames[0].bytes[b.frames[0].n-1]^=1;
+        deliver_frame(&b,0,x);
+        assert(x->stats.auth_failed==1&&!a.completed&&!a.rejected);
+        b.frames[0].bytes[b.frames[0].n-1]^=1;
+    }
+    for(unsigned i=0;i<b.count;++i) deliver_frame(&b,i,x);
+    assert(a.completed==1 && a.rejected==1);
+    assert(x->tx[2].acknowledged==1 && x->tx[2].sent==7);
+    for(unsigned i=0;i<b.count;++i) deliver_frame(&b,i,x);
+    assert(a.completed==1 && a.rejected==1);
+    assert(x->stats.mux_rx==(enabled&&capable?2u:0u));
+    if (enabled&&capable) assert(y->stats.mux_items_tx==2 && x->stats.mux_items_rx==4);
+    printf("mux_controls: negotiated=%u enabled=%u, physical=%u, accepted=%u rejected=%u\n",capable,enabled,b.count,a.completed,a.rejected);
+    free(x); free(y);
+}
+static bool mux_page(will_wcp_t *w, const will_wcp_message_t *m, void *ctx) {
+    (void)w;
+    assert(m->length==4096);
+    for(size_t i=0;i<m->length;++i) assert(m->data[i]==(uint8_t)i);
+    ++((link_t*)ctx)->received;
+    return true;
+}
+static void mux_tail(void) {
+    uint8_t page[4096];
+    for(unsigned i=0;i<sizeof page;++i) page[i]=(uint8_t)i;
+    link_t a={0}, b={0};
+    will_wcp_t *x=endpoint(&a,1), *y=endpoint(&b,2);
+    mux_on(x,y);
+    x->config.heartbeat_ms=y->config.heartbeat_ms=1000;
+    x->peers[2].next_probe=y->peers[1].next_probe=1000;
+    assert(will_wcp_register(y,WILL_WCP_ECHO,mux_page,&b));
+    will_wcp_options_t p0={WILL_WCP_P0,true,17}, p1={WILL_WCP_P1,true,18}, large={WILL_WCP_P2,true,19};
+    uint8_t byte=0;
+    assert(will_wcp_send(y,1,WILL_WCP_ECHO,&byte,1,&p0,complete_ack,&b,NULL)==WILL_WCP_OK);
+    assert(will_wcp_send(y,1,WILL_WCP_ECHO,&byte,1,&p1,complete_ack,&b,NULL)==WILL_WCP_OK);
+    will_wcp_flush(y); assert(b.count==2);
+    assert(will_wcp_send(x,2,WILL_WCP_ECHO,page,sizeof page,&large,complete_ack,&a,NULL)==WILL_WCP_OK);
+    a.max_frames=2; will_wcp_flush(x); assert(a.count==2);
+    uint8_t ack=WILL_WCP_P0,nack=WILL_WCP_P1;
+    assert(net_control(x,2,WILL_WCP_ACK,1,1,&ack,1));
+    assert(net_control(x,2,WILL_WCP_NACK,1,1,&nack,1));
+    /* The scheduler already owes an application turn, not a new hold. */
+    x->control_burst=4; a.max_frames=0;
+    net_flush_budget(x,1);
+    assert(a.count==3 && !x->control_count && x->stats.mux_tail_tx==1);
+    will_wcp_header_t h; size_t hdr;
+    assert(will_wcp_inspect(a.frames[2].bytes,a.frames[2].n,&h,&hdr));
+    assert(h.count==3 && h.fragment==2 && (h.flags&WILL_WCP_PIGGYBACK));
+    /* Deliver the last fragment first; the reply items are independent,
+       but application receives a full 4096 bytes only after reassembly. */
+    deliver_frame(&a,2,y); assert(!b.received && b.completed==1 && b.rejected==1);
+    deliver_frame(&a,0,y); deliver_frame(&a,1,y);
+    assert(b.received==1 && b.completed==1 && b.rejected==1);
+    /* Retry the same retained footer and exact payload after losing ACK.
+       Even with local sending mode disabled, receive policy stays negotiated. */
+    assert(will_wcp_set_control_mux(x,false));
+    will_wcp_advance(x,100);
+    will_wcp_flush(x);
+    bool retried=false;
+    for(unsigned i=3;i<a.count;++i)
+        if(a.frames[i].n==a.frames[2].n && !memcmp(a.frames[i].bytes,a.frames[2].bytes,a.frames[2].n)) {
+            retried=true; deliver_frame(&a,i,y);
+        }
+    assert(retried && b.received==1 && b.completed==1 && b.rejected==1);
+    puts("mux_tail: verified 4096 B, tail-first, two independent replies, exact retained retry");
+    free(x); free(y);
+}
+static void mux_zero_window(void) {
+    static uint8_t page[4096];
+    for(unsigned tail=0;tail<2;++tail) {
+        link_t a={0},b={0};
+        will_wcp_t *x=endpoint(&a,1), *y=endpoint(&b,2);
+        mux_on(x,y);
+        uint8_t window[9]={WILL_WCP_P2}, ack=WILL_WCP_P0, nack=WILL_WCP_P1;
+        if(tail) {
+            will_wcp_options_t large={WILL_WCP_P2,true,99};
+            assert(will_wcp_send(x,2,WILL_WCP_ECHO,page,sizeof page,&large,NULL,NULL,NULL)==WILL_WCP_OK);
+            a.max_frames=2;will_wcp_flush(x);assert(a.count==2);
+        } else assert(net_control(x,2,WILL_WCP_ACK,1,3,&ack,1));
+        assert(net_control(x,2,WILL_WCP_WINDOW,1,2,window,9));
+        assert(net_control(x,2,WILL_WCP_NACK,1,4,&nack,1));
+        if(tail) {
+            /* Natural scheduler debt selects the data tail, but head
+             * BUSY notice may not be replayed in that reliable footer. */
+            x->control_burst=4;a.max_frames=0;
+            net_flush_budget(x,1);
+            assert(a.count==3 && x->control_count==2);
+        }
+        will_wcp_flush(x);
+        assert(a.count==(tail?5u:3u));
+        assert(!x->stats.mux_control_tx && !x->stats.mux_tail_tx);
+        will_wcp_header_t h;size_t hdr;
+        for(unsigned i=0;i<a.count;++i) {
+            assert(will_wcp_inspect(a.frames[i].bytes,a.frames[i].n,&h,&hdr));
+            assert(!(h.flags&WILL_WCP_PIGGYBACK));
+        }
+        assert(will_wcp_inspect(a.frames[tail?3:1].bytes,a.frames[tail?3:1].n,&h,&hdr)
+               && h.type==WILL_WCP_WINDOW && h.length==9);
+        free(x);free(y);
+    }
+    puts("mux_zero_window: standalone BUSY preserved; no control or tail attachment");
+}
+static void mux_invalid(void) {
+    link_t a={0}, b={0};
+    will_wcp_t *x=endpoint(&a,1), *y=endpoint(&b,2);
+    mux_on(x,y);
+    enqueue_echo(x,1,WILL_WCP_P0,&a); will_wcp_flush(x);
+    /* Valid authenticated wire, malformed second child. First valid ACK
+       must not be delivered if any later record has an invalid kind. */
+    will_wcp_header_t h={.type=WILL_WCP_ACK,.flags=WILL_WCP_AUTH|WILL_WCP_PIGGYBACK,
+        .src=2,.dst=1,.epoch=1,.target_epoch=1,.sequence=1,.transaction=1,.count=1,.length=12};
+    uint8_t frame[WILL_WCP_HEADER+12+32], tag[32], mac[6]={0}; mac[5]=2;
+    assert(will_wcp_encode_compact_header(frame,sizeof frame,&h));
+    uint8_t *p=frame+WILL_WCP_HEADER; p[0]=WILL_WCP_P0;
+    p[1]=4|WILL_WCP_P0; will_wcp_write_le(p+2,1,4);
+    p[6]=0xff; will_wcp_write_le(p+7,1,4); p[11]=0x8a;
+    assert(sign_frame(NULL,x->peers[2].key,32,frame,WILL_WCP_HEADER+12,tag));
+    memcpy(frame+WILL_WCP_HEADER+12,tag,16);
+    size_t len=will_wcp_compact(frame,WILL_WCP_HEADER+12+16,&h);
+    will_wcp_receive(x,mac,frame,len);
+    assert(x->stats.invalid==1&&!a.completed&&!a.rejected);
+    /* Valid authentication, but a zero-window child is never a
+       replayable mixed record; a valid base ACK must not partially fire. */
+    uint8_t zero_frame[WILL_WCP_HEADER+15+32];
+    h.length=15;
+    assert(will_wcp_encode_compact_header(zero_frame,sizeof zero_frame,&h));
+    p=zero_frame+WILL_WCP_HEADER;
+    memset(p,0,15);p[0]=WILL_WCP_P0;p[1]=12|WILL_WCP_P2;
+    will_wcp_write_le(p+2,1,4);p[14]=0x8d;
+    assert(sign_frame(NULL,x->peers[2].key,32,zero_frame,WILL_WCP_HEADER+15,tag));
+    memcpy(zero_frame+WILL_WCP_HEADER+15,tag,16);
+    size_t zlen=will_wcp_compact(zero_frame,WILL_WCP_HEADER+15+16,&h);
+    will_wcp_receive(x,mac,zero_frame,zlen);
+    assert(x->stats.invalid==2&&!a.completed);
+    /* A negotiated-only frame must fail closed on an old-capability peer. */
+    x->peers[2].status.control_mux=false;
+    will_wcp_receive(x,mac,frame,len);
+    assert(x->stats.invalid==3&&!a.completed);
+    free(x); free(y);
+}
+static void bundle_on(will_wcp_t *a, will_wcp_t *b) {
+    a->config.control_bundle=b->config.control_bundle=true;
+    assert(will_wcp_set_control_bundle(a,true)&&will_wcp_set_control_bundle(b,true));
+    a->peers[b->config.local_id].status.control_bundle=true;
+    b->peers[a->config.local_id].status.control_bundle=true;
+    a->config.heartbeat_ms=b->config.heartbeat_ms=1000;
+    a->peers[b->config.local_id].next_probe=b->peers[a->config.local_id].next_probe=1000;
+}
+static void bundle_negotiate(bool a_support, bool b_support) {
+    link_t a={0},b={0};will_wcp_t *x=endpoint(&a,1),*y=endpoint(&b,2);
+    x->config.control_bundle=a_support;y->config.control_bundle=b_support;
+    x->peers[2].status.online=y->peers[1].status.online=false;
+    assert(will_wcp_set_control_bundle(x,true)==a_support);
+    assert(will_wcp_set_control_bundle(y,true)==b_support);
+    net_probe(x,0,1000);net_probe(y,0,1000);
+    will_wcp_flush(x);will_wcp_flush(y);
+    will_wcp_header_t h;size_t hdr;
+    assert(will_wcp_inspect(a.frames[0].bytes,a.frames[0].n,&h,&hdr));
+    assert((h.transaction&0x7ffu)==(a_support?BUNDLE_OFFER:1470));
+    deliver_frame(&a,0,y);deliver_frame(&b,0,x);
+    will_wcp_flush(x);will_wcp_flush(y);
+    assert(will_wcp_inspect(a.frames[1].bytes,a.frames[1].n,&h,&hdr));
+    assert(h.type==WILL_WCP_JOIN_REPLY&&h.length==(a_support&&b_support?4u:2u));
+    assert(will_wcp_inspect(b.frames[1].bytes,b.frames[1].n,&h,&hdr));
+    assert(h.length==(a_support&&b_support?4u:2u));
+    deliver_frame(&a,1,y);deliver_frame(&b,1,x);
+    assert(x->peers[2].status.online&&y->peers[1].status.online);
+    assert(x->peers[2].status.frame_limit==1470&&y->peers[1].status.frame_limit==1470);
+    assert(x->peers[2].status.control_bundle==(a_support&&b_support));
+    assert(y->peers[1].status.control_bundle==(a_support&&b_support));
+    x->peers[2].status.control_bundle=false;
+    deliver_frame(&b,1,x); /* stale challenge cannot renegotiate */
+    assert(!x->peers[2].status.control_bundle);
+    net_lose_peer(y,&y->peers[1]);assert(!y->peers[1].status.control_bundle);
+    free(x);free(y);
+}
+static bool bundle_accept(will_wcp_t *w,const will_wcp_message_t *m,void *ctx) {
+    (void)w;link_t *l=ctx;
+    ++l->received;
+    if(m->type==WILL_WCP_P2P_ACQUIRE||m->type==WILL_WCP_P2P_TAKEN_QUERY) {
+        assert(m->length==32 && m->data[0]==(uint8_t)m->transaction);
+        for(size_t i=1;i<m->length;++i) assert(m->data[i]==(uint8_t)(m->transaction+i));
+    } else assert(m->length==1);
+    return m->transaction!=12;
+}
+static void bundle_send(will_wcp_t *w,uint8_t dst,unsigned type,unsigned transaction,link_t *l) {
+    uint8_t data[32];
+    for(unsigned i=0;i<sizeof data;++i)data[i]=(uint8_t)(transaction+i);
+    will_wcp_options_t opt={WILL_WCP_P0,true,transaction};
+    assert(will_wcp_send(w,dst,(will_wcp_type_t)type,data,
+        type==WILL_WCP_ECHO?1u:sizeof data,&opt,complete_ack,l,NULL)==WILL_WCP_OK);
+}
+static void bundle_outer_resign(link_t *l,unsigned idx,will_wcp_t *sender) {
+    will_wcp_header_t h;size_t hdr;uint8_t canonical[WILL_WCP_HEADER+WILL_WCP_MAX_FRAME],tag[32];
+    assert(will_wcp_inspect(l->frames[idx].bytes,l->frames[idx].n,&h,&hdr));
+    h.epoch=sender->config.epoch;h.target_epoch=sender->peers[h.dst].status.epoch;
+    assert(will_wcp_encode_compact_header(canonical,sizeof canonical,&h));
+    memcpy(canonical+WILL_WCP_HEADER,l->frames[idx].bytes+hdr,h.length);
+    assert(sign_frame(NULL,sender->peers[h.dst].key,32,canonical,WILL_WCP_HEADER+h.length,tag));
+    memcpy(l->frames[idx].bytes+hdr+h.length,tag,WILL_WCP_TAG);
+}
+static void bundle_batch(bool enabled,bool capable) {
+    link_t a={0},b={0};will_wcp_t *x=endpoint(&a,1),*y=endpoint(&b,2);
+    bundle_on(x,y);
+    assert(will_wcp_set_control_bundle(x,enabled));
+    if(!capable)x->peers[2].status.control_bundle=false;
+    assert(will_wcp_register(y,WILL_WCP_P2P_ACQUIRE,bundle_accept,&b));
+    assert(will_wcp_register(y,WILL_WCP_P2P_TAKEN_QUERY,bundle_accept,&b));
+    for(unsigned i=11;i<15;++i)
+        bundle_send(x,2,i==14?WILL_WCP_P2P_TAKEN_QUERY:WILL_WCP_P2P_ACQUIRE,i,&a);
+    if(enabled&&capable) {
+        a.block_bundle=true;
+        will_wcp_flush(x);assert(!a.count && !x->stats.bundle_tx);
+        for(unsigned i=0;i<4;++i)assert(!x->tx[i].sequence&&!x->tx[i].sent);
+        a.block_bundle=false;
+    }
+    will_wcp_flush(x);
+    unsigned carriers=a.count;
+    assert(carriers==(enabled&&capable?1u:4u));
+    assert(x->stats.bundle_items_tx==(enabled&&capable?3u:0u));
+    for(unsigned i=0;i<4;++i)assert(x->tx[i].sequence==i+1&&x->tx[i].sent==1&&x->tx[i].attempts[0]==1);
+    if(enabled&&capable) {
+        /* Corrupt an independent child tag, re-sign OUTER carrier. Even
+         * its valid base/first child must not dispatch before full validation. */
+        uint8_t original[WILL_WCP_MAX_FRAME];memcpy(original,a.frames[0].bytes,a.frames[0].n);
+        unsigned first=12+32;
+        unsigned first_len=will_wcp_read_le(original+first,2);
+        unsigned second=first+2+first_len;
+        unsigned second_len=will_wcp_read_le(original+second,2);
+        a.frames[0].bytes[second+2+second_len-1]^=1;
+        bundle_outer_resign(&a,0,x);
+        deliver_frame(&a,0,y);
+        assert(!b.received && !y->stats.bundle_rx && y->stats.auth_failed==1);
+        memcpy(a.frames[0].bytes,original,a.frames[0].n);
+        /* Legacy receiver must not execute an unnegotiated bundle. */
+        y->peers[1].status.control_bundle=false;
+        deliver_frame(&a,0,y);
+        assert(!b.received && y->stats.invalid==1);
+        y->peers[1].status.control_bundle=true;
+    }
+    for(unsigned i=0;i<carriers;++i)deliver_frame(&a,i,y);
+    assert(b.received==4);
+    /* Repeated carrier is just a replay of each independently handled item. */
+    for(unsigned i=0;i<carriers;++i)deliver_frame(&a,i,y);
+    assert(b.received==4);
+    will_wcp_flush(y);
+    unsigned old_reply=b.count;
+    assert(old_reply>0);
+    /* Lose all terminal feedback, retry the independent ticket set. */
+    will_wcp_advance(x,100);will_wcp_flush(x);
+    assert(a.count==carriers+4);
+    for(unsigned i=a.count;i>carriers;--i) {
+        will_wcp_header_t h;size_t hdr;
+        assert(will_wcp_inspect(a.frames[i-1].bytes,a.frames[i-1].n,&h,&hdr));
+        assert(!(h.flags&WILL_WCP_BUNDLE));
+        deliver_frame(&a,i-1,y);
+    }
+    assert(b.received==4);
+    will_wcp_flush(y);
+    for(unsigned i=old_reply;i<b.count;++i)deliver_frame(&b,i,x);
+    assert(a.completed==3&&a.rejected==1);
+    /* Late ACK/NACK from original carrier still may arrive; no second completion. */
+    for(unsigned i=0;i<old_reply;++i)deliver_frame(&b,i,x);
+    assert(a.completed==3&&a.rejected==1);
+    printf("bundle_batch enabled=%u negotiated=%u carriers=%u, independent ACK=3 NACK=1\n",enabled,capable,carriers);
+    free(x);free(y);
+}
+static void bundle_control_both(void) {
+    link_t a={0},b={0};will_wcp_t *x=endpoint(&a,1),*y=endpoint(&b,2);
+    bundle_on(x,y);mux_on(x,y);
+    assert(will_wcp_register(y,WILL_WCP_ECHO,bundle_accept,&b));
+    uint8_t d=0;will_wcp_options_t p0={WILL_WCP_P0,true,20},p1={WILL_WCP_P1,true,21};
+    assert(will_wcp_send(y,1,WILL_WCP_ECHO,&d,1,&p0,complete_ack,&b,NULL)==WILL_WCP_OK);
+    assert(will_wcp_send(y,1,WILL_WCP_ECHO,&d,1,&p1,complete_ack,&b,NULL)==WILL_WCP_OK);
+    will_wcp_flush(y);assert(b.count==2);
+    uint8_t ack=WILL_WCP_P0,nack=WILL_WCP_P1;
+    assert(net_control(x,2,WILL_WCP_ACK,1,1,&ack,1));
+    assert(net_control(x,2,WILL_WCP_NACK,1,1,&nack,1));
+    bundle_send(x,2,WILL_WCP_ECHO,31,&a);bundle_send(x,2,WILL_WCP_ECHO,32,&a);
+    will_wcp_flush(x);assert(a.count==1 && !x->control_count);
+    will_wcp_header_t h;size_t hdr;
+    assert(will_wcp_inspect(a.frames[0].bytes,a.frames[0].n,&h,&hdr));
+    assert(h.type==WILL_WCP_ACK && (h.flags&WILL_WCP_PIGGYBACK) && (h.flags&WILL_WCP_BUNDLE));
+    deliver_frame(&a,0,y);assert(b.completed==1&&b.rejected==1&&b.received==2);
+    deliver_frame(&a,0,y);assert(b.completed==1&&b.rejected==1&&b.received==2);
+    unsigned old=b.count;will_wcp_flush(y);
+    for(unsigned i=old;i<b.count;++i)deliver_frame(&b,i,x);
+    assert(a.completed==2 && x->stats.bundle_items_tx==2 && x->stats.mux_control_tx==1);
+    free(x);free(y);
+}
+static bool bundle_bulk(will_wcp_t*w,const will_wcp_message_t*m,void*ctx) {
+    (void)w;
+    assert(m->length==4096);
+    for(size_t i=0;i<m->length;++i) assert(m->data[i]==(uint8_t)i);
+    ++((link_t*)ctx)->received;return true;
+}
+static void bundle_tail(void) {
+    link_t a={0},b={0};will_wcp_t*x=endpoint(&a,1),*y=endpoint(&b,2);bundle_on(x,y);
+    uint8_t page[4096];for(unsigned i=0;i<sizeof page;++i)page[i]=(uint8_t)i;
+    assert(will_wcp_register(y,WILL_WCP_PAGE_DATA,bundle_bulk,&b));
+    assert(will_wcp_register(y,WILL_WCP_ECHO,bundle_accept,&b));
+    will_wcp_options_t bulk={WILL_WCP_P2,true,50};
+    assert(will_wcp_send(x,2,WILL_WCP_PAGE_DATA,page,sizeof page,&bulk,complete_ack,&a,NULL)==WILL_WCP_OK);
+    a.max_frames=2;will_wcp_flush(x);assert(a.count==2);
+    bundle_send(x,2,WILL_WCP_ECHO,51,&a);
+    /* Existing weighted data turn selects tail, no artificial wait. */
+    x->turn=3;a.max_frames=0;net_flush_budget(x,1);
+    assert(a.count==3&&x->stats.bundle_tail_tx==1);
+    assert(x->stats.tail_trials==1&&x->stats.tail_packed==1);
+    will_wcp_header_t h;size_t hdr;
+    assert(will_wcp_inspect(a.frames[2].bytes,a.frames[2].n,&h,&hdr));
+    assert(h.count==3&&h.fragment==2&&(h.flags&WILL_WCP_BUNDLE));
+    deliver_frame(&a,2,y);assert(b.received==1); /* independently complete child */
+    deliver_frame(&a,0,y);deliver_frame(&a,1,y);assert(b.received==2);
+    deliver_frame(&a,2,y);assert(b.received==2);
+    will_wcp_flush(y);
+    for(unsigned i=0;i<b.count;++i)deliver_frame(&b,i,x);
+    assert(a.completed==2);
+    free(x);free(y);
+}
+static bool deadline_child_hmac(void*ctx,const uint8_t*key,size_t kn,
+              const uint8_t*data,size_t n,uint8_t tag[32]) {
+    link_t*l=ctx;
+    if(n>=WILL_WCP_HEADER && will_wcp_read_le(data+12,4)==72) l->clock=10;
+    return sign_frame(ctx,key,kn,data,n,tag);
+}
+static void expired_child(will_wcp_status_t status,void*ctx) {
+    assert(status==WILL_WCP_TIMEOUT);++((link_t*)ctx)->expired;
+}
+static void bundle_deadline(void) {
+    link_t a={0},b={0};will_wcp_t*x=endpoint(&a,1),*y=endpoint(&b,2);bundle_on(x,y);
+    assert(will_wcp_register(y,WILL_WCP_ECHO,bundle_accept,&b));
+    x->config.transport.deadline_now_ms=actual_clock;
+    x->config.transport.hmac=deadline_child_hmac;
+    a.clock=1;
+    bundle_send(x,2,WILL_WCP_ECHO,71,&a);
+    will_wcp_options_t opt={WILL_WCP_P0,true,72};uint8_t byte=0;
+    assert(will_wcp_send_prefixed_until(x,2,WILL_WCP_ECHO,NULL,0,&byte,1,&opt,5,
+                                     expired_child,&a,NULL)==WILL_WCP_OK);
+    will_wcp_flush(x);
+    assert(a.count==1&&a.expired==1&&!x->stats.bundle_tx);
+    will_wcp_header_t h;size_t hdr;
+    assert(will_wcp_inspect(a.frames[0].bytes,a.frames[0].n,&h,&hdr));
+    assert(h.transaction==71&&!(h.flags&WILL_WCP_BUNDLE)&&h.sequence==1);
+    deliver_frame(&a,0,y);assert(b.received==1);
+    will_wcp_flush(y);deliver_frame(&b,0,x);assert(a.completed==1);
+    free(x);free(y);
+}
+static void bundle_zero_window(void) {
+    link_t a={0},b={0};will_wcp_t*x=endpoint(&a,1),*y=endpoint(&b,2);bundle_on(x,y);mux_on(x,y);
+    uint8_t window[9]={WILL_WCP_P2};
+    assert(net_control(x,2,WILL_WCP_WINDOW,1,1,window,9));
+    bundle_send(x,2,WILL_WCP_ECHO,81,&a);
+    bundle_send(x,2,WILL_WCP_ECHO,82,&a);
+    will_wcp_flush(x);assert(a.count==2);
+    will_wcp_header_t h;size_t hdr;
+    assert(will_wcp_inspect(a.frames[0].bytes,a.frames[0].n,&h,&hdr));
+    assert(h.type==WILL_WCP_WINDOW&&h.length==9&&!(h.flags&(WILL_WCP_BUNDLE|WILL_WCP_PIGGYBACK)));
+    assert(will_wcp_inspect(a.frames[1].bytes,a.frames[1].n,&h,&hdr));
+    assert(h.flags&WILL_WCP_BUNDLE);
+    free(x);free(y);
+}
+static void bundle_replay_edge(void) {
+    link_t a={0},b={0};will_wcp_t*x=endpoint(&a,1),*y=endpoint(&b,2);bundle_on(x,y);
+    assert(will_wcp_register(y,WILL_WCP_ECHO,bundle_accept,&b));
+    bundle_send(x,2,WILL_WCP_ECHO,91,&a);will_wcp_flush(x);
+    assert(a.count==1&&x->tx[0].sequence==1);
+    deliver_frame(&a,0,y);will_wcp_flush(y);assert(b.received==1&&b.count==1);
+    /* Oldest accepted ticket remains outstanding after its ACK was lost;
+     * inject the known terminal history of 63 intervening sequences. */
+    for(uint32_t seq=2;seq<=64;++seq)net_record(&y->peers[1].replay[WILL_WCP_P0],seq,true);
+    x->peers[2].sequence[WILL_WCP_P0]=64;
+    bundle_send(x,2,WILL_WCP_ECHO,92,&a);
+    will_wcp_advance(x,100);net_flush_budget(x,1);
+    assert(a.count==2 && x->tx[0].attempts[0]==2 && !x->tx[1].sequence);
+    will_wcp_header_t h;size_t hdr;
+    assert(will_wcp_inspect(a.frames[1].bytes,a.frames[1].n,&h,&hdr));
+    assert(h.sequence==1&&!(h.flags&WILL_WCP_BUNDLE));
+    deliver_frame(&a,1,y);assert(b.received==1);
+    will_wcp_flush(y);assert(b.count==2);deliver_frame(&b,1,x);assert(a.completed==1);
+    will_wcp_flush(x);assert(a.count==3 && x->tx[1].sequence==65);
+    deliver_frame(&a,2,y);assert(b.received==2);
+    will_wcp_flush(y);deliver_frame(&b,2,x);assert(a.completed==2);
+    free(x);free(y);
+}
+static void bulk_floor_test(void) {
+    static uint8_t page[4096];
+    link_t a={0},b={0};will_wcp_t*x=endpoint(&a,1),*y=endpoint(&b,2);bundle_on(x,y);
+    x->adaptive=true;x->peers[2].rto=20;
+    assert(!will_wcp_set_bulk_rto_floor(x,19)&&!will_wcp_set_bulk_rto_floor(x,101));
+    assert(will_wcp_set_bulk_rto_floor(x,40));
+    will_wcp_options_t bulk={WILL_WCP_P2,true,99};
+    assert(will_wcp_send(x,2,WILL_WCP_ECHO,page,sizeof page,&bulk,NULL,NULL,NULL)==WILL_WCP_OK);
+    will_wcp_flush(x);
+    assert(a.count==3&&x->tx[0].deadline[0]==40&&x->tx[0].deadline[2]==40);
+    assert(x->stats.tail_trials==1&&x->stats.tail_no_candidate==1);
+    will_wcp_advance(x,20);will_wcp_flush(x);assert(a.count==3);
+    /* Real positive progress bitmap reports a gap; fast repair is not
+       delayed by the bulk RTO floor. */
+    uint8_t window[9]={WILL_WCP_P2,4};
+    assert(net_control(y,1,WILL_WCP_WINDOW,1,1,window,9));
+    will_wcp_flush(y);deliver_frame(&b,0,x);
+    will_wcp_flush(x);assert(a.count>3 && x->stats.fast_retries>0);
+    /* Short traffic keeps the original per-peer RTO. */
+    bundle_send(x,2,WILL_WCP_ECHO,101,&a);will_wcp_flush(x);
+    assert(x->tx[1].deadline[0]==40); /* now=20, original 20 */
+    free(x);free(y);
+}
 void test_piggyback(void) {
+    bundle_negotiate(true,true);bundle_negotiate(true,false);bundle_negotiate(false,true);
+    bundle_batch(false,true);bundle_batch(true,false);bundle_batch(true,true);
+    bulk_floor_test();bundle_control_both();bundle_tail();bundle_deadline();bundle_zero_window();bundle_replay_edge();
+    mux_handshake(true); mux_handshake(false);
+    mux_controls(false,true); mux_controls(true,false); mux_controls(true,true);
+    mux_tail(); mux_zero_window(); mux_invalid();
     piggy_negotiate(true);piggy_negotiate(false);
     p2p_capability_legacy();p2p_taken_ticket();
     p2p_ack_case(true,false,false,false,false);

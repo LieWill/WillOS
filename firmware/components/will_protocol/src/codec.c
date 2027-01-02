@@ -11,19 +11,22 @@ void will_wcp_write_le(uint8_t *bytes, uint64_t value, unsigned width) {
 }
 
 static bool valid(const will_wcp_header_t *h, size_t header) {
-    if (!h->type || h->type == 28 || h->type == 29 || h->type >= WILL_WCP_TYPE_COUNT || (h->flags & ~31u) ||
+    if (!h->type || h->type == 28 || h->type == 29 || h->type >= WILL_WCP_TYPE_COUNT || (h->flags & ~63u) ||
         (h->flags & 3) == 3 || !h->src || h->src > WILL_WCP_MAX_NODES ||
         !h->dst || h->dst > WILL_WCP_MAX_NODES || h->src == h->dst ||
         !h->epoch || !h->sequence || !h->count || h->count > 64 ||
         h->fragment >= h->count)
         return false;
-    /* Optional feedback extension is authenticated, compact and single-frame.
-     * Canonical long encoding is used only to sign/verify the compact frame. */
-    if ((h->flags & WILL_WCP_PIGGYBACK) &&
-        (header != WILL_WCP_SHORT_HEADER || h->count != 1 ||
-         h->type <= WILL_WCP_TIME ||
-         !(h->flags & WILL_WCP_AUTH) || !(h->flags & WILL_WCP_RELIABLE)))
-        return false;
+    /* Authenticate the negotiated feedback extension before interpreting it.
+     * It may occupy residual final-fragment space or ride on ACK/NACK/WINDOW. */
+    if (h->flags & (WILL_WCP_PIGGYBACK | WILL_WCP_BUNDLE)) {
+        bool feedback = h->type == WILL_WCP_ACK || h->type == WILL_WCP_NACK ||
+                        h->type == WILL_WCP_WINDOW;
+        if (header == WILL_WCP_HEADER || !(h->flags & WILL_WCP_AUTH) ||
+            (feedback ? h->count != 1 :
+             (h->type <= WILL_WCP_TIME || !(h->flags & WILL_WCP_RELIABLE) ||
+              h->fragment + 1 != h->count))) return false;
+    }
     if (h->type <= WILL_WCP_TIME && (h->count != 1 || (h->flags & 7)))
         return false;
     if (h->type != WILL_WCP_JOIN && !h->target_epoch)

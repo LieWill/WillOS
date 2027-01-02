@@ -1,0 +1,2 @@
+# Canonical definition lives under config/kconfig.
+rsource "../../../config/kconfig/firmware/components/will_wdsm/Kconfig"

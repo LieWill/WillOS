@@ -1,6 +1,21 @@
 #include "net_internal.h"
+#include "willos/flow_trace.h"
+
+/* Adaptive admission affects the next ticket, not its already admitted
+ * siblings. Two later clean full-message completions restore overlap.
+ * The only triggers are an actual fragment retry/uncertain submit or
+ * an authenticated matched empty WINDOW (receiver assembly pressure). */
+void net_multifrag_pressure(will_wcp_t *w, tx_t *tx) {
+    if (!net_tx_multifrag(w,tx) ||
+        (w->multifrag_policy != WILL_WCP_MULTIFRAG_ADAPTIVE &&
+         w->multifrag_policy != WILL_WCP_MULTIFRAG_BIDI)) return;
+    tx->multifrag_pressured = true;
+    w->peers[tx->dst].multifrag_backoff = 2;
+    ++w->stats.multifrag_pressure_events;
+}
 
 void net_finish(will_wcp_t *w, tx_t *tx, will_wcp_status_t result) {
+    WFT_EVENT(WFT_TX_FINISH,tx->type,tx->dst,tx->priority,tx->transaction,tx->sequence,result);
     ++w->progress;
     will_wcp_complete_t done = tx->done;
     void *ctx = tx->ctx;
@@ -13,14 +28,31 @@ void net_finish(will_wcp_t *w, tx_t *tx, will_wcp_status_t result) {
         uint8_t lane = tx->priority;
         peer_t *peer = &w->peers[tx->dst];
         if (tx->count > 1) {
-            peer->cancelled_sequence = tx->sequence;
-            peer->cancelled_lane = lane;
+            if (peer->multi_fragment && peer->cancelled_sequence) {
+                peer->cancelled_second_sequence = tx->sequence;
+                peer->cancelled_second_lane = lane;
+            } else {
+                peer->cancelled_sequence = tx->sequence;
+                peer->cancelled_lane = lane;
+            }
         }
         net_control(w, tx->dst, WILL_WCP_CANCEL, peer->status.epoch,
                     tx->sequence, &lane, 1);
     }
-    if (tx->count > 1 && result == WILL_WCP_OK)
-        w->peers[tx->dst].cancelled_sequence = 0;
+    peer_t *peer = &w->peers[tx->dst];
+    if (tx->sequence && net_tx_multifrag(w,tx) &&
+        (w->multifrag_policy == WILL_WCP_MULTIFRAG_ADAPTIVE ||
+         w->multifrag_policy == WILL_WCP_MULTIFRAG_BIDI)) {
+        if (result == WILL_WCP_TIMEOUT)
+            net_multifrag_pressure(w,tx);
+        else if (result == WILL_WCP_OK && !tx->multifrag_pressured &&
+                 peer->multifrag_backoff)
+            --peer->multifrag_backoff;
+    }
+    if (tx->count > 1 && peer->multifrag_last_ticket == tx->ticket)
+        peer->multifrag_last_ticket = 0;
+    if (tx->count > 1 && result == WILL_WCP_OK && !peer->multi_fragment)
+        peer->cancelled_sequence = 0;
     --w->stats.queue_depth[tx->priority];
     if (tx->length > 256)
         --w->large;
@@ -161,14 +193,18 @@ static void handle_one(will_wcp_t *w, const will_wcp_header_t *h,
         if (tx->dst != h->src || !tx->reliable || !tx->sent ||
             tx->sequence != h->transaction || tx->priority != data[0])
             continue;
+        WFT_EVENT(WFT_ACK_MATCH,h->type,h->src,data[0],tx->transaction,tx->sequence,
+                  h->type==WILL_WCP_WINDOW?(uint32_t)will_wcp_read_le(data+1,8):0);
         if (h->type == WILL_WCP_WINDOW) {
             uint64_t received = will_wcp_read_le(data + 1, 8);
             if (!received && w->peers[h->src].status.compact && tx->count > 1) {
                 /* Receiver has no assembly slot. Wait without consuming
                  * another attempt or extending the message deadline. */
                 ++w->stats.busy_windows;
-                if (!tx->acknowledged && !tx->busy_until)
+                if (!tx->acknowledged && !tx->busy_until) {
+                    net_multifrag_pressure(w,tx);
                     tx->busy_until = w->now + 30;
+                }
                 return;
             }
             received &= tx->sent;

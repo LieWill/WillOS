@@ -63,6 +63,77 @@ config WILL_NET_PIGGYBACK
         revert to standalone feedback for legacy peers or absent capacity.
         Urgent P0, NACK, CANCEL and zero-credit reports retain the existing path.
 
+config WILL_NET_MULTI_FRAGMENT
+    bool "Allow two interleaved segmented transfers to a capable peer"
+    default n
+    help
+        Opt in on both endpoints. Reuses the existing two RX buffers and
+        limits the sum of fresh fragments; legacy peers stay serialized.
+
+config WILL_NET_MULTIFRAG_POLICY
+    int "Segmented transfer admission (0 interleave, 1 burst, 2 adaptive, 3 bidi)"
+    depends on WILL_NET_MULTI_FRAGMENT
+    range 0 3
+    default 0
+    help
+        Complete an older short transfer's initial fragment burst before
+        overlapping the next transfer. Adaptive mode also limits admission
+        on observed retransmission or receive-window pressure. No additional
+        reassembly buffers are allocated; legacy peers stay serialized.
+        Bidi mode retains interleaving but gates a new second ticket on actual
+        same-peer receive, feedback, request, or retry pressure.
+
+config WILL_NET_BULK_RTO_FLOOR_40
+    bool "Experimental 40 ms long-message retry minimum"
+    default n
+    help
+        Optional for sustained bidirectional paged traffic. Does not change
+        short-message RTO, explicit fast gap repair or absolute deadlines.
+        Keep disabled for general workloads until measured for that profile.
+
+config WILL_NET_SINGLE_FAST
+    bool "Skip proven single-ticket admission and empty child searches"
+    default n
+    help
+        Does not bypass transport credit or wire reliability. An opt-in
+        CPU optimization; single-page total delay still depends on workload.
+
+config WILL_NET_CONTROL_BUNDLE
+    bool "Enable negotiated short reliable control-message bundles"
+    default n
+    help
+        Experimental. Pack eligible queued same-peer control messages into
+        a selected frame, including available final-fragment capacity.
+        Requires both authenticated peers to negotiate capability; each
+        child remains independently authenticated and reliable. No waiting
+        timer is introduced.
+
+config WILL_NET_CONTROL_MUX
+    bool "Enable opportunistic authenticated WCP feedback multiplexing"
+    default n
+    help
+        Negotiated mixed ACK/NACK/WINDOW bundling and residual final-fragment
+        attachment; never intentionally holds messages to form a bundle.
+        Independent replay and ticket handling are preserved.
+
+config WILL_NET_PEER_FAIRNESS
+    bool "Fair peer turns and bounded synchronization age boost"
+    default y if WILL_CLUSTER_ENABLE && WILL_WDSM_PEER_PAGES
+    default n
+    help
+        Local owner scheduling only. Prioritize an eligible aged short
+        synchronization transaction, and rank a fresh second large ticket
+        behind another ready peer. Disable for the original weighted policy.
+
+config WILL_NET_SYNC_HEADROOM
+    bool "Reserve driver data headroom for short synchronization messages"
+    depends on WILL_WCP_ENABLE && WILL_CLUSTER_ENABLE
+    default n
+    help
+        Optional A2 policy: reserve one data driver slot only if an eligible
+        single-frame SYNC_OP or SYNC_RESULT is ready. With an unsupported
+        or legacy transport retain its normal driver credit policy.
+
 config WILL_NET_CONTROL_WINDOW
     int "Control-plane pending transmit window"
     range 1 8
@@ -82,5 +153,17 @@ config WILL_NET_CALLBACK_TIMEOUT_MS
     int "MAC transmit callback watchdog (ms)"
     range 10 60000
     default 1000
+
+config WILL_NET_P2P_TAKEN_ACK
+    bool "Default to negotiated P2P receipt ACKs in clusters of 3+ nodes"
+    depends on WILL_CLUSTER_ENABLE && WILL_WDSM_PEER_PAGES
+    default y
+    help
+        In secure peer-page deployments with at least three configured
+        members, advertise compact TAKEN acknowledgment support before
+        JOIN. Two-node defaults retain the previous explicit ACK path;
+        a deployment hook or explicit profile can opt in, including pairs,
+        or the hook can opt out. Unsupported peers use explicit ACKs.
+        No timeout or unmatched message transfers authority.
 
 endmenu

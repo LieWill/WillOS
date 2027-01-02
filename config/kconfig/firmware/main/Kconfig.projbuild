@@ -85,6 +85,14 @@ menu "WillOS WCP"
         bool "Allow service with a synchronized majority including the leader"
         depends on WILL_CLUSTER_ENABLE
         default n
+    config WILL_RUNTIME_OWNER_SELF_WAKE_ELISION
+        bool "Elide redundant runtime owner self notifications"
+        depends on WILL_CLUSTER_ENABLE
+        default n
+        help
+            Publish service readiness but omit a native owner task's
+            notification to itself. Preserve worker and interrupt wakes,
+            readiness rechecks and all service deadlines.
     config WILL_TELEMETRY_PERIOD_MS
         int "Minimum interval for serial telemetry (ms, 0 disables)"
         depends on WILL_CLUSTER_ENABLE

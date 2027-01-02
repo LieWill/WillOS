@@ -106,12 +106,18 @@ typedef struct {
     uint64_t calls, last_update_ms, max_gap_ms;
     uint64_t transport_dirty_updates, explicit_dirty_updates, idle_updates;
     uint64_t prepare_wait_calls, deadline_cached_updates;
+    uint64_t action_runs, action_pressure_yields;
+    uint64_t self_wakes_elided;
     uint64_t service_polls[WILL_RUNTIME_SERVICE_COUNT];
     uint64_t deadline_scans[WILL_RUNTIME_SERVICE_COUNT];
     uint64_t deadline_skips[WILL_RUNTIME_SERVICE_COUNT];
 } will_runtime_owner_stats_t;
 /* Owner only; gaps include intentional idle sleeps. */
 void will_runtime_owner_stats(const will_runtime_t *, will_runtime_owner_stats_t *);
+/* Owner only. Dynamic control-pressure action budget, disabled by default. */
+bool will_runtime_set_control_budget(will_runtime_t *, bool enabled);
+/* Owner only; default off. Leave worker/ISR notifications unchanged. */
+bool will_runtime_set_owner_self_wake_elision(will_runtime_t *, bool enabled);
 /* Close cancels blocking page pulls and may return BUSY while workers exit.
  * Retry until shutdown completes. Closing stops admission of new requests.
  * Call from the owning loop outside protocol callbacks. */

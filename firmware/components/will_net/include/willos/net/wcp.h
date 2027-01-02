@@ -48,9 +48,21 @@ typedef struct {
     uint64_t (*now_us)(void *ctx);
     /* Optional monotonic clock in the same domain as advance, for expiry. */
     uint64_t (*deadline_now_ms)(void *ctx);
+    /* Optional fixed-PHY dynamic data admission cap. Owner only.
+     * ready=false restores ordinary windows; true reserves control headroom.
+     * Return false on unsupported/inactive transport; no new async work. */
+    bool (*set_data_headroom)(void *ctx,bool ready);
+    /* Positive, side-effect-free control-credit readiness, unknown=false. */
+    bool (*control_credit_ready)(void *ctx);
 } will_wcp_transport_t;
 
 typedef enum { WILL_TIME_SYNC_LEGACY = 0, WILL_TIME_SYNC_CONSUMER_ONLY } will_time_sync_policy_t;
+typedef enum {
+    WILL_WCP_MULTIFRAG_INTERLEAVE = 0,
+    WILL_WCP_MULTIFRAG_BURST,
+    WILL_WCP_MULTIFRAG_ADAPTIVE,
+    WILL_WCP_MULTIFRAG_BIDI
+} will_wcp_multifrag_policy_t;
 
 typedef struct {
     uint8_t local_id, time_reference, slot_count;
@@ -73,8 +85,20 @@ typedef struct {
     /* Opt-in; authenticated compact peers negotiate support at JOIN.
      * At most 2ms hold for a newly accepted CODE_DATA terminal ACK. */
     bool piggyback;
+    /* Negotiated opportunistic ACK/NACK/WINDOW multiplexing. */
+    bool control_mux;
+    /* Negotiated independent short-ticket bundling, no intentional hold. */
+    bool control_bundle;
     /* Optional negotiated P2P terminal receipt ACK; zero keeps explicit ACK. */
     bool p2p_taken_ack;
+    /* Opt-in: negotiate two independent reassemblies per authenticated
+     * compact peer, while sharing the existing fragment credit window. */
+    bool multi_fragment;
+    /* Local scheduling policy. Zero keeps the original interleaving candidate.
+     * BURST overlaps only after the older transfer's fresh burst is submitted.
+     * ADAPTIVE additionally requires available whole-burst credit and no
+     * recent receiver backpressure/loss or ready same-peer short P0. */
+    uint8_t multifrag_policy;
     size_t peer_count;
     will_wcp_peer_t peers[WILL_WCP_MAX_NODES - 1];
     will_wcp_transport_t transport;
@@ -83,7 +107,7 @@ typedef struct {
     bool clock_consumer;
 } will_wcp_config_t;
 typedef struct {
-    bool online, clock_valid, compact, piggyback;
+    bool online, clock_valid, compact, piggyback, control_mux, control_bundle;
     uint16_t frame_limit, rto_ms;
     will_wcp_role_t role;
     uint64_t epoch, seen_ms;
@@ -105,6 +129,11 @@ typedef struct {
      * replaces one queued control frame (possibly already an ACK batch). */
     uint64_t piggyback_tx, piggyback_reused, piggyback_rx, piggyback_fallback;
     uint64_t piggyback_ack_items, piggyback_window_items;
+    uint64_t mux_control_tx, mux_tail_tx, mux_rx, mux_items_tx, mux_items_rx;
+    /* Physical carriers and independently authenticated logical children. */
+    uint64_t bundle_tx, bundle_tail_tx, bundle_rx, bundle_items_tx, bundle_items_rx;
+    /* Successful selected and negotiated fragmented tails only. */
+    uint64_t tail_trials, tail_no_room, tail_no_candidate, tail_guarded, tail_packed;
     /* fragment_retries and fast_retries are overlapping subsets of retries.
      * busy_windows counts received backpressure notices, not retry attempts. */
     uint64_t fragment_retries, busy_windows, control_boosts; /* extra P0 send attempts */
@@ -115,6 +144,14 @@ typedef struct {
     uint64_t queue_max_wait_ms[3], rtt_total_ms, rtt_count, rtt_max_ms;
     uint32_t queue_depth[3], queue_peak[3], reassembly_used, reassembly_peak;
     uint32_t rtt_p50_ms, rtt_p95_ms, rtt_p99_ms;
+    /* Successfully switched to another still-outstanding fragment ticket;
+     * peer peak measures actual occupied RX slots from one authenticated peer. */
+    uint64_t multifrag_interleaves;
+    uint64_t qos_short_boosts,qos_peer_switches,qos_fresh_deferred;
+    uint64_t single_fast_admit,single_fast_bundle_skip; /* successful submits only */
+    uint64_t multifrag_overlap_starts, multifrag_pressure_events;
+    uint64_t multifrag_bidi_defers; /* unique prospective second tickets deferred */
+    uint8_t multifrag_peer_peak;
 } will_wcp_stats_t;
 typedef struct {
     uint8_t peer;
@@ -201,6 +238,30 @@ will_wcp_send_prefixed_until(will_wcp_t *w, uint8_t dst, will_wcp_type_t type,
 void will_wcp_response_queued(will_wcp_t *);
 /* Same authenticated compact session negotiated immediate P2P reply ACK. */
 bool will_wcp_peer_p2p_ack(const will_wcp_t *, uint8_t peer);
+bool will_wcp_peer_multifrag(const will_wcp_t *, uint8_t peer);
+/* Owner-only send policy; requires capability at create, and no outstanding
+ * fragmented tickets while changing. The receiver keeps the negotiated cap. */
+bool will_wcp_set_multi_fragment(will_wcp_t *, bool enabled);
+/* Owner only; skip proven empty peer scans, never change credit or wire policy. */
+bool will_wcp_set_single_fast(will_wcp_t *, bool enabled);
+/* Local owner-only experiments, default disabled. Headroom requires positive
+ * backend capability + credit waiting; no wire or peer capability changes. */
+bool will_wcp_set_data_headroom(will_wcp_t *,bool enabled);
+/* Local narrowing of enabled headroom to eligible SYNC_OP/RESULT only.
+ * Default false retains the original all-ready-control candidate. */
+bool will_wcp_set_headroom_business_only(will_wcp_t *,bool enabled);
+bool will_wcp_set_peer_fairness(will_wcp_t *,bool enabled);
+bool will_wcp_control_credit_ready(const will_wcp_t *);
+/* No eligible foreground control, and actual positive control credit. */
+bool will_wcp_background_control_ready(const will_wcp_t *);
+/* Optional owner-only safe RX boundary hook. Not called in network callbacks,
+ * ISR, or while a received packet is still borrowed. */
+bool will_wcp_set_rx_ready_hook(will_wcp_t *,bool (*pending)(void *),
+                                void (*notify)(void *),void *ctx);
+bool will_wcp_set_multifrag_policy(will_wcp_t *, will_wcp_multifrag_policy_t);
+/* Remaining clean completions (0..2) before Adaptive allows another
+ * overlapping admission; zero for a peer without the negotiated capability. */
+uint8_t will_wcp_multifrag_backoff(const will_wcp_t *, uint8_t peer);
 /* Owner-only local receive policy. Both peers must have enabled the JOIN
  * capability in their creation config. Toggling policy does not renegotiate. */
 void will_wcp_set_taken_ack(will_wcp_t *, bool enabled);
@@ -324,6 +385,10 @@ bool will_wcp_set_control_guard(will_wcp_t *, uint16_t age_ms);
  * within a bounded budget; protected control barriers retain FIFO order.
  * Adaptive secure compact receive uses bounded progress/gap feedback. */
 bool will_wcp_set_feedback_priority(will_wcp_t *, bool enabled);
+/* Outbound policy only; negotiated receive remains enabled. Owner task. */
+bool will_wcp_set_control_mux(will_wcp_t *, bool enabled);
+/* Owner-only outbound switch, negotiated receive remains enabled. */
+bool will_wcp_set_control_bundle(will_wcp_t *, bool enabled);
 /* Optional owner-only pre-encode window check. Does not change lane ordering,
  * credit limits, peer rate, retry budget, or packet validity. */
 bool will_wcp_set_lane_preflight(will_wcp_t *, bool enabled);
@@ -336,6 +401,8 @@ bool will_wcp_set_feedback_grace(will_wcp_t *, uint16_t ms);
 /* Owner-only. Does not alter existing ticket deadlines or reset estimates.
  * The optional static compact feedback margin is not added to multi-RTO. */
 bool will_wcp_set_multi_rto(will_wcp_t *, bool enabled);
+/* Local experiment: 0 unchanged; 20..100ms floor for adaptive bulk RTO. */
+bool will_wcp_set_bulk_rto_floor(will_wcp_t *, uint16_t ms);
 /* Current class estimate (or conservative initial value), 0 for invalid
  * peer/count or fixed retry policy. No side effects, owner-only. */
 uint16_t will_wcp_multi_rto(const will_wcp_t *, uint8_t peer, unsigned fragments);

@@ -1,0 +1,63 @@
+config WILL_WDSM_MULTI_FAULT
+    bool "Two controlled C61 data-fault workers (experimental)"
+    depends on IDF_TARGET_ESP32C61 && !SECURE_ENABLE_TEE
+    depends on WILL_TEST_DUAL_GUARD || WILL_WDSM_TRANSPARENT_PAGES
+    default n
+    help
+        Independent, bounded data-fault contexts for the guarded 1 MiB
+        backing. The single-core scheduler restores the chosen task's PMA
+        grants; the network owner runs with the broad guard denying access.
+        Code execution remains a single scope. Disable if the supported
+        SDK lacks the external vTaskSwitchContext call.
+
+config WILL_WDSM_FAULT_FIFO
+    bool "FIFO transparent fault and peer-page owner admissions (experimental)"
+    default n
+    help
+        Dispatch ready controlled faults and peer-page waits by admission
+        order instead of physical slot. Batch ready task notifications
+        at the end of the same owner service turn. No protocol change.
+
+
+config WILL_WDSM_FAULT_EARLY_WAKE
+    bool "Notify already-ready transparent workers at RX feedback boundary"
+    depends on WILL_WDSM_MULTI_FAULT && WILL_WDSM_FAULT_FIFO && WILL_WDSM_TRANSPARENT_PAGES
+    default n
+    help
+        Experimental early notification after a verified RX packet has been
+        returned and a bounded best-effort control feedback opportunity.
+        No change to page authority, generation checks or physical grants.
+
+config WILL_WDSM_RECEIPT_WAKE
+    bool "Wake one capacity-blocked page acquisition on confirmed receipt release"
+    default y if WILL_CLUSTER_ENABLE && WILL_WDSM_PEER_PAGES
+    default n
+    help
+        For repeated multi-owner page transfers, advance one oldest
+        capacity-blocked retry after a confirmed TAKEN receipt frees a slot.
+        Keep all ownership and session checks, existing receipt count, and
+        the original retry deadline as a fallback. Disable this setting to
+        retain the legacy polling policy. Outside the peer-page cluster
+        profile it remains disabled by default.
+
+config WILL_WDSM_RECEIPT_DRAIN
+    bool "Proactively drain one proven pending page receipt when control is idle"
+    depends on WILL_WDSM_PEER_PAGES
+    default n
+    help
+        Optional conservative receipt cleanup using actual control credit;
+        never bypasses existing session, generation, lease, custody or
+        terminal callback checks. Leave disabled for latency-sensitive
+        workloads until verified under the intended load.
+
+config WILL_WDSM_RECEIPT_PROOF
+    bool "Reclaim a retained receipt after verified successor publication"
+    depends on WILL_CLUSTER_ENABLE && WILL_WDSM_PEER_PAGES
+    default y
+    help
+        Reclaim only a retained historical receipt when a directly
+        authenticated successor publication proves the prior source has
+        relinquished its frozen extent. Check page, generation, serial,
+        bytes, endpoint and boot epoch; never reclaim a page or grant
+        ownership from this proof. Unmatched requests keep ordinary receipt
+        confirmation. Disable to retain the previous receipt policy.

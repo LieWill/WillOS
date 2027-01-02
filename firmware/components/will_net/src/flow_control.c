@@ -1,4 +1,5 @@
 #include "willos/short_trace.h"
+#include "willos/flow_trace.h"
 #include "net_internal.h"
 
 static bool slot_open(const will_wcp_t *w) {
@@ -39,7 +40,109 @@ static int terminal_probe(const will_wcp_t *w, const tx_t *tx) {
     return -1;
 }
 
-static int eligible(will_wcp_t *w, tx_t *tx) {
+bool net_tx_multifrag(const will_wcp_t *w, const tx_t *tx) {
+    return tx->count > 1 && w->multifrag_enabled &&
+           will_wcp_peer_multifrag(w,tx->dst);
+}
+
+/* Admit at most two active large tickets. A queued ticket cannot leapfrog
+ * older queued ones just because the latter uses a different priority.
+ * Existing reliable sequence-window safety applies to every ticket. */
+bool will_wcp_set_single_fast(will_wcp_t *w,bool enabled){
+    if(!w)return false;
+    w->single_fast=enabled;
+    return true;
+}
+static bool tx_admission(const will_wcp_t *w, const tx_t *tx,
+                         unsigned *other_pending, bool *bidi_defer) {
+    if(net_single_fast(w)){
+        *other_pending=0;
+        *bidi_defer=false;
+        return true;
+    }
+    const bool multi = net_tx_multifrag(w,tx);
+    const bool bidi = multi && w->multifrag_policy == WILL_WCP_MULTIFRAG_BIDI;
+    const bool burst = multi && (w->multifrag_policy == WILL_WCP_MULTIFRAG_BURST ||
+                                w->multifrag_policy == WILL_WCP_MULTIFRAG_ADAPTIVE);
+    const bool adaptive = multi && w->multifrag_policy == WILL_WCP_MULTIFRAG_ADAPTIVE;
+    bool fresh_burst_pending = false, short_ready = false, requested_rx = false;
+    *bidi_defer = false;
+    unsigned active = 0, older = 0;
+    *other_pending = 0;
+    for (unsigned i = 0; i < TX_SLOTS; ++i) {
+        const tx_t *other = w->tx + i;
+        if (other == tx || other->reserved || other->dst != tx->dst) continue;
+        if (!tx->sequence && other->reliable &&
+            other->priority == tx->priority && other->sequence &&
+            w->peers[tx->dst].sequence[tx->priority] - other->sequence >= 63)
+            return false;
+        if (bidi && !tx->sequence && other->count == 1 &&
+            (other->type == WILL_WCP_P2P_ACQUIRE || other->type == WILL_WCP_PAGE_REQ ||
+             other->type == WILL_WCP_CODE_REQ))
+            requested_rx = true;
+        if ((adaptive || bidi) && !tx->sequence && tx->priority != WILL_WCP_P0 &&
+            other->count == 1 && other->priority == WILL_WCP_P0 &&
+            other->busy_until <= w->now &&
+            (!other->sequence || (!(other->acknowledged & 1) &&
+                other->deadline[0] <= w->now)))
+            short_ready = true;
+        if (tx->count <= 1 || other->count <= 1) continue;
+        if (!multi) {
+            if (other->ticket < tx->ticket) return false;
+            continue;
+        }
+        if (other->sequence) {
+            ++active;
+            if (burst && !tx->sequence &&
+                (other->sent != full(other->count) || other->busy_until > w->now))
+                fresh_burst_pending = true;
+            uint64_t outstanding = other->sent & ~other->acknowledged;
+            while (outstanding) {
+                outstanding &= outstanding - 1;
+                ++*other_pending;
+            }
+        } else if (other->ticket < tx->ticket) ++older;
+    }
+    /* An already admitted transfer is never withdrawn or stalled by a
+     * later loss/pressure observation. Only fresh admissions are limited. */
+    if (!multi || tx->sequence) return true;
+    if (active + older >= RX_SLOTS) return false;
+    if (bidi && active) {
+        /* Real local evidence, not a timer or inferred airtime. Incoming
+         * fragmented traffic, pending typed pull, and its exact queued
+         * feedback all indicate a competing receive direction. Limit only
+         * the prospective second TX; admitted messages retain independent
+         * progress and their original retry/deadline contract. */
+        bool inbound = requested_rx || short_ready ||
+                       w->peers[tx->dst].multifrag_backoff;
+        for (unsigned i = 0; i < RX_SLOTS && !inbound; ++i)
+            inbound = w->rx[i].header.src == tx->dst;
+        for (unsigned i = 0; i < w->control_count && !inbound; ++i) {
+            const control_t *c = &w->control[(w->control_cursor+i)%CONTROL_SLOTS];
+            inbound = c->dst == tx->dst && c->target == w->peers[tx->dst].status.epoch &&
+                      (c->type == WILL_WCP_ACK || c->type == WILL_WCP_NACK ||
+                       c->type == WILL_WCP_WINDOW);
+        }
+        if (inbound) {
+            *bidi_defer = true;
+            return false;
+        }
+    }
+    if (!burst) return true;
+    if (!active) return !older;
+    if (fresh_burst_pending) return false;
+    if (adaptive && (w->peers[tx->dst].multifrag_backoff || short_ready ||
+                     *other_pending + tx->count > 6u))
+        return false;
+    return true;
+}
+
+bool net_tx_admissible(const will_wcp_t *w, const tx_t *tx, unsigned *other_pending) {
+    bool defer;
+    return tx_admission(w,tx,other_pending,&defer);
+}
+
+static int eligible(will_wcp_t *w, tx_t *tx, unsigned other_pending) {
     if (tx->busy_until > w->now)
         return -1;
     if (tx->multi_active) {
@@ -51,7 +154,7 @@ static int eligible(will_wcp_t *w, tx_t *tx) {
         int probe=terminal_probe(w,tx);
         if(probe>=0)return probe;
     }
-    unsigned pending = 0;
+    unsigned pending = other_pending;
     for (unsigned f = 0; f < tx->count; ++f) {
         if (tx->acknowledged & bit(f))
             continue;
@@ -69,10 +172,69 @@ static int eligible(will_wcp_t *w, tx_t *tx) {
     return -1;
 }
 
+/* A short, independently useful business response/request. Keep acquisition
+ * and ordinary maintenance on the normal weighted lane; completion receipts
+ * are urgent because they release a frozen source. */
+static bool qos_short(const tx_t *t){
+    return t->count==1 && t->priority==WILL_WCP_P0 &&
+           (t->type==WILL_WCP_SYNC_OP || t->type==WILL_WCP_SYNC_RESULT ||
+            t->type==WILL_WCP_P2P_TAKEN || t->type==WILL_WCP_P2P_TAKEN_QUERY ||
+            t->type==WILL_WCP_P2P_RETIRE);
+}
+static bool short_ready(will_wcp_t *w,bool business_only,bool age,bool sync_only){
+    if(!w->stats.queue_depth[WILL_WCP_P0])return false;
+    for(unsigned i=0;i<TX_SLOTS;++i){
+        tx_t *t=w->tx+i;unsigned pending;bool defer;
+        if(!t->dst || t->reserved || t->count!=1 || t->priority!=WILL_WCP_P0 ||
+           (business_only && !qos_short(t)) ||
+           (sync_only && t->type!=WILL_WCP_SYNC_OP && t->type!=WILL_WCP_SYNC_RESULT) ||
+           (age && (w->now<t->enqueued || w->now-t->enqueued<4)))continue;
+        if(tx_admission(w,t,&pending,&defer) && eligible(w,t,pending)>=0)
+            return true;
+    }
+    return false;
+}
+/* Background custody cleanup cannot compete with a waiting short RPC.
+ * A submitted ACQUIRE waiting for its implicit ACK/data is the sole
+ * exception; a fresh request, timeout or explicit hole blocks cleanup. */
+bool will_wcp_background_control_ready(const will_wcp_t *w){
+    if(!w || !w->running || w->control_count)return false;
+    if(!w->stats.queue_depth[WILL_WCP_P0])return true;
+    for(unsigned i=0;i<TX_SLOTS;++i){
+        const tx_t *t=w->tx+i;
+        if(!t->dst || t->priority!=WILL_WCP_P0)continue;
+        if(t->reserved || t->type!=WILL_WCP_P2P_ACQUIRE || t->count!=1 ||
+           !t->sequence || !(t->sent&1) || (t->fast&1) ||
+           w->now>=t->deadline[0] ||
+           (t->expires && w->now>=t->expires))return false;
+    }
+    return true;
+}
+static bool qos_fresh_second(const will_wcp_t *w,const tx_t *t){
+    if(t->sequence || t->count<=1)return false;
+    for(unsigned i=0;i<TX_SLOTS;++i){
+        const tx_t *o=w->tx+i;
+        if(o!=t && !o->reserved && o->dst==t->dst && o->count>1 && o->sequence)
+            return true;
+    }
+    return false;
+}
+static unsigned qos_peer_distance(const will_wcp_t *w,const tx_t *t){
+    unsigned last=w->peer_turn[t->priority];
+    return (t->dst+WILL_WCP_MAX_NODES-last-1)%WILL_WCP_MAX_NODES;
+}
+bool will_wcp_set_peer_fairness(will_wcp_t *w,bool enabled){
+    if(!w)return false;
+    w->peer_fairness=enabled;
+    memset(w->peer_turn,0,sizeof(w->peer_turn));
+    return true;
+}
 static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
     static const uint8_t weights[] = {0, 1, 0, 2, 0, 1, 0};
     bool open = slot_open(w);
-    bool urgent = false;
+    bool qos_boost=w->peer_fairness && !piggy_only && !w->guard_cooldown &&
+                   short_ready(w,true,true,false);
+    bool urgent = qos_boost;
     if (w->config.control_guard_ms && !w->guard_cooldown &&
         w->stats.queue_depth[WILL_WCP_P0]) {
         for (unsigned i = 0; i < TX_SLOTS; ++i) {
@@ -99,39 +261,58 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
             continue;
         tx_t *best = NULL;
         int fragment = -1;
+        unsigned best_other_pending = 0;
+        bool displaced_fresh=false;
         for (unsigned i = 0; i < TX_SLOTS; ++i) {
             tx_t *tx = &w->tx[i];
             if (!tx->dst || tx->reserved || tx->priority != lane ||
                 (piggy_only && !net_piggy_candidate(w, tx)) ||
-                (boost && (tx->sequence || w->now < tx->enqueued ||
-                 w->now - tx->enqueued < w->config.control_guard_ms)) ||
-                (best && tx->ticket > best->ticket))
+                (boost && (qos_boost ? (!qos_short(tx) || w->now<tx->enqueued ||
+                         w->now-tx->enqueued<4) :
+                    (tx->sequence || w->now < tx->enqueued ||
+                     w->now - tx->enqueued < w->config.control_guard_ms))))
                 continue;
             if (lane && !open) {
                 ++w->stats.slot_deferred;
                 break;
             }
-            bool blocked = false;
-            for (unsigned j = 0; j < TX_SLOTS; ++j) {
-                const tx_t *other = &w->tx[j];
-                if (other->reserved || other->dst != tx->dst)
-                    continue;
-                /* Tickets serialize large messages. The replay window uses
-                 * send order instead, since single frames can overtake them. */
-                if ((tx->count > 1 && other->count > 1 &&
-                     other->ticket < tx->ticket) ||
-                    (!tx->sequence && other->reliable &&
-                     other->priority == lane && other->sequence &&
-                     w->peers[tx->dst].sequence[lane] - other->sequence >=
-                         63)) {
-                    blocked = true;
-                    break;
+            bool alternate = false;
+            if (best && best->dst == tx->dst && net_tx_multifrag(w,tx) &&
+                (w->multifrag_policy == WILL_WCP_MULTIFRAG_INTERLEAVE ||
+                 w->multifrag_policy == WILL_WCP_MULTIFRAG_BIDI) &&
+                best->count > 1) {
+                uint32_t last = w->peers[tx->dst].multifrag_last_ticket;
+                if (tx->ticket == last && best->ticket != last) continue;
+                alternate = best->ticket == last && tx->ticket != last;
+            }
+            /* Different ready peers take turns; a fresh second ticket is
+             * ranked behind a competing ready peer, but allowed when idle.
+             * No active ticket is forbidden and same-peer sequence/fragment
+             * semantics remain under tx_admission/eligible. */
+            bool qos_deferred=false;
+            if(best && w->peer_fairness && best->dst!=tx->dst && !piggy_only){
+                bool second=qos_fresh_second(w,tx), old_second=qos_fresh_second(w,best);
+                if(second && !old_second){displaced_fresh=true;continue;}
+                if(!second && old_second){alternate=true;qos_deferred=true;}
+                else {
+                    if(qos_peer_distance(w,tx)>qos_peer_distance(w,best))continue;
+                    alternate=true;
                 }
             }
-            int ready = blocked ? -1 : eligible(w, tx);
+            if (best && !alternate && tx->ticket > best->ticket) continue;
+            unsigned other_pending;
+            bool bidi_defer;
+            int ready = tx_admission(w,tx,&other_pending,&bidi_defer) ?
+                eligible(w,tx,other_pending) : -1;
+            if (bidi_defer && !tx->multifrag_bidi_deferred) {
+                tx->multifrag_bidi_deferred = true;
+                ++w->stats.multifrag_bidi_defers;
+            }
             if (ready >= 0) {
+                if(qos_deferred)displaced_fresh=true;
                 best = tx;
                 fragment = ready;
+                best_other_pending = other_pending;
             }
         }
         if (!best)
@@ -147,14 +328,17 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
         /* A newer sequence only supersedes a partial assembly in its own
          * lane. Repeat the previous CANCEL once when switching lanes. */
         if (tx->count > 1 && p->cancelled_sequence &&
-            p->cancelled_lane != lane &&
-            net_control(w, tx->dst, WILL_WCP_CANCEL, p->status.epoch,
-                        p->cancelled_sequence, &p->cancelled_lane, 1)) {
-            p->cancelled_sequence = 0;
-            net_send_step_t step = net_send_control(w);
-            if (step == NET_SEND_BUSY)
-                w->turn = turn;
-            return step;
+            (p->multi_fragment ? !tx->sequence : p->cancelled_lane != lane)) {
+            if (net_control(w, tx->dst, WILL_WCP_CANCEL, p->status.epoch,
+                            p->cancelled_sequence, &p->cancelled_lane, 1)) {
+                p->cancelled_sequence = p->cancelled_second_sequence;
+                p->cancelled_lane = p->cancelled_second_lane;
+                p->cancelled_second_sequence = 0;
+                net_send_step_t step = net_send_control(w);
+                if (step == NET_SEND_BUSY) w->turn = turn;
+                return step;
+            }
+            if (p->multi_fragment) return NET_SEND_NONE;
         }
         size_t offset = (size_t)fragment * tx->stride,
                length = tx->length - offset;
@@ -173,8 +357,9 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
         };
         bool probe = tx->attempts[fragment] && terminal_probe(w,tx)==fragment;
         uint64_t retry_stamp = w->trace && tx->attempts[fragment] ? net_trace_now_us(w) : 0;
+        net_bundle_plan_t bundle = {0};
         will_wcp_status_t status =
-            net_emit_tx(w, p, &h, length ? tx->data + offset : NULL, tx);
+            net_emit_tx(w, p, &h, length ? tx->data + offset : NULL, tx, &bundle);
         if (status == WILL_WCP_TIMEOUT) {
             net_finish(w, tx, status);
             return NET_SEND_PROGRESS;
@@ -185,11 +370,30 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
             w->turn = turn;
             return NET_SEND_BUSY;
         }
+        if(status==WILL_WCP_OK && w->peer_fairness){
+            if(w->peer_turn[lane] && w->peer_turn[lane]!=tx->dst)++w->stats.qos_peer_switches;
+            w->peer_turn[lane]=tx->dst;
+            if(boost && qos_boost)++w->stats.qos_short_boosts;
+            if(displaced_fresh)++w->stats.qos_fresh_deferred;
+        }
+        if(status==WILL_WCP_OK && net_single_fast(w))++w->stats.single_fast_admit;
+        /* Observe only actual non-BUSY submission outcomes, never mere
+         * scheduler scans or driver-credit refusals. */
+        if (status == WILL_WCP_OK && !tx->sequence && best_other_pending &&
+            net_tx_multifrag(w,tx))
+            ++w->stats.multifrag_overlap_starts;
+        if (tx->count > 1 && (tx->attempts[fragment] || status != WILL_WCP_OK))
+            net_multifrag_pressure(w,tx);
         if (boost) {
             w->guard_cooldown = 2;
             ++w->stats.control_boosts;
         } else if (w->guard_cooldown)
             --w->guard_cooldown;
+        if (status == WILL_WCP_OK && net_tx_multifrag(w,tx)) {
+            if (p->multifrag_last_ticket && p->multifrag_last_ticket != tx->ticket)
+                ++w->stats.multifrag_interleaves;
+            p->multifrag_last_ticket = tx->ticket;
+        }
         tx->busy_until = 0;
         if (!tx->sequence) {
             tx->multi_active = w->adaptive && w->config.secure && tx->reliable &&
@@ -201,9 +405,16 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
             if (wait > w->stats.queue_max_wait_ms[lane])
                 w->stats.queue_max_wait_ms[lane] = wait;
         }
-        const uint32_t base_rto = tx->multi_active ? net_multi_rto(p,tx->count)
+        uint32_t base_rto = tx->multi_active ? net_multi_rto(p,tx->count)
             : p->rto ? p->rto : w->config.retry_ms;
+        /* Independent bulk floor: short RTT is not a bidirectional page
+         * burst completion time. Leave explicit gap repair and hard TTL. */
+        if (w->adaptive && tx->count>1 && w->bulk_rto_floor>base_rto)
+            base_rto=w->bulk_rto_floor;
         if (tx->attempts[fragment] && status==WILL_WCP_OK) { WST(WST_RETRY,tx->type,tx->transaction,(tx->fast & bit(fragment))?1:0); }
+        if (tx->attempts[fragment] && status == WILL_WCP_OK) {
+            WFT_EVENT(WFT_RETRY,tx->type,tx->dst,fragment,tx->transaction,tx->sequence,(tx->fast & bit(fragment))?1:0);
+        }
         if (w->trace && tx->attempts[fragment] && status == WILL_WCP_OK)
             net_trace_retry(w,tx,(unsigned)fragment,retry_stamp);
         if (w->trace && status == WILL_WCP_OK && tx->count > 1) {
@@ -328,6 +539,7 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
                     tx->deadline[f] = tx->deadline[fragment];
         }
         tx->sent |= bit(fragment);
+        if (status == WILL_WCP_OK && bundle.count) net_bundle_commit(w, p, &bundle);
         if (!tx->reliable)
             net_finish(w, tx, status);
         return NET_SEND_PROGRESS;
@@ -335,14 +547,27 @@ static net_send_step_t send_application(will_wcp_t *w, bool piggy_only) {
     return NET_SEND_NONE;
 }
 
+/* A2 only reserves capacity for genuine queued application synchronization.
+ * Previously submitted P0 awaiting ACK does not hold the data reservation.
+ * Ordinary page/feedback protocol continues through the unchanged scheduler. */
+static bool headroom_pending(will_wcp_t *w){
+    if(w->headroom_business_only)return short_ready(w,false,false,true);
+    return (w->control_count!=0 && !net_piggy_idle_hold(w)) ||
+           short_ready(w,false,false,false);
+}
 void will_wcp_flush(will_wcp_t *w) {net_flush_budget(w,8);}
 void net_flush_budget(will_wcp_t *w,unsigned quota) {
-    if (!w || !w->running || (!w->control_count && !w->stats.queue_depth[0] &&
-                             !w->stats.queue_depth[1] && !w->stats.queue_depth[2]))
+    if (!w || !w->running)return;
+    if (!w->control_count && !w->stats.queue_depth[0] &&
+        !w->stats.queue_depth[1] && !w->stats.queue_depth[2]){
+        if(w->data_headroom)net_data_headroom(w,false);
         return;
+    }
     const will_wcp_transport_t *transport = &w->config.transport;
     for (unsigned i = 0; i < quota; ++i) {
         net_refresh_tx(w);
+        if(w->data_headroom)
+            net_data_headroom(w,headroom_pending(w));
         /* Do not refill data while a refused control turn is draining.
          * A data-only gate never holds back control traffic. */
         if ((w->control_count || w->stats.queue_depth[0]) && net_credit_defer(w, 0))
@@ -381,4 +606,6 @@ void net_flush_budget(will_wcp_t *w,unsigned quota) {
         else if (w->control_burst < 4)
             ++w->control_burst;
     }
+    if(w->data_headroom)
+        net_data_headroom(w,headroom_pending(w));
 }

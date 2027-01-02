@@ -4,9 +4,12 @@ void net_lose_peer(will_wcp_t *w, peer_t *p) {
     ++w->progress;
     unsigned id = p->config.id;
     p->status.online = p->status.clock_valid = p->status.piggyback = false;
+    p->status.control_mux = false;
+    p->status.control_bundle = false;
     p->challenge = 0;
-    p->p2p_ack = p->p2p_taken_ack = false;
-    p->cancelled_sequence = 0;
+    p->p2p_ack = p->p2p_taken_ack = p->multi_fragment = false;
+    p->cancelled_sequence = p->cancelled_second_sequence = p->multifrag_last_ticket = 0;
+    p->multifrag_backoff = 0;
     p->time_sent = 0;
     p->srtt8 = p->variance4 = p->rto = p->status.rto_ms = 0;
     memset(p->multi_rto, 0, sizeof(p->multi_rto));
@@ -80,11 +83,16 @@ void net_probe(will_wcp_t *w, uint64_t now, uint64_t interval) {
             continue;
         /* Suppress only after outbound traffic. Inbound traffic alone
          * cannot show the remote peer that we are alive. */
-        uint32_t offer = w->frame_limit > 250 ? 0x57430000u | w->frame_limit : 0;
+        /* Marker replaces only the offer limit; older receivers ignore
+         * it and return their ordinary two-byte actual limit. */
+        uint32_t offer = w->frame_limit > 250 ? 0x57430000u |
+            (w->config.secure && w->config.control_bundle ? BUNDLE_OFFER : w->frame_limit) : 0;
         if (offer && w->config.secure && w->config.piggyback) offer |= PIGGY_CAP;
+        if (offer && w->config.secure && w->config.control_mux) offer |= CONTROL_MUX_CAP;
         if (offer && w->config.secure) {
             offer |= P2P_ACK_CAP;
             if (w->config.p2p_taken_ack) offer |= P2P_TAKEN_CAP;
+            if (w->config.multi_fragment) offer |= MULTIFRAG_CAP;
         }
         if (page_online) {
             p->next_probe = now + interval;

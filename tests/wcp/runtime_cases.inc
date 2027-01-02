@@ -34,6 +34,102 @@ static void runtime_count_action(will_runtime_t *r, void *ctx) {
     assert(r); ++*(unsigned *)ctx;
 }
 
+static void runtime_control_action(will_runtime_t *r, void *ctx) {
+    ++*(unsigned *)ctx;
+    const will_wcp_options_t opt={WILL_WCP_P0,true,9999};
+    uint8_t value=0;
+    assert(will_wcp_send(will_runtime_transport(r),2,WILL_WCP_ECHO,
+                         &value,1,&opt,NULL,NULL,NULL)==WILL_WCP_OK);
+}
+static void *runtime_budget_nonowner(void *ctx) {
+    assert(!will_runtime_set_control_budget(ctx,true));
+    return NULL;
+}
+static void runtime_budget_test(will_runtime_t *r) {
+    unsigned actions=0;
+    uint64_t now=clock_ms(&nodes[1]);
+    will_runtime_owner_stats_t before,after;
+    pthread_t t;
+    assert(!pthread_create(&t,NULL,runtime_budget_nonowner,r));
+    assert(!pthread_join(t,NULL));
+    assert(will_runtime_set_control_budget(r,false));
+    assert(will_runtime_post(r,runtime_control_action,&actions)==WILL_OK);
+    for(unsigned i=1;i<8;++i)assert(will_runtime_post(r,runtime_count_action,&actions)==WILL_OK);
+    will_runtime_update(r,now);
+    assert(actions==8);
+    advance(100);
+    assert(will_runtime_set_control_budget(r,true));
+    actions=0;
+    for(unsigned i=0;i<8;++i)assert(will_runtime_post(r,runtime_count_action,&actions)==WILL_OK);
+    now=clock_ms(&nodes[1]);
+    will_runtime_update(r,now);
+    assert(actions==8); /* no pressure retains full batch */
+    actions=0;
+    will_runtime_owner_stats(r,&before);
+    assert(will_runtime_post(r,runtime_control_action,&actions)==WILL_OK);
+    for(unsigned i=1;i<8;++i)assert(will_runtime_post(r,runtime_count_action,&actions)==WILL_OK);
+    will_runtime_update(r,now);
+    will_runtime_owner_stats(r,&after);
+    assert(actions==2 && after.action_runs==before.action_runs+2 &&
+           after.action_pressure_yields==before.action_pressure_yields+1);
+    /* The remaining FIFO remains visible to the next owner turn. */
+    assert(will_runtime_prepare_wait(r)==0);
+    advance(100);
+    assert(actions==8);
+    assert(will_runtime_set_control_budget(r,false));
+}
+typedef struct { will_runtime_t *runtime; unsigned count; } self_wake_t;
+static void runtime_reentrant_action(will_runtime_t *r, void *ctx) {
+    self_wake_t *state=ctx;
+    ++state->count;
+    assert(will_runtime_post(r,runtime_count_action,&state->count)==WILL_OK);
+}
+static void *runtime_external_wake(void *ctx) {
+    self_wake_t *state=ctx;
+    assert(!will_runtime_set_owner_self_wake_elision(state->runtime,false));
+    assert(will_runtime_post(state->runtime,runtime_count_action,&state->count)==WILL_OK);
+    return NULL;
+}
+static void runtime_self_wake_test(will_runtime_t *r) {
+    self_wake_t state={r,0};
+    will_runtime_owner_stats_t before,after;
+    uint64_t now=clock_ms(&nodes[1]);
+    assert(will_runtime_set_owner_self_wake_elision(r,false));
+    will_runtime_owner_stats(r,&before);
+    assert(will_runtime_post(r,runtime_count_action,&state.count)==WILL_OK);
+    assert(will_runtime_prepare_wait(r)==0);
+    will_runtime_update(r,now);
+    will_runtime_owner_stats(r,&after);
+    assert(state.count==1 && after.self_wakes_elided==before.self_wakes_elided);
+    assert(will_runtime_set_owner_self_wake_elision(r,true));
+    assert(will_runtime_prepare_wait(r)>now);
+    assert(will_runtime_post(r,runtime_reentrant_action,&state)==WILL_OK);
+    assert(will_runtime_prepare_wait(r)==0);
+    will_runtime_update(r,now);
+    will_runtime_owner_stats(r,&after);
+    assert(state.count==3 && after.self_wakes_elided==before.self_wakes_elided+2);
+    /* The reentrant post dirties ACTIONS and is consumed exactly once;
+     * after one harmless catch-up update, owner can sleep again. */
+    will_runtime_update(r,now);
+    assert(will_runtime_prepare_wait(r)>now);
+    pthread_t t;
+    assert(!pthread_create(&t,NULL,runtime_external_wake,&state));
+    assert(!pthread_join(t,NULL));
+    assert(will_runtime_prepare_wait(r)==0);
+    will_runtime_update(r,now);
+    will_runtime_owner_stats(r,&after);
+    assert(state.count==4 && after.self_wakes_elided==before.self_wakes_elided+2);
+    assert(will_runtime_prepare_wait(r)>now);
+    assert(will_runtime_set_owner_self_wake_elision(r,false));
+}
+
+static void runtime_cancelled_self_wake(will_runtime_t *r, void *ctx) {
+    self_wake_t *state=ctx;
+    assert(!r);
+    assert(!will_runtime_set_owner_self_wake_elision(state->runtime,false));
+    assert(will_runtime_post(state->runtime,runtime_count_action,&state->count)==WILL_ERR_CANCELLED);
+    ++state->count;
+}
 static void test_runtime_replay_ready(void) {
     const will_apply_entry_t method = {1, 1, apply_increment};
     will_runtime_config_t config = {
@@ -82,6 +178,8 @@ static void test_runtime_replay_ready(void) {
         assert(actions==1 && after.deadline_cached_updates==again.deadline_cached_updates);
         assert(after.service_polls[WILL_RUNTIME_SERVICE_ACTIONS]==again.service_polls[WILL_RUNTIME_SERVICE_ACTIONS]+1);
     }
+    runtime_self_wake_test(source);
+    runtime_budget_test(source);
     address_result_t allocated = {0};
     will_mem_ref_t ref;
     assert(will_mem_alloc(owner, 4096, &ref, 1000, node_two_done, &allocated) ==
@@ -117,7 +215,11 @@ static void test_runtime_replay_ready(void) {
     uint8_t byte = 0;
     assert(will_mem_read(owner, ref, 4095, &byte, 1) == WILL_OK && byte == 2);
     for (unsigned i = 1; i <= size; ++i) {
+        self_wake_t closing={nodes[i].runtime,0};
+        assert(will_runtime_set_owner_self_wake_elision(closing.runtime,true));
+        assert(will_runtime_post(closing.runtime,runtime_cancelled_self_wake,&closing)==WILL_OK);
         assert(will_runtime_close(nodes[i].runtime) == WILL_OK);
+        assert(closing.count==1);
         nodes[i].runtime = NULL;
         nodes[i].wcp = NULL;
     }

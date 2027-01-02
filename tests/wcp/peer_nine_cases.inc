@@ -8,6 +8,8 @@ typedef struct {
     bool active;
 } nine_watch_t;
 static nine_watch_t watch[3];
+static bool nine_qos_candidate;
+static will_wcp_trace_t nine_bidi_trace[10];
 static void nine_fail(const char *what,unsigned pg,unsigned id) {
     fprintf(stderr,"9-node seed=%u t=%llu p=%u node=%u cut=%x: %s\n",
         nf.seed,(unsigned long long)now,pg,id,nf.cut,what); abort();
@@ -44,11 +46,22 @@ static void nine_observe(void) {
 }
 static void nine_node(unsigned i,unsigned boot,bool quorum) {
     cluster_node(i,boot);
+    if(nine_qos_candidate)assert(will_wcp_set_peer_fairness(nodes[i].wcp,true));
     assert(will_txn_enable_peer_pages(nodes[i].txn));
     if (quorum) assert(will_txn_set_policy(nodes[i].txn,WILL_MEMBER_QUORUM));
     nodes[i].addresses=will_gaddr_create(nodes[i].wcp,nodes[i].txn,0x10000000,4096);
     nodes[i].memory=will_wdsm_memory_create(nodes[i].wcp,nodes[i].txn,nodes[i].addresses);
     assert(nodes[i].memory);
+    if (nine_bidi_candidate) {
+        memset(&nine_bidi_trace[i],0,sizeof(nine_bidi_trace[i]));
+        assert(will_wcp_set_bulk_rto_floor(nodes[i].wcp,40));
+        assert(will_wcp_set_single_fast(nodes[i].wcp,true));
+        assert(will_wcp_trace_attach(nodes[i].wcp,&nine_bidi_trace[i]));
+    }
+    if (nine_candidate) {
+        assert(will_mem_peer_fault_fifo(nodes[i].memory,true));
+        assert(will_mem_peer_fault_fifo_enabled(nodes[i].memory));
+    }
 }
 static void nine_init(bool quorum) {
     _Static_assert(WILL_WCP_MAX_NODES==9&&sizeof(will_node_mask_t)==2,"nine-member ABI required");
@@ -61,6 +74,14 @@ static void nine_init(bool quorum) {
             will_wdsm_peer_stats(nodes[i].memory,&s)&&s.online);
     }
     assert(will_txn_participants(nodes[1].txn)==0x1ff);
+    if (nine_candidate) {
+        for (unsigned i=1;i<=size;++i) for (unsigned j=1;j<=size;++j) {
+            if (i==j) continue;
+            will_wcp_node_status_t s;
+            assert(will_wcp_node_status(nodes[i].wcp,j,&s) && s.online &&
+                   s.compact && s.control_bundle && will_wcp_peer_multifrag(nodes[i].wcp,j));
+        }
+    }
     nf.active=true;
 }
 static void nine_obj(unsigned idx,unsigned src) {
@@ -133,7 +154,84 @@ static bool nine_hold_hint(will_wcp_t *net,const will_wcp_message_t *msg,void *c
     will_wcp_write_le(held_hint[src].b+32,will_wcp_read_le(msg->data+8,4)+1,4);
     held_hint[src].id=msg->transaction;held_hint[src].dst=msg->peer; return true;
 }
+/* Normal traffic model, no injected losses or partitions. One shared
+ * synthetic 6 Mbit/s channel (send_frame serial_model), nine real service
+ * instances and roster. Each measured request starts at the prior holder
+ * and visits every node in turn; monitor checks ownership at each event. */
+static void nine_receipt_rotating(bool enabled) {
+    enum { N=72 };
+    nine_no_timeslots=true;
+    serial_model=true;
+    nine_init(false);
+    for(unsigned i=1;i<=size;++i){
+        assert(will_mem_peer_receipt_wake(nodes[i].memory,true));
+        assert(will_mem_peer_receipt_proof(nodes[i].memory,enabled));
+        assert(will_wcp_set_peer_fairness(nodes[i].wcp,true));
+        memset(&nine_bidi_trace[i],0,sizeof(nine_bidi_trace[i]));
+        assert(will_wcp_trace_attach(nodes[i].wcp,&nine_bidi_trace[i]));
+    }
+    nine_obj(0,2);nine_idle(3000,true);
+    uint64_t base_air=air_frames,base_busy=air_busy,base_start=now,base_lease=air_types[WILL_WCP_PAGE_LEASE],
+        base_taken=air_types[WILL_WCP_P2P_TAKEN],checks=nf.snapshots,pubs=nf.transitions;
+    uint64_t lat[N],sum=0,proofs=0,waits=0,wakes=0,rs=0,rl=0,retries=0,tx=0;
+    unsigned peak=0,owner=2;
+    for(unsigned t=0;t<N;++t){
+        unsigned dst=owner%9+1;
+        wdsm_result_t r={0};
+        uint64_t start=now;
+        nine_request(dst,0,5000,&r);
+        for(unsigned i=0;i<5000&&!r.calls;++i)advance(1);
+        assert(r.calls==1 && r.status==WILL_OK && watch[0].holder==dst);
+        lat[t]=now-start;sum+=lat[t];owner=dst;
+        advance(20);assert(r.calls==1);
+        for(unsigned i=1;i<=size;++i){
+            will_wdsm_peer_stats_t st;
+            assert(will_wdsm_peer_stats(nodes[i].memory,&st)&&
+                   st.receipt_occupied+st.receipt_staged<=6);
+            if(st.receipt_occupied>peak)peak=st.receipt_occupied;
+        }
+    }
+    const uint64_t wall=now-base_start;
+    const uint64_t frames=air_frames-base_air,busy=air_busy-base_busy,
+        leases=air_types[WILL_WCP_PAGE_LEASE]-base_lease,
+        taken=air_types[WILL_WCP_P2P_TAKEN]-base_taken;
+    nine_idle(3500,true);
+    assert(nf.transitions-pubs==N);
+    for(unsigned i=1;i<=size;++i){
+        will_wdsm_peer_stats_t st;will_wcp_stats_t w;
+        assert(will_wdsm_peer_stats(nodes[i].memory,&st));
+        will_wcp_stats(nodes[i].wcp,&w);
+        proofs+=st.receipt_reacquire_proofs;waits+=st.receipt_waits;wakes+=st.receipt_wakes;
+        rs+=nine_bidi_trace[i].retry_deadline_single;rl+=nine_bidi_trace[i].retry_deadline_multi;
+        retries+=w.retries;tx+=w.tx_frames;
+    }
+    for(unsigned i=1;i<N;++i){
+        uint64_t x=lat[i];unsigned j=i;
+        while(j&&lat[j-1]>x){lat[j]=lat[j-1];--j;}lat[j]=x;
+    }
+    if(enabled)assert(proofs>=N-9 && !waits && peak<=2);
+    else assert(!proofs && waits && peak==6);
+    printf("nine_receipt_rotating enabled=%u moves=%u mean_ms=%.3f p50_ms=%llu p95_ms=%llu max_ms=%llu model_wall_ms=%llu air_frames=%llu air_busy_ms=%llu beacon_frames=%llu taken_frames=%llu proofs=%llu receipt_waits=%llu wakes=%llu peak=%u check_events=%u publications=%u trace_rto1=%llu trace_rtomulti=%llu lifetime_wcp_retry=%llu lifetime_wcp_tx=%llu\n",
+           enabled,N,(double)sum/N,(unsigned long long)lat[(N+1)/2-1],(unsigned long long)lat[(95*N+99)/100-1],
+           (unsigned long long)lat[N-1],(unsigned long long)wall,(unsigned long long)frames,(unsigned long long)busy,
+           (unsigned long long)leases,(unsigned long long)taken,(unsigned long long)proofs,(unsigned long long)waits,
+           (unsigned long long)wakes,peak,(unsigned)(nf.snapshots-checks),(unsigned)(nf.transitions-pubs),
+           (unsigned long long)rs,(unsigned long long)rl,(unsigned long long)retries,(unsigned long long)tx);
+}
 static void test_peer_nine(const char *mode,uint32_t seed) {
+    if(!strcmp(mode,"receipt_rotating_off")||!strcmp(mode,"receipt_rotating_on")){
+        nine_receipt_rotating(!strcmp(mode,"receipt_rotating_on"));return;
+    }
+    if (!strncmp(mode,"qos_candidate_",14)) {
+        nine_candidate=nine_bidi_candidate=nine_qos_candidate=true;
+        mode+=14;
+    } else if (!strncmp(mode,"bidi_candidate_",15)) {
+        nine_candidate=nine_bidi_candidate=true;
+        mode+=15;
+    } else if (!strncmp(mode,"candidate_",10)) {
+        nine_candidate=true;
+        mode+=10;
+    }
     if(!strcmp(mode,"random")) { nine_random(seed); goto done; }
     if(!strncmp(mode,"traffic_",8)) nine_no_timeslots=true;
     bool q=!strcmp(mode,"quorum"); nine_init(q);
@@ -241,6 +339,16 @@ static void test_peer_nine(const char *mode,uint32_t seed) {
         nine_idle(6000,true); advance(2400);
         assert(a.calls==1&&b.calls==1&&c.calls==1&&c.status==WILL_OK&&watch[1].holder==7);
         assert((w->holder==8||w->holder==9)&&nf.transitions>=3);
+    } else if(!strcmp(mode,"bidi_pair")) {
+        assert(nine_bidi_candidate);
+        nine_obj(1,2);nine_obj(2,9);
+        wdsm_result_t c={0};
+        nine_request(9,0,2500,&a);nine_request(9,1,2500,&b);
+        nine_request(2,2,2500,&c);
+        nine_idle(6500,true);
+        assert(a.calls==1&&b.calls==1&&c.calls==1&&a.status==WILL_OK&&
+            b.status==WILL_OK&&c.status==WILL_OK&&watch[0].holder==9&&
+            watch[1].holder==9&&watch[2].holder==2);
     } else if(!strcmp(mode,"contradiction")) {
         nine_request(9,0,900,&a); advance(250); assert(w->holder==9);
         nine_partition(will_member_bit(9),true); advance(900);
@@ -371,6 +479,45 @@ static void test_peer_nine(const char *mode,uint32_t seed) {
         assert(w->holder==2); nine_idle(3500,true);
     } else assert(!"unknown nine-node scenario");
 done:
+    if (nine_candidate) {
+        uint64_t interleave=0, overlaps=0, pressure=0, bundle=0, tail=0, items=0, fifo=0, reorder=0, defer=0;
+        unsigned peak=0;
+        uint64_t bidi_defers=0,single_fast=0,bulk_rto=0,qos_switch=0,qos_boost=0,qos_defer=0;
+        for (unsigned i=1;i<=size;++i) {
+            will_wcp_stats_t s; will_wdsm_peer_stats_t p;
+            will_wcp_stats(nodes[i].wcp,&s);
+            assert(will_mem_peer_fault_fifo_enabled(nodes[i].memory));
+            assert(will_wdsm_peer_stats(nodes[i].memory,&p));
+            interleave+=s.multifrag_interleaves; overlaps+=s.multifrag_overlap_starts;
+            qos_switch+=s.qos_peer_switches;qos_boost+=s.qos_short_boosts;qos_defer+=s.qos_fresh_deferred;
+            bidi_defers+=s.multifrag_bidi_defers; single_fast+=s.single_fast_admit;
+            if(nine_bidi_candidate)bulk_rto+=nine_bidi_trace[i].retry_deadline_multi;
+            pressure+=s.multifrag_pressure_events;
+            if (peak<s.multifrag_peer_peak) peak=s.multifrag_peer_peak;
+            bundle+=s.bundle_tx; tail+=s.bundle_tail_tx; items+=s.bundle_items_tx;
+            fifo+=p.fifo_wait_turns; reorder+=p.fifo_wait_reordered; defer+=p.fifo_wait_deferred;
+        }
+        printf("nine candidate: capabilities=72 interleave=%llu overlap=%llu peer_peak=%u pressure=%llu bundle=%llu tail=%llu items=%llu fifo=%llu reorder=%llu defer=%llu\n",
+          (unsigned long long)interleave,(unsigned long long)overlaps,peak,(unsigned long long)pressure,
+          (unsigned long long)bundle,(unsigned long long)tail,(unsigned long long)items,
+          (unsigned long long)fifo,(unsigned long long)reorder,(unsigned long long)defer);
+        assert(fifo);
+        if(nine_qos_candidate){
+            printf("nine qos: switches=%llu boosts=%llu fresh_defer=%llu\n",
+                (unsigned long long)qos_switch,(unsigned long long)qos_boost,(unsigned long long)qos_defer);
+            if(!strcmp(mode,"random"))assert(qos_switch && qos_boost);
+        }
+        /* This seed actually overlaps two same-peer reassemblies and bundles
+         * control on the production path; negotiated flags alone are not evidence. */
+        if (!nine_bidi_candidate && !strcmp(mode,"random") && seed==1)
+            assert(interleave && overlaps && peak>=2 && pressure && bundle && items);
+        if(nine_bidi_candidate && !strcmp(mode,"bidi_pair"))
+            assert(bidi_defers && single_fast && bundle && items);
+        if(nine_bidi_candidate)
+            printf("nine bidi: defers=%llu fast=%llu bulk_rto=%llu (surviving sessions)\n",
+                (unsigned long long)bidi_defers,(unsigned long long)single_fast,
+                (unsigned long long)bulk_rto);
+    }
     printf("nine %s seed=%u cuts=%u blocked_frames=%u forced=%u lost=%u delayed=%u duplicates=%u checked_events=%u owner_publications=%u\n",
         mode,nf.seed,nf.cuts,nf.cut_drops,nf.forced,nf.lost,nf.delayed,nf.dup,nf.snapshots,nf.transitions);
     nf.active=false;

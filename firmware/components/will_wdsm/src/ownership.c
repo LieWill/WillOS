@@ -876,6 +876,11 @@ void ownership_poll(will_wdsm_memory_t *m) {
     }
     if (!fetch_sent_first && fetch_reply_poll(m, now))
         state->prefer_fetch = false;
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+    /* All scheduling/feedback is queued, but do not delay runnable
+     * applications behind a background scrub slice. */
+    will_fault_flush(m);
+#endif
     /* Run one maintenance slice after serving application and network work. */
     if (state->scrub_depth && now >= state->scrub_due) {
         scrub_step(state);
@@ -1507,6 +1512,10 @@ static void acquired(will_status_t status, will_page_id_t page, void *ctx) {
             abort();
 #endif
         if (status==WILL_OK && will_page_pool_guarded(&op.memory->managed->pool)) {
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+            if(range_guarded(op.memory))will_page_pool_dirty(&op.memory->managed->pool,page);
+            else
+#endif
             if (!will_page_pool_grant(&op.memory->managed->pool,page)) status=WILL_ERR_IO;
             else will_page_pool_dirty(&op.memory->managed->pool,page);
         }
@@ -1541,6 +1550,9 @@ static will_status_t access_request(will_wdsm_memory_t *m, will_mem_ref_t ref, u
         }
         if (resume) {
             if (will_page_pool_guarded(&m->managed->pool)) {
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+                if(!range_guarded(m))
+#endif
                 if (!will_page_pool_grant(&m->managed->pool,page)) return WILL_ERR_IO;
                 will_page_pool_dirty(&m->managed->pool,page);
             }
@@ -1576,6 +1588,33 @@ will_status_t will_vmem_access(will_wdsm_memory_t *m, will_mem_ref_t ref, uint16
  * live local holder; for all remote/frozen/stale cases keep hardware deny.
  * The worker therefore still faults and enters the real P2P path. */
 bool will_guard_range(const will_wdsm_memory_t *m){return range_guarded(m);}
+#ifdef CONFIG_WILL_WDSM_MULTI_FAULT
+/* Exact late-join extension of an active custody request, not a reissue.
+ * access_t is the only p_acquire callback payload accepted here. */
+bool will_guard_fault_extend(will_wdsm_memory_t *m,will_mem_ref_t ref,
+                             will_gaddr_done_t cb,void *ctx,uint64_t deadline){
+    will_page_id_t page;uint32_t offset;
+    if(!range_guarded(m) || !m->peer || !cb || !ctx ||
+       !will_gaddr_locate(m->directory,ref.address,&page,&offset) || offset)return false;
+    uint64_t now=memory_now(m);
+    if(deadline<=now || deadline-now>UINT16_MAX)return false;
+    for(unsigned i=0;i<PEER_SLOTS;++i){
+        peer_wait_t *w=&m->peer->waits[i];
+        if(!w->key.id || w->key.page!=page || w->key.gen!=ref.generation ||
+           w->done!=acquired || !w->ctx || now>=w->deadline)continue;
+        const access_t *a=w->ctx;
+        if(a->memory!=m || a->ref.address!=ref.address || a->ref.generation!=ref.generation ||
+           a->resume!=cb || a->ctx!=ctx)return false;
+        if(deadline>w->deadline)w->deadline=deadline;
+        return true;
+    }
+    return false;
+}
+void will_guard_scope_mark_dirty(will_wdsm_memory_t *m,will_page_id_t page){
+    if(!range_guarded(m) || !will_page_pool_test(&m->managed->pool.valid,page))abort();
+    will_page_pool_dirty(&m->managed->pool,page);
+}
+#endif
 bool will_guard_end_scope(will_wdsm_memory_t *m){
     return range_guarded(m) && will_page_pool_end_scope(&m->managed->pool);
 }
@@ -2302,6 +2341,10 @@ uint64_t will_wdsm_deadline_ms(const will_wdsm_memory_t *m) {
         return 0;
 #endif
     uint64_t due = o->scrub_depth ? o->scrub_due : UINT64_MAX;
+#if defined(CONFIG_WILL_PMA_WINDOW) || defined(CONFIG_WILL_TEST_DUAL_GUARD) || defined(CONFIG_WILL_WDSM_TRANSPARENT_PAGES)
+    uint64_t fault_due=will_fault_deadline(m);
+    if(fault_due<due)due=fault_due;
+#endif
     if (m->peer && p_due(m)<due) due=p_due(m);
     for (unsigned i = 0; i < FETCH_SLOTS; ++i) {
         const fetch_t *op = &o->fetches[i];

@@ -7,6 +7,7 @@
 #include "riscv/rvruntime-frames.h"
 #include "sdkconfig.h"
 #include "willos/wcode/fault.h"
+#include "willos/flow_trace.h"
 #include "loader_policy.h"
 #include "willos/wcode/mapping.h"
 #include <setjmp.h>
@@ -95,6 +96,9 @@ static bool data_scope_allows_code(void) {
 #endif
 }
 static RvExcFrame saved;
+#ifdef WILL_FLOW_TRACE
+static uint32_t flow_code_id;
+#endif
 static jmp_buf unwind;
 static will_status_t error;
 static uintptr_t held[LIMIT];
@@ -602,7 +606,9 @@ void __attribute__((used, noinline)) will_code_wait(void) {
             error = WILL_ERR_IO;
             longjmp(unwind, 1);
         }
+    WFT_EVENT(WFT_CODE_QUEUE,0,0,0,flow_code_id,(uint32_t)((pc-WILL_CODE_BASE)/WILL_CODE_SIZE),0);
     error = will_wcode_acquire_lazy(space, pc, &loader);
+    WFT_EVENT(WFT_CODE_READY,0,0,0,flow_code_id,(uint32_t)((pc-WILL_CODE_BASE)/WILL_CODE_SIZE),error);
     if (error)
         longjmp(unwind, 1);
 #ifdef CONFIG_WILL_CODE_TRAP
@@ -657,6 +663,10 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
 #endif
         ) {
             saved = *f;
+#ifdef WILL_FLOW_TRACE
+            flow_code_id=will_ft_next_fault();
+            WFT_FAULT(WFT_CODE_ENTER,(uint8_t)f->mcause,0,0,flow_code_id,offset/WILL_CODE_SIZE,0);
+#endif
             phase = LOAD;
             f->mepc = (long)resume_gate;
             return;
@@ -664,6 +674,7 @@ void IRAM_ATTR __wrap_xt_unhandled_exception(void *ptr) {
         if (state == RETRY && f->mcause == 11 &&
             f->mepc == (long)will_code_return && f->sp == saved.sp) {
             *f = saved;
+            WFT_FAULT(WFT_CODE_RESUME,11,0,0,flow_code_id,(uint32_t)(((uintptr_t)saved.mepc-WILL_CODE_BASE)/WILL_CODE_SIZE),0);
             phase = ACTIVE;
             return;
         }

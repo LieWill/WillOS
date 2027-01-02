@@ -1,4 +1,5 @@
 #include "willos/short_trace.h"
+#include "willos/flow_trace.h"
 #include "esp_event.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -24,7 +25,7 @@ typedef struct {
     uint8_t source[6];
     uint16_t length;
     uint32_t queued_us;
-#ifdef WILL_SHORT_TRACE
+#if defined(WILL_SHORT_TRACE) || defined(WILL_FLOW_TRACE)
     uint32_t entered_us;
 #endif
     uint8_t data[WILL_WCP_MAX_FRAME];
@@ -33,6 +34,8 @@ static struct {
     QueueHandle_t rx, free_slots;
     SemaphoreHandle_t event;
     bool coalesced_wake, credit_event;
+    bool headroom,headroom_waiting;
+    int64_t headroom_since_us;
     will_wcp_espnow_diag_t diag;
     int64_t drain_started_us, window_started_us;
     unsigned window_wait_limit;
@@ -104,6 +107,8 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
                        int length) {
 #ifdef WILL_SHORT_TRACE
     uint32_t entered=will_st_time();
+#elif defined(WILL_FLOW_TRACE)
+    uint32_t entered=will_ft_enabled()?will_ft_time():0;
 #endif
     if (!info || !info->src_addr || !info->des_addr || !data || length <= 0 ||
         length > WILL_WCP_MAX_FRAME)
@@ -142,7 +147,7 @@ static void receive_cb(const esp_now_recv_info_t *info, const uint8_t *data,
             rx_item_t *item = &backend.pool[index];
             memcpy(item->source, info->src_addr, 6);
             item->length = length;
-#ifdef WILL_SHORT_TRACE
+#if defined(WILL_SHORT_TRACE) || defined(WILL_FLOW_TRACE)
             item->entered_us=entered;
 #endif
             item->queued_us = (uint32_t)esp_timer_get_time();
@@ -175,6 +180,9 @@ static void send_cb(const esp_now_send_info_t *info,
     portENTER_CRITICAL(&state_lock);
     if (backend.active && backend.pending) {
         const int64_t now = esp_timer_get_time();
+#ifdef WILL_FLOW_TRACE
+        unsigned flow_pending=backend.pending;
+#endif
         WSTAT(WST_TXCB,0,backend.pending,status,(uint32_t)now);
 #ifdef WILL_SHORT_TRACE
         /* Optional SDK hint. The callback may not expose an original payload.
@@ -199,6 +207,10 @@ static void send_cb(const esp_now_send_info_t *info,
                 backend.diag.callback_gap_us_max = gap > UINT32_MAX ? UINT32_MAX : (uint32_t)gap;
         }
         backend.inflight_us = --backend.pending ? now : 0;
+        if(backend.headroom_waiting &&
+           backend.pending < will_net_credit_limit(&backend.profile,WILL_WCP_P1,backend.headroom)){
+            backend.headroom_waiting=false;++backend.diag.headroom_credit_released;
+        }
         finish_window_wait(now);
         if (!backend.pending && backend.drain_started_us) {
             backend.diag.phy_drain_wait_us += now - backend.drain_started_us;
@@ -224,6 +236,11 @@ static void send_cb(const esp_now_send_info_t *info,
         }
         ++backend.callbacks;
         portEXIT_CRITICAL(&state_lock);
+        /* Driver TX callback has aggregate status, no reliable frame ID.
+         * Save already sampled time and release state lock before writing. */
+#ifdef WILL_FLOW_TRACE
+        WFT_AT(WFT_TX_CB,0,0,0,flow_pending,0,status,(uint32_t)now);
+#endif
         notify_owner(false);
         portENTER_CRITICAL(&state_lock);
         --backend.callbacks;
@@ -268,6 +285,7 @@ static void close_backend(void *ctx) {
     backend.event = NULL;
     backend.coalesced_wake = false;
     backend.credit_event = false;
+    backend.headroom=backend.headroom_waiting=false;backend.headroom_since_us=0;
     backend.drain_started_us = backend.window_started_us = 0;
     backend.window_wait_limit = 0;
     free(backend.pool);
@@ -588,6 +606,9 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
     will_net_phy_choice_t choice = will_net_phy_select(&backend.profile, header.flags & 3,
         backend.phy_policy, backend.applied[header.dst], fresh);
     will_net_plane_t plane = choice.plane;
+    unsigned original_limit=plane.window;
+    if((header.flags&3)<=WILL_WCP_P2 && backend.headroom)
+        plane.window=will_net_credit_limit(&backend.profile,header.flags&3,true);
     bool changed_rate = !backend.config.custom_rate &&
         (backend.applied[header.dst] != plane.phy || !same_peer);
     check_watchdog(now);
@@ -599,8 +620,11 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
                 ++backend.diag.phy_drain_busy;
                 if (!backend.drain_started_us) backend.drain_started_us = now;
             }
-            if (backend.pending >= plane.window)
-                window_refusal(header.flags & 3, cls, plane.window, now, false);
+            if (backend.pending >= plane.window){
+                if(plane.window<original_limit && backend.pending<original_limit){
+                    ++backend.diag.headroom_refused;backend.headroom_waiting=true;
+                }else window_refusal(header.flags & 3, cls, original_limit, now, false);
+            }
         }
         portEXIT_CRITICAL(&state_lock);
         return fault ? WILL_WCP_IO : WILL_WCP_BUSY;
@@ -647,10 +671,16 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t mac[6],
         cls == PHY_DATA && plane.phy == backend.profile.data.phy)
         backend.last_data_us[header.dst] = now ? now : 1;
     portEXIT_CRITICAL(&state_lock);
+    /* Timestamp captured when driver credit reserved, not an SDK queue
+     * acceptance: esp_now_send is called synchronously immediately after. */
+    WFT_AT(WFT_TX_DRIVER_ENQUEUE,header.type,header.dst,(header.fragment&63)|((header.flags&3)<<6),
+           header.transaction,header.sequence,len,(uint32_t)now);
     WST(WST_SUBMIT,header.type,header.transaction,header.sequence);
+    WFT_EVENT(WFT_TX_SUBMIT,header.type,header.dst,(header.fragment&63)|((header.flags&3)<<6),header.transaction,header.sequence,len);
     esp_err_t err = esp_now_send(mac, data, len);
     if (err != ESP_OK) {
         WST(WST_REJECT,header.type,header.transaction,header.sequence);
+        WFT_EVENT(WFT_TX_REJECT,header.type,header.dst,(header.fragment&63)|((header.flags&3)<<6),header.transaction,header.sequence,(uint32_t)err);
         portENTER_CRITICAL(&state_lock);
         if (!--backend.pending) {
             backend.inflight_us = 0;
@@ -694,11 +724,14 @@ static bool can_send_lane(void *ctx, uint8_t lane, uint8_t type) {
                  backend.phy_policy == WILL_ESPNOW_PHY_FIXED_CONTROL ||
                  (backend.phy_policy == WILL_ESPNOW_PHY_PROFILE &&
                   backend.profile.control.phy == backend.profile.data.phy);
-    unsigned limit = lane ? backend.profile.data.window : backend.profile.control.window;
+    unsigned original=will_net_credit_limit(&backend.profile,lane,false);
+    unsigned limit=will_net_credit_limit(&backend.profile,lane,backend.headroom);
     bool blocked = fixed && backend.active && !backend.fault && backend.pending >= limit;
     if (blocked) {
         will_wcp_header_t h = {.flags = lane, .type = type};
-        window_refusal(lane, phy_class(&h), limit, now, true);
+        if(limit<original && backend.pending<original){
+            ++backend.diag.headroom_refused;backend.headroom_waiting=true;
+        }else window_refusal(lane, phy_class(&h), original, now, true);
     }
     portEXIT_CRITICAL(&state_lock);
     return !blocked;
@@ -712,12 +745,43 @@ static bool credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
     portENTER_CRITICAL(&state_lock);
     bool fixed = will_net_credit_compatible(&backend.profile, backend.phy_policy,
                                             backend.config.custom_rate);
-    unsigned control=backend.profile.control.window,data=backend.profile.data.window;
-    unsigned limit=lane==UINT8_MAX?(control>data?control:data):lane?data:control;
+    unsigned limit=will_net_credit_limit(&backend.profile,lane,backend.headroom);
     bool wait=fixed && (lane==UINT8_MAX||lane<=WILL_WCP_P2) && limit &&
         backend.active&&!backend.fault&&backend.inflight_us&&backend.pending>=limit;
     portEXIT_CRITICAL(&state_lock);
     return wait;
+}
+
+/* Transition only on owner-observed ready state changes; never wait, print,
+ * or send here. Credit completion callbacks already wake the owner. */
+static bool headroom_compatible(void){
+    return backend.active && !backend.fault && backend.profile.control.window>1 &&
+        backend.profile.data.window>=backend.profile.control.window &&
+        will_net_credit_compatible(&backend.profile,backend.phy_policy,backend.config.custom_rate);
+}
+static bool set_data_headroom(void *ctx,bool ready){
+    (void)ctx;portENTER_CRITICAL(&state_lock);
+    bool ok=headroom_compatible();
+    bool on=ready && ok;
+    if(on!=backend.headroom){
+        const int64_t now=esp_timer_get_time();
+        if(on){++backend.diag.headroom_enter;backend.headroom_since_us=now;}
+        else{
+            ++backend.diag.headroom_leave;
+            if(now>=backend.headroom_since_us)backend.diag.headroom_active_us+=now-backend.headroom_since_us;
+            backend.headroom_since_us=0;backend.headroom_waiting=false;
+        }
+        backend.headroom=on;
+    }
+    portEXIT_CRITICAL(&state_lock);
+    return ok;
+}
+static bool control_credit_ready(void *ctx){
+    (void)ctx;portENTER_CRITICAL(&state_lock);
+    bool ready=backend.active&&!backend.fault&&backend.pending<backend.profile.control.window&&
+        will_net_credit_compatible(&backend.profile,backend.phy_policy,backend.config.custom_rate);
+    portEXIT_CRITICAL(&state_lock);
+    return ready;
 }
 
 static uint64_t deadline_now_ms(void *ctx) { (void)ctx; return (uint64_t)esp_timer_get_time() / 1000; }
@@ -725,9 +789,8 @@ static uint64_t trace_now_us(void *ctx) { (void)ctx;return (uint64_t)esp_timer_g
 
 static bool can_send(void *ctx) {
     (void)ctx;
-    uint8_t control = backend.profile.control.window, data = backend.profile.data.window;
-    unsigned limit = control > data ? control : data;
     portENTER_CRITICAL(&state_lock);
+    unsigned limit=will_net_credit_limit(&backend.profile,UINT8_MAX,backend.headroom);
     check_watchdog(esp_timer_get_time());
     bool available = backend.active && !backend.fault && backend.pending < limit;
     if (backend.active && !backend.fault && !available) ++backend.diag.can_send_blocked;
@@ -745,6 +808,8 @@ will_wcp_espnow_transport(const will_wcp_espnow_config_t *config) {
                                   .credit_waiting = credit_waiting,
                                   .now_us = trace_now_us,
                                   .deadline_now_ms = deadline_now_ms,
+                                  .set_data_headroom=set_data_headroom,
+                                  .control_credit_ready=control_credit_ready,
                                   .hmac = hmac,
                                   .ctx = (void *)config};
 }
@@ -788,7 +853,8 @@ bool will_wcp_espnow_set_phy_policy(will_wcp_espnow_phy_policy_t policy) {
     if ((unsigned)policy > WILL_ESPNOW_PHY_BUSY_LEASE) return false;
     portENTER_CRITICAL(&state_lock);
     bool ok = backend.active && !backend.fault &&
-              (!backend.config.custom_rate || policy == WILL_ESPNOW_PHY_PROFILE);
+              (!backend.config.custom_rate || policy == WILL_ESPNOW_PHY_PROFILE) &&
+              (!backend.headroom || will_net_credit_compatible(&backend.profile,policy,backend.config.custom_rate));
     if (ok && backend.phy_policy != policy) {
         backend.phy_policy = policy;
         memset(backend.last_data_us,0,sizeof(backend.last_data_us));
@@ -810,6 +876,10 @@ bool will_wcp_espnow_diag_sample(will_wcp_espnow_diag_t *out) {
     portENTER_CRITICAL(&state_lock);
     *out = backend.diag;
     out->pending = backend.pending;
+    if(backend.headroom){
+        int64_t now=esp_timer_get_time();
+        if(now>=backend.headroom_since_us)out->headroom_active_us+=now-backend.headroom_since_us;
+    }
     bool active = backend.active;
     portEXIT_CRITICAL(&state_lock);
     return active;
@@ -892,16 +962,34 @@ bool will_wcp_espnow_until(will_wcp_t *wcp, will_wcp_espnow_tick_t tick,
             backend.diag.rx_queue_us_total += queued;
             if (queued > backend.diag.rx_queue_us_max) backend.diag.rx_queue_us_max = queued;
             portEXIT_CRITICAL(&state_lock);
-#ifdef WILL_SHORT_TRACE
+#if defined(WILL_SHORT_TRACE) || defined(WILL_FLOW_TRACE)
             will_wcp_header_t wh; size_t hdr;
-            if(will_wcp_inspect(rx->data,rx->length,&wh,&hdr)){
+            /* Optional structurally decoded observations prior to auth;
+             * a downstream matched ACK/PAGE_PUBLISH is authenticated. */
+            if(
+#ifndef WILL_SHORT_TRACE
+                will_ft_enabled() &&
+#endif
+                will_wcp_inspect(rx->data,rx->length,&wh,&hdr)){
               WSTAT(WST_RX,wh.type,wh.transaction,wh.sequence,rx->entered_us);
               WSTAT(WST_DISPATCH,wh.type,wh.transaction,wh.sequence,(uint32_t)dispatch_us);
+              if(rx->entered_us){
+                WFT_AT(WFT_RX_CALLBACK,wh.type,wh.src,(wh.fragment&63)|((wh.flags&3)<<6),wh.transaction,wh.sequence,rx->length,rx->entered_us);
+              }
+              WFT_AT(WFT_RX_DISPATCH,wh.type,wh.src,(wh.fragment&63)|((wh.flags&3)<<6),wh.transaction,wh.sequence,rx->length,(uint32_t)dispatch_us);
             }
 #endif
             will_wcp_receive_observed(wcp,rx->source,rx->data,rx->length,
                                       dispatch_us-queued,dispatch_us);
             xQueueSend(backend.free_slots, &index, 0);
+            /* Handler has returned, terminal receipt/ACK is queued, and
+             * the borrowed RX slot has been returned. Give feedback a
+             * single opportunity, never launch an unrelated data burst. */
+            if(wcp->rx_ready_pending && wcp->rx_ready_pending(wcp->rx_ready_ctx)){
+                if(!backend.fault && wcp->control_count && !net_credit_defer(wcp,0))
+                    (void)net_send_control(wcp);
+                wcp->rx_ready_notify(wcp->rx_ready_ctx);
+            }
         } else if (index==RX_WAKE) ++skipped;
         if (credit_mode && actual_rx == 8 && rx_budget == 8 &&
             uxQueueMessagesWaiting(backend.rx)) {

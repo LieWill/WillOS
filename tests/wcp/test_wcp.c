@@ -44,7 +44,7 @@ static will_wcp_selftest_t board_tests[WILL_WCP_MAX_NODES+1];
 static bool board_mode, wide, mixed;
 static uint16_t taken_cap_mask;
 static bool taken_first_busy;
-static bool nine_no_timeslots;
+static bool nine_no_timeslots, nine_candidate, nine_bidi_candidate;
 static unsigned max_fragments, max_bytes, rpc_frames, busy_reports;
 static unsigned preflight_node, preflight_type;
 static bool initial_credit_wait;
@@ -59,12 +59,22 @@ static bool fake_credit_waiting(void *ctx,uint8_t lane,uint8_t type) {
 static uint8_t master, isolated, block_view_to;
 static cluster_test_t cluster_tests[WILL_WCP_MAX_NODES+1];
 static packet_t packets[256], saved, saved_broadcast;
+static unsigned receipt_proof_hold_src, receipt_proof_hold_dst;
+static packet_t receipt_proof_held;
+static will_mem_ref_t receipt_proof_ref;
+static bool receipt_proof_monitor;
+static uint64_t receipt_proof_checks;
 static unsigned size, count, drops, duplicate_type, drop_type, drop_forever,
     drop_src, blocked;
 static uint64_t now;
 static bool serial_model;
 static unsigned pressure_multi_drop;
 static uint64_t air_until, air_busy, air_frames, air_bytes;
+static unsigned receipt_credit_block;
+static bool fake_receipt_credit_ready(void *ctx) {
+    const node_t *n=ctx;
+    return n->id!=receipt_credit_block && (!serial_model || now>=air_until);
+}
 static uint64_t air_types[WILL_WCP_TYPE_COUNT], air_type_bytes[WILL_WCP_TYPE_COUNT];
 static uint64_t air_first[WILL_WCP_TYPE_COUNT], air_last[WILL_WCP_TYPE_COUNT];
 static bool trace_move, delay_source_prepare, hold_third_vote;
@@ -78,6 +88,11 @@ static bool hide_commit, capture_batch;
 static bool capture_peer_acquire;
 static uint8_t acquire_body[32];
 static uint32_t acquire_transaction;
+/* P2P business ids captured only at successful simulated radio admission. */
+static bool fifo_capture;
+static uint32_t fifo_ids[8];
+static uint8_t fifo_pages[8];
+static unsigned fifo_count;
 bool __real_will_mmu_sync(will_mmu_window_t *, unsigned);
 bool __real_will_mmu_access(will_mmu_window_t *, unsigned, bool);
 
@@ -157,6 +172,15 @@ static will_wcp_status_t send_frame(void *ctx, const uint8_t address[6],
         h.length==sizeof(acquire_body) && !acquire_transaction) {
         memcpy(acquire_body,data+header,sizeof(acquire_body));
         acquire_transaction=h.transaction;
+    }
+    if(fifo_capture && h.type==WILL_WCP_P2P_ACQUIRE && h.src==3 && h.dst==2){
+        bool seen=false;
+        for(unsigned i=0;i<fifo_count;++i)if(fifo_ids[i]==h.transaction)seen=true;
+        if(!seen){
+            assert(fifo_count<sizeof(fifo_ids)/sizeof(fifo_ids[0]));
+            fifo_ids[fifo_count]=h.transaction;
+            fifo_pages[fifo_count++]=data[header];
+        }
     }
     if (h.type == WILL_WCP_MOVE_PREPARED) ++combined_frames;
     if (h.type == WILL_WCP_MOVE_DATA) {
@@ -257,6 +281,17 @@ static uint64_t clock_ms(const node_t *n) {
     return n->latency + now + now * n->drift_ppm / 1000000;
 }
 
+static void receipt_proof_observe(void) {
+    if(!receipt_proof_monitor)return;
+    unsigned readable=0;
+    for(unsigned id=1;id<=size;++id){
+        uint8_t byte=0;
+        if(nodes[id].memory && will_mem_read(nodes[id].memory,receipt_proof_ref,0,&byte,1)==WILL_OK){
+            assert(byte==19);++readable;
+        }
+    }
+    assert(readable<=1);++receipt_proof_checks;
+}
 static void advance(unsigned duration) {
     for (unsigned t = 0; t < duration; ++t) {
         ++now;
@@ -276,6 +311,7 @@ static void advance(unsigned duration) {
                 will_wdsm_memory_poll(n->memory, clock_ms(n));
             if (n->rpc)
                 will_wcp_rpc_poll(n->rpc, clock_ms(n));
+            receipt_proof_observe();
 #ifdef CONFIG_WILL_CLUSTER_NINE
             nine_observe();
 #endif
@@ -294,9 +330,18 @@ static void advance(unsigned duration) {
 #endif
             if (p.dst) {
                 will_wcp_receive(nodes[p.dst].wcp, address, p.data, p.length);
+                receipt_proof_observe();
             } else {
                 for (unsigned dst = 1; dst <= size; ++dst) {
                     if (dst == p.src || dst == isolated || p.src == isolated) continue;
+                    if (dst==receipt_proof_hold_dst && p.src==receipt_proof_hold_src) {
+                        will_wcp_header_t h;size_t head;
+                        assert(will_wcp_inspect(p.data,p.length,&h,&head));
+                        if (h.type==WILL_WCP_P2P_TAKEN) {
+                            receipt_proof_held=p;
+                            continue; /* only lose the genuine observer's copy */
+                        }
+                    }
 #ifdef CONFIG_WILL_CLUSTER_NINE
                     if (nine_cut_link(p.src, dst)) { ++nf.cut_drops; continue; }
                     will_wcp_header_t bh; size_t bh_size;
@@ -309,6 +354,7 @@ static void advance(unsigned duration) {
                     }
 #endif
                     will_wcp_receive(nodes[dst].wcp, address, p.data, p.length);
+                    receipt_proof_observe();
 #ifdef CONFIG_WILL_CLUSTER_NINE
                     nine_observe();
 #endif
@@ -348,6 +394,10 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
     will_wcp_config_t c = {.local_id = id,
                            .epoch = epoch,
                            .secure = true,
+                           .multi_fragment = nine_candidate,
+                           .multifrag_policy = nine_bidi_candidate ? WILL_WCP_MULTIFRAG_BIDI :
+                               nine_candidate ? WILL_WCP_MULTIFRAG_ADAPTIVE : 0,
+                           .control_bundle = nine_candidate,
                            .credit_wait = initial_credit_wait,
                            .p2p_taken_ack=(taken_cap_mask & (1u << id))!=0,
                            .heartbeat_ms = serial_model ? 1000 : 120,
@@ -361,6 +411,7 @@ static will_wcp_config_t node_config(unsigned id, uint64_t epoch,
                                          .hmac = hmac,
                                          .can_send_lane = fake_can_send_lane,
                                          .credit_waiting = fake_credit_waiting,
+                                         .control_credit_ready = fake_receipt_credit_ready,
                                          .ctx = n}};
     for (unsigned j = 1; j <= size; ++j) {
         if (j == id)
@@ -2379,6 +2430,7 @@ void test_pma_transport(void);
 #include "serial_channel_cases.inc"
 #include "feedback_grace_cases.inc"
 #include "multi_rto_cases.inc"
+#include "multi_fragment_cases.inc"
 #include "feedback_priority_cases.inc"
 #include "phy_policy_cases.inc"
 #include "peer_pressure_cases.inc"
@@ -2445,6 +2497,22 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1],"peer_pipeline_4")) test_peer_pipeline(false,4,false);
     else if (!strcmp(argv[1],"peer_pipeline_4_on")) test_peer_pipeline(true,4,false);
     else if (!strcmp(argv[1],"peer_pipeline_fault")) test_peer_pipeline(true,4,true);
+    else if (!strcmp(argv[1],"multifrag_bidi")) test_multifrag_bidi(true);
+    else if (!strcmp(argv[1],"multifrag_bidi_clean")) test_multifrag_bidi(false);
+    else if (!strcmp(argv[1],"singlefast_off") || !strcmp(argv[1],"singlefast_on")) test_single_fast(!strcmp(argv[1],"singlefast_on"));
+    else if (!strncmp(argv[1],"multifrag_paced_",16)) test_multifrag_paced(argv[1]+16);
+    else if (!strcmp(argv[1],"receipt_wake_off")) test_receipt_wake(false,false,false);
+    else if (!strcmp(argv[1],"receipt_wake_on")) test_receipt_wake(true,false,false);
+    else if (!strcmp(argv[1],"receipt_wake_timeout")) test_receipt_wake(true,true,false);
+    else if (!strcmp(argv[1],"receipt_wake_clean_off")) test_receipt_wake(false,false,true);
+    else if (!strcmp(argv[1],"receipt_wake_clean_on")) test_receipt_wake(true,false,true);
+    else if (!strcmp(argv[1],"receipt_wake_unpressured")) test_receipt_wake_unpressured();
+    else if (!strncmp(argv[1],"receipt_drain_",14)) test_receipt_drain(argv[1]+14);
+    else if (!strncmp(argv[1],"receipt_proof_",14)) test_receipt_proof(argv[1]+14);
+    else if (!strcmp(argv[1],"peer_fifo_off")) test_peer_fifo(false,false);
+    else if (!strcmp(argv[1],"peer_fifo_on")) test_peer_fifo(true,false);
+    else if (!strcmp(argv[1],"peer_fifo_stall")) test_peer_fifo(true,true);
+    else if (!strncmp(argv[1],"multifrag_",10)) test_multi_fragment(argv[1]+10);
     else if (!strcmp(argv[1], "first_alloc"))
         test_pma_transport();
     else if (!strcmp(argv[1], "radio_drain"))

@@ -97,6 +97,16 @@ static inline bool will_net_credit_deployment(const will_net_profile_t *profile,
              will_net_initial_phy(profile, policy) == WILL_NET_HT20_72M2)));
 }
 
+/* Global SDK credit, not a peer RF transmission quota. A ready P0 may use
+ * its unchanged control window; a data admission may only use the lesser
+ * original data window or control window minus one. */
+static inline unsigned will_net_credit_limit(const will_net_profile_t *profile,
+        uint8_t lane,bool headroom) {
+    unsigned control=profile->control.window,data=profile->data.window;
+    if(headroom && control>1 && data>=control) data=control-1;
+    return lane==UINT8_MAX?(control>data?control:data):lane?data:control;
+}
+
 /* Compatibility shim for previous callers. The resolver now has the same
  * fixed HT20 default regardless of peer count or primary channel. */
 static inline void will_net_pair_defaults(will_net_profile_t *profile, unsigned peers,

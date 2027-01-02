@@ -183,6 +183,18 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         }
     }
     if (h->count == 1) {
+        if (compact && p->multi_fragment)
+            for (unsigned i = 0; i < RX_SLOTS; ++i) {
+                assembly_t *r = w->rx + i;
+                if (r->header.src == h->src && r->header.epoch == h->epoch &&
+                    r->header.sequence == h->sequence &&
+                    (r->header.flags & 3) == (h->flags & 3)) {
+                    net_record(&p->replay[h->flags & 3], h->sequence, false);
+                    net_release(w,r);
+                    net_respond(w,h,WILL_WCP_NACK,0);
+                    return;
+                }
+            }
         if (h->flags & WILL_WCP_RELIABLE)
             p->status.seen_ms = w->now;
         if (compact && h->type == WILL_WCP_P2P_REDIRECT)
@@ -191,7 +203,25 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         return;
     }
     assembly_t *a = NULL;
-    for (unsigned i = 0; i < RX_SLOTS; ++i) {
+    unsigned same_peer = 0;
+    if (compact && p->multi_fragment) {
+        /* The authenticated session and priority lane are part of identity;
+         * no partial assembly is superseded by another in-flight sequence.
+         * Re-use the existing bounded slot pool, not one pool per peer. */
+        assembly_t *free_slot = NULL;
+        for (unsigned i = 0; i < RX_SLOTS; ++i) {
+            assembly_t *r = w->rx + i;
+            if (!r->header.src) free_slot = r;
+            else if (r->header.src == h->src) {
+                ++same_peer;
+                if (r->header.epoch == h->epoch &&
+                    (r->header.flags & 3) == (h->flags & 3) &&
+                    r->header.sequence == h->sequence)
+                    a = r;
+            }
+        }
+        if (!a) a = free_slot;
+    } else for (unsigned i = 0; i < RX_SLOTS; ++i) {
         if (w->rx[i].header.src == h->src) {
             a = &w->rx[i];
             if ((a->header.flags & 3) != (h->flags & 3) ||
@@ -223,10 +253,13 @@ void net_application(will_wcp_t *w, peer_t *p, const will_wcp_header_t *h,
         a->feedback_seen = a->feedback_reason = 0;
         if (++w->stats.reassembly_used > w->stats.reassembly_peak)
             w->stats.reassembly_peak = w->stats.reassembly_used;
+        if (compact && p->multi_fragment && same_peer + 1 > w->stats.multifrag_peer_peak)
+            w->stats.multifrag_peer_peak = (uint8_t)(same_peer + 1);
     }
     size_t offset = (size_t)h->fragment * h->stride;
     if (a->header.type != h->type || a->header.transaction != h->transaction ||
         a->header.count != h->count || a->header.stride != h->stride ||
+        ((a->header.flags ^ h->flags) & WILL_WCP_RELIABLE) ||
         ((a->received & bit(h->fragment)) &&
          ((h->fragment + 1 == h->count && a->length != offset + h->length) ||
           memcmp(a->data + offset, data, h->length)))) {

@@ -7,7 +7,7 @@ typedef struct { uint16_t first,count; uint32_t stamp; } will_pma_span_t;
 typedef struct { will_pma_span_t slots[3]; uint32_t tick; } will_pma_range_model_t;
 /* LRU stamps affect replacement only, not hardware permissions. Empty slots
  * have no geometry; a changed nonempty old slot must be cleared before any set. */
-static inline unsigned will_pma_span_changed(const will_pma_range_model_t *old,const will_pma_range_model_t *next){
+static inline __attribute__((always_inline)) unsigned will_pma_span_changed(const will_pma_range_model_t *old,const will_pma_range_model_t *next){
  unsigned mask=0;for(unsigned i=0;i<3;i++){
   will_pma_span_t a=old->slots[i],b=next->slots[i];
   if(a.count!=b.count||(a.count&&a.first!=b.first))mask|=1u<<i;
@@ -41,3 +41,24 @@ static inline bool will_pma_span_grant(will_pma_range_model_t *m,unsigned page){
  m->slots[dst]=(will_pma_span_t){f,n,t};return true;
 }
 static inline void will_pma_span_revoke(will_pma_range_model_t *m,unsigned page){int s=will_pma_span_find(m,page);if(s>=0)m->slots[s]=(will_pma_span_t){0};}
+
+/* Clip shadow grants against authoritative local validity. Invalid geometry
+ * fails closed. Span validity checks use bitmap words, not a page scan,
+ * including the 256-page case. Used in the cache-off-safe switch hook. */
+static inline __attribute__((always_inline)) bool will_pma_span_filter_valid(
+    will_pma_range_model_t *m,const uint32_t valid[8]){
+ for(unsigned i=0;i<3;++i){
+  will_pma_span_t s=m->slots[i];
+  if(!s.count)continue;
+  unsigned n=s.count,end=s.first+n;
+  if(n>256u||end>256u||(n&(n-1u))||(s.first&(n-1u)))return false;
+  for(unsigned p=s.first;p<end;){
+   unsigned lo=p%32u,step=end-p;
+   if(step>32u-lo)step=32u-lo;
+   uint32_t mask=step==32u?UINT32_MAX:((UINT32_C(1)<<step)-1u)<<lo;
+   if((valid[p/32u]&mask)!=mask){m->slots[i]=(will_pma_span_t){0};break;}
+   p+=step;
+  }
+ }
+ return true;
+}
